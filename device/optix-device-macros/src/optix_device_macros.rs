@@ -10,8 +10,9 @@
 //! proto: .callprototype ...; call (ret), %f, (args), proto; ld.param ... }", ...) }` inside an
 //! `unsafe` block the caller must already be in (the macros are used from `unsafe` code).
 //! **Signatures:** scalars (`u16 i16 u32 i32 f32 u64 i64 f64 usize isize`) and raw pointers, any
-//! number of arguments, an optional scalar return — the callee is a `#[cuda_device::device] fn
-//! __direct_callable__name(...)` (or `__continuation_callable__`) with the same signature.
+//! number of arguments, an optional scalar return — the callee is a `#[cuda_device::device(export)]
+//! fn __direct_callable__name(...)` (or `#[device(export_name = "__direct_callable__name")]` /
+//! `__continuation_callable__`) with the same signature.
 //! 16-bit values cross the call as `.b32`, as NVPTX declares them on the callee (case `callables`).
 //! **Requires** the calling crate to depend on `optix-device` and `cuda-device` under those names
 //! (every OptiX program crate does, for `#[kernel]`): the expansion names `::optix_device::raw`

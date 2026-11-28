@@ -13,9 +13,9 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "bindgen"
@@ -109,9 +109,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -135,7 +135,7 @@ dependencies = [
 [[package]]
 name = "cuda-artifact-finalizer"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "libnvvm-sys",
  "nvjitlink-sys",
@@ -148,16 +148,20 @@ dependencies = [
 [[package]]
 name = "cuda-bindings"
 version = "0.5.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
+ "bindgen",
  "libloading",
- "serde_json",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -171,7 +175,7 @@ dependencies = [
 [[package]]
 name = "cuda-core-derive"
 version = "0.5.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -189,7 +193,7 @@ dependencies = [
 [[package]]
 name = "cuda-device"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "bytemuck",
  "cuda-macros",
@@ -199,7 +203,7 @@ dependencies = [
 [[package]]
 name = "cuda-host"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "cuda-artifact-finalizer",
  "cuda-core",
@@ -216,7 +220,7 @@ dependencies = [
 [[package]]
 name = "cuda-macros"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "oxide-tile-export",
  "proc-macro2",
@@ -228,12 +232,12 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 
 [[package]]
 name = "cuda-target-spec"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 
 [[package]]
 name = "cuda-tex-device"
@@ -245,7 +249,7 @@ dependencies = [
 [[package]]
 name = "cuda-toolkit-discovery"
 version = "0.1.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 
 [[package]]
 name = "digest"
@@ -314,9 +318,9 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "indexmap"
@@ -325,7 +329,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -362,7 +366,7 @@ dependencies = [
 [[package]]
 name = "libnvvm-sys"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "cuda-target-spec",
  "cuda-toolkit-discovery",
@@ -426,7 +430,7 @@ dependencies = [
 [[package]]
 name = "nvjitlink-sys"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "cuda-toolkit-discovery",
  "libloading",
@@ -520,7 +524,7 @@ dependencies = [
 [[package]]
 name = "oxide-tile-export"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 dependencies = [
  "serde",
  "serde_json",
@@ -549,7 +553,7 @@ dependencies = [
 [[package]]
 name = "ptx-parse"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 
 [[package]]
 name = "quote"
@@ -562,9 +566,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -574,9 +578,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -585,14 +589,14 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reserved-oxide-symbols"
 version = "0.4.0"
-source = "git+https://github.com/ssoj13/cuda-rust_b.git?branch=main#42cc04edaacd59e2e2a11008b9137c1807370cbb"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#920720a265042259a8936488a3b4fa24413c605b"
 
 [[package]]
 name = "rustc-hash"
@@ -760,18 +764,18 @@ dependencies = [
 
 [[package]]
 name = "zerocopy"
-version = "0.8.63"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
 dependencies = [
  "zerocopy-derive",
 ]
 
 [[package]]
 name = "zerocopy-derive"
-version = "0.8.63"
+version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
 dependencies = [
  "proc-macro2",
  "quote",

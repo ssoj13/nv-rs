@@ -51,7 +51,7 @@ pub struct Color {
 }
 
 /// The direct callable: doubles its argument.
-#[device]
+#[device(export)]
 pub fn __direct_callable__double(x: f32) -> f32 {
     2.0 * x
 }

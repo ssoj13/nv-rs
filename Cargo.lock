@@ -715,7 +715,7 @@ dependencies = [
 [[package]]
 name = "csg-actors"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "bytemuck",
  "csg-core",
@@ -726,7 +726,7 @@ dependencies = [
 [[package]]
 name = "csg-assemble"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -738,7 +738,7 @@ dependencies = [
 [[package]]
 name = "csg-catalog"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-kit-architecture",
@@ -757,7 +757,7 @@ dependencies = [
 [[package]]
 name = "csg-citygen"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "blake3",
  "byte-cache",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "csg-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "bytemuck",
  "serde",
@@ -796,7 +796,7 @@ dependencies = [
 [[package]]
 name = "csg-device"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "bytemuck",
  "csg-core",
@@ -805,7 +805,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-architecture"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -816,7 +816,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-foliage"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -827,7 +827,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-industrial"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -838,7 +838,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-infra"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -849,7 +849,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-marina-furniture"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -860,7 +860,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-marine"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-street"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -882,7 +882,7 @@ dependencies = [
 [[package]]
 name = "csg-kit-vehicles"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -893,7 +893,7 @@ dependencies = [
 [[package]]
 name = "csg-ops"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-scene",
@@ -903,7 +903,7 @@ dependencies = [
 [[package]]
 name = "csg-roads"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -915,7 +915,7 @@ dependencies = [
 [[package]]
 name = "csg-scene"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -930,7 +930,7 @@ dependencies = [
 [[package]]
 name = "csg-scene-gundo"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-actors",
  "csg-core",
@@ -948,7 +948,7 @@ dependencies = [
 [[package]]
 name = "csg-scene-marina"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-citygen",
  "csg-core",
@@ -964,7 +964,7 @@ dependencies = [
 [[package]]
 name = "csg-scenes"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-actors",
  "csg-catalog",
@@ -983,7 +983,7 @@ dependencies = [
 [[package]]
 name = "csg-terrain"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "csg-core",
  "csg-ops",
@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "csg-traffic"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#feda55c7ffda8748d48d055e962e69a6c74481d1"
+source = "git+ssh://git@github.com/ssoj13/csg-rs.git?branch=main#5d3150af0201d4567001d7be4ad5e6bf618bd429"
 dependencies = [
  "bytemuck",
  "csg-core",
@@ -2682,7 +2682,7 @@ dependencies = [
 [[package]]
 name = "nodes-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/nodes-rs.git?branch=main#0d33ad0d636492356d69b177e61eeebbee26dc2d"
+source = "git+ssh://git@github.com/ssoj13/nodes-rs.git?branch=main#8de28bf3d727eee39478ec84502bc98f3c1e9cd4"
 dependencies = [
  "blake3",
  "box-rs",
@@ -3418,7 +3418,7 @@ dependencies = [
 [[package]]
 name = "osm-rs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/ssoj13/osm-rs.git?branch=main#e1ed315804afef89783aed6afa2ceb5fc74466b6"
+source = "git+ssh://git@github.com/ssoj13/osm-rs.git?branch=main#8ed4eedfa947388474e09845585e0ee25a762496"
 dependencies = [
  "byte-cache",
  "fsio-rs",
@@ -4340,7 +4340,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

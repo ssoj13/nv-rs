@@ -50,7 +50,7 @@ const ID0: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_0 as u32;
 const ID1: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_1 as u32;
 
 /// `fn(u32, f32, u64, f64) -> f32`: `a + b + *p + d`.
-#[device]
+#[device(export)]
 pub fn __direct_callable__mix(a: u32, b: f32, p: u64, d: f64) -> f32 {
     // SAFETY: the raygen passes a pointer to a live `f32`.
     let v = unsafe { (p as *const f32).read() };
@@ -58,20 +58,20 @@ pub fn __direct_callable__mix(a: u32, b: f32, p: u64, d: f64) -> f32 {
 }
 
 /// `fn(u64, u32)`: stores `v * 3` at `p`.
-#[device]
+#[device(export)]
 pub fn __direct_callable__store(p: u64, v: u32) {
     // SAFETY: the raygen passes a pointer to a live `u32`.
     unsafe { (p as *mut u32).write(v * 3) }
 }
 
 /// `fn(u16, i16) -> u16`: `a + b` (wrapping); checks that 16-bit values cross the call intact.
-#[device]
+#[device(export)]
 pub fn __direct_callable__narrow(a: u16, b: i16) -> u16 {
     a.wrapping_add(b as u16)
 }
 
 /// `fn(u32, f32) -> f32`: `x * 0.5 + y`.
-#[device]
+#[device(export)]
 pub fn __continuation_callable__cc(x: u32, y: f32) -> f32 {
     x as f32 * 0.5 + y
 }

@@ -83,6 +83,11 @@ pub const CSG_SBT_PRIM_OFFSET: u32 = 10;
 /// because the exact per-part rule needs far more registers than `__intersection__csg_prim`.
 pub const CSG_SBT_UNION_OFFSET: u32 = 12;
 
+/// SBT hit-group offset for smooth-Boolean CSG compounds (`compound_flags::HAS_SMOOTH_BOOL`):
+/// strict IEEE-754 FP32 `__intersection__csg_sdf` (in `csg_sdf.cu`) + `__closesthit__csg`, paired
+/// with shadow hit group `CSG_SBT_SDF_OFFSET + 1` (15) under `SBT_STRIDE = 2`.
+pub const CSG_SBT_SDF_OFFSET: u32 = 14;
+
 /// OptiX instance flag disabling any-hit programs on opaque CSG instances.
 const OPTIX_INST_DISABLE_ANYHIT: u32 = optix::INSTANCE_FLAG_DISABLE_ANYHIT;
 
@@ -144,6 +149,9 @@ enum CompoundGasPlan {
     /// Same GAS for a `FIRST_HIT_UNION` (overlapping / touching parts), SBT 12: the per-part
     /// program hides internal faces (`csg_union_part_hit`).
     FirstHitUnion { first_prim: u32, count: usize },
+    /// Smooth-Boolean compound (`HAS_SMOOTH_BOOL`) -> 1-AABB GAS with `primitive_offset = 0`, SBT 14
+    /// (`__intersection__csg_sdf` in strict-FP32 `csg_sdf.cu`).
+    SmoothSdf,
     /// General RPN / `SUBTRACT` / `INTERSECT` / `FINITE_REPEAT` -> 1-AABB GAS with `primitive_offset = 0`, SBT 8.
     GeneralRpn,
 }
@@ -154,6 +162,7 @@ impl CompoundGasPlan {
         match self {
             Self::SinglePrim { .. } | Self::MultiAabbUnion { .. } => CSG_SBT_PRIM_OFFSET,
             Self::FirstHitUnion { .. } => CSG_SBT_UNION_OFFSET,
+            Self::SmoothSdf => CSG_SBT_SDF_OFFSET,
             Self::GeneralRpn => CSG_SBT_OFFSET,
         }
     }
@@ -161,6 +170,10 @@ impl CompoundGasPlan {
 
 /// Inspects a compiled compound in `lib` and selects the fastest valid OptiX GAS strategy.
 ///
+/// - Smooth-Boolean compounds (`HAS_SMOOTH_BOOL`, carrying per-op `fillet_k` in `GpuOp::arg2`)
+///   route unconditionally to [`CompoundGasPlan::SmoothSdf`] -> `CSG_SBT_SDF_OFFSET` (14) ->
+///   strict-FP32 `__intersection__csg_sdf` -> `csg_bk_sdf_trace`, keeping the hard-Boolean
+///   `spans` hit groups free of SDF stack/register pressure.
 /// - Standalone `SINGLE_PRIM` compounds — including P37 W1 sweep primitives (`SWEEP_SEG = 13` and
 ///   `SWEEP_TILE = 14`, the latter flagged `SINGLE_PRIM | DISJOINT_PARTS`) — route directly to
 ///   [`CompoundGasPlan::SinglePrim`] -> `CSG_SBT_PRIM_OFFSET` (10) -> `__intersection__csg_prim`
@@ -175,6 +188,9 @@ impl CompoundGasPlan {
 ///   report a part's hit only where no other part covers it, so internal faces of overlapping parts
 ///   never surface, also for rays starting inside a part.
 fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPlan {
+    if (comp.flags & compound_flags::HAS_SMOOTH_BOOL) != 0 {
+        return CompoundGasPlan::SmoothSdf;
+    }
     let op_start = comp.op_offset as usize;
     let op_end = op_start.saturating_add(comp.op_count as usize);
     let Some(ops) = lib.ops.get(op_start..op_end) else {
@@ -1271,7 +1287,7 @@ fn pack_compound_batch_aabbs(
                 out_aabbs.push(sanitized_compound_aabb(comp));
                 (1, prim_idx)
             }
-            CompoundGasPlan::GeneralRpn => {
+            CompoundGasPlan::SmoothSdf | CompoundGasPlan::GeneralRpn => {
                 out_aabbs.push(sanitized_compound_aabb(comp));
                 (1, 0)
             }
@@ -4409,6 +4425,8 @@ mod tests {
             .sbt_offset(),
             CSG_SBT_PRIM_OFFSET
         );
+        assert_eq!(CompoundGasPlan::SmoothSdf.sbt_offset(), CSG_SBT_SDF_OFFSET);
+        assert_eq!(CSG_SBT_SDF_OFFSET, 14);
         assert_eq!(CompoundGasPlan::GeneralRpn.sbt_offset(), CSG_SBT_OFFSET);
     }
 
@@ -5137,6 +5155,43 @@ mod tests {
         let sub_plan = compound_gas_plan(&lib, &lib.compounds[sub_id.0 as usize]);
         assert_eq!(sub_plan, CompoundGasPlan::GeneralRpn);
         assert_eq!(sub_plan.sbt_offset(), CSG_SBT_OFFSET);
+
+        // Smooth-Boolean compound (`HAS_SMOOTH_BOOL`) routes to strict-FP32 SDF hit group (SBT 14)
+        // with a single compound AABB GAS (`primitive_offset = 0`).
+        let smooth_node = csg_core::CsgNode::sphere(
+            0.8,
+            csg_core::MaterialId(1),
+            csg_core::semantic::BUILDING,
+        )
+        .smooth_union(
+            csg_core::CsgNode::box3(
+                [0.6, 0.6, 0.6],
+                csg_core::MaterialId(2),
+                csg_core::semantic::BUILDING,
+            )
+            .translated(0.5, 0.0, 0.0),
+            0.25,
+        );
+        let smooth_id = lib
+            .compile_single(&smooth_node, csg_core::OptimizeConfig::default(), 0)
+            .expect("smooth union");
+        let smooth_comp = &lib.compounds[smooth_id.0 as usize];
+        assert_ne!(
+            smooth_comp.flags & compound_flags::HAS_SMOOTH_BOOL,
+            0,
+            "smooth union must set HAS_SMOOTH_BOOL (flags {:#x})",
+            smooth_comp.flags
+        );
+        let smooth_plan = compound_gas_plan(&lib, smooth_comp);
+        assert_eq!(smooth_plan, CompoundGasPlan::SmoothSdf);
+        assert_eq!(smooth_plan.sbt_offset(), CSG_SBT_SDF_OFFSET);
+        let mut smooth_aabbs = Vec::new();
+        let smooth_entries = pack_compound_batch_aabbs(&lib, &[*smooth_comp], &mut smooth_aabbs);
+        assert_eq!(smooth_entries.len(), 1);
+        assert_eq!(smooth_entries[0].aabb_count, 1);
+        assert_eq!(smooth_entries[0].primitive_offset, 0);
+        assert_eq!(smooth_entries[0].sbt_offset, CSG_SBT_SDF_OFFSET);
+        assert_eq!(smooth_aabbs.len(), 1);
 
         // Flight stats path counts follow the same plans: 1 single, 2 pure union, 1 first-hit
         // union, 1 RPN.

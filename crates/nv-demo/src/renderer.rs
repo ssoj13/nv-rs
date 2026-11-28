@@ -84,11 +84,18 @@ const EMBEDDED_RAYTRACER_PTX: &str = concat!(
     "\0"
 );
 #[cfg(has_embedded_ptx)]
+const EMBEDDED_CSG_SDF_PTX: &str = concat!(
+    include_str!(concat!(env!("OUT_DIR"), "/csg_sdf.ptx")),
+    "\0"
+);
+#[cfg(has_embedded_ptx)]
 const EMBEDDED_TONEMAP_PTX: &str =
     concat!(include_str!(concat!(env!("OUT_DIR"), "/tonemap.ptx")), "\0");
 
 #[cfg(not(has_embedded_ptx))]
 const RAYTRACER_CU: &str = include_str!("../shaders/raytracer.cu");
+#[cfg(not(has_embedded_ptx))]
+const CSG_SDF_CU: &str = include_str!("../shaders/csg_sdf.cu");
 #[cfg(not(has_embedded_ptx))]
 // NVRTC has no include path here: the overlay record header is prepended, and tonemap.cu skips
 // its `#include "overlay_segment.cuh"` when the header guard is already defined.
@@ -97,9 +104,21 @@ const TONEMAP_CU: &str = concat!(
     include_str!("../shaders/tonemap.cu")
 );
 
+/// Directory holding `nv-demo` `.cu`/`.cuh` shaders (`launch_params.cuh`, `raytracer.cu`, `csg_sdf.cu`).
+const SHADERS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+
+/// Embedded fallback contents of `launch_params.cuh` for PTX cache hashing.
+const LAUNCH_PARAMS_CUH: &str = include_str!("../shaders/launch_params.cuh");
+
+/// Absolute path of `launch_params.cuh` read for PTX cache invalidation during `ReloadShader`.
+const LAUNCH_PARAMS_CUH_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/launch_params.cuh");
+
 /// Absolute path of the ray-tracing shader read by `ReloadShader`, independent of the working
 /// directory the binary was launched from.
 const RAYTRACER_CU_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/raytracer.cu");
+
+/// Absolute path of the strict-FP32 smooth-Boolean SDF intersection shader read by `ReloadShader`.
+const CSG_SDF_CU_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/csg_sdf.cu");
 
 /// One DLSS quality preset: the persisted/UI `id` (`DemoSettings::dlss_quality`), its label, and the
 /// NGX mode it selects.
@@ -1584,44 +1603,90 @@ fn cu_module_function(module: cu::CUmodule, name: &CStr) -> Result<cu::CUfunctio
     Ok(func)
 }
 
+/// Returns the current `launch_params.cuh` bytes (from disk when present so `ReloadShader`
+/// invalidates the PTX cache on header edits, else the embedded copy).
+fn launch_params_cache_blob() -> Vec<u8> {
+    std::fs::read(LAUNCH_PARAMS_CUH_PATH)
+        .unwrap_or_else(|_| LAUNCH_PARAMS_CUH.as_bytes().to_vec())
+}
+
 /// Include directories and extra PTX cache-key blobs (OptiX header-set digest, the CSG evaluator
-/// text `csg_device::CSG_EVAL_CUH`, which csg-rs names as the cache key of its device source)
-/// for compiling `raytracer.cu`.
+/// text `csg_device::CSG_EVAL_CUH`, and `launch_params.cuh`) for compiling `raytracer.cu`.
 fn raytracer_ptx_inputs() -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
     let optix = optix_headers()?;
-    let mut include_dirs = Vec::with_capacity(3);
+    let mut include_dirs = Vec::with_capacity(4);
     include_dirs.push(optix.include.clone());
     if let Some(p) = find_cuda_include() {
         include_dirs.push(p);
     }
     include_dirs.push(csg_device::csg_eval_cuh_dir().to_string());
+    include_dirs.push(SHADERS_DIR.to_string());
     Ok((
         include_dirs,
         vec![
             optix.digest.to_vec(),
             csg_device::CSG_EVAL_CUH.as_bytes().to_vec(),
+            launch_params_cache_blob(),
         ],
     ))
 }
 
-/// Compiles `raytracer.cu` source `src` through the PTX cache and builds the OptiX pipeline from
-/// it. A cached image that OptiX rejects is evicted and recompiled once ([`load_ptx_cached`]).
+/// Include directories and extra PTX cache-key blobs (OptiX header-set digest, `CSG_PRELUDE_CUH`,
+/// `CSG_BK_SDF_CUH`, and `launch_params.cuh`) for compiling strict-FP32 `csg_sdf.cu`.
+fn csg_sdf_ptx_inputs() -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
+    let optix = optix_headers()?;
+    let mut include_dirs = Vec::with_capacity(4);
+    include_dirs.push(optix.include.clone());
+    if let Some(p) = find_cuda_include() {
+        include_dirs.push(p);
+    }
+    include_dirs.push(csg_device::csg_eval_cuh_dir().to_string());
+    include_dirs.push(SHADERS_DIR.to_string());
+    Ok((
+        include_dirs,
+        vec![
+            optix.digest.to_vec(),
+            csg_device::CSG_PRELUDE_CUH.as_bytes().to_vec(),
+            csg_device::CSG_BK_SDF_CUH.as_bytes().to_vec(),
+            launch_params_cache_blob(),
+        ],
+    ))
+}
+
+/// Compiles `raytracer.cu` (`rt_src`, fast-math) and `csg_sdf.cu` (`sdf_src`, strict IEEE-754
+/// FP32) through the PTX cache and builds the OptiX pipeline from both modules. A cached image
+/// that OptiX rejects is evicted and recompiled once ([`load_ptx_cached`] /
+/// [`load_ptx_cached_with_math`]).
 ///
 /// [`load_ptx_cached`]: crate::gpu_export::load_ptx_cached
+/// [`load_ptx_cached_with_math`]: crate::gpu_export::load_ptx_cached_with_math
 fn raytracer_pipeline_from_source(
-    src: &str,
+    rt_src: &str,
+    sdf_src: &str,
     optix_ctx: &Arc<DeviceContext>,
     stream: &Stream,
 ) -> Result<OptixPipelineSet, String> {
-    let (include_dirs, blobs) = raytracer_ptx_inputs()?;
-    let blob_refs: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+    let (rt_incs, rt_blobs) = raytracer_ptx_inputs()?;
+    let rt_blob_refs: Vec<&[u8]> = rt_blobs.iter().map(Vec::as_slice).collect();
+    let (sdf_incs, sdf_blobs) = csg_sdf_ptx_inputs()?;
+    let sdf_blob_refs: Vec<&[u8]> = sdf_blobs.iter().map(Vec::as_slice).collect();
     crate::gpu_export::load_ptx_cached(
-        src,
+        rt_src,
         "raytracer.cu",
         "compute_75",
-        &include_dirs,
-        &blob_refs,
-        |ptx| build_optix_pipeline(optix_ctx, stream, ptx),
+        &rt_incs,
+        &rt_blob_refs,
+        |rt_ptx| {
+            crate::gpu_export::load_ptx_cached_with_math(
+                sdf_src,
+                "csg_sdf.cu",
+                "compute_75",
+                &sdf_incs,
+                &sdf_blob_refs,
+                nvrtc::MathMode::StrictF32,
+                |sdf_ptx| build_optix_pipeline(optix_ctx, stream, rt_ptx, sdf_ptx),
+            )
+        },
     )
 }
 
@@ -1756,6 +1821,7 @@ fn build_optix_pipeline(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Stream,
     rt_ptx: &[u8],
+    sdf_ptx: &[u8],
 ) -> Result<OptixPipelineSet, String> {
     let mut opts = PipelineOptions::new("params", std::mem::size_of::<LaunchParams>(), 8)
         .map_err(|e| format!("PipelineOptions: {e}"))?;
@@ -1765,7 +1831,10 @@ fn build_optix_pipeline(
         (optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
             | optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE) as u32;
     opts.opacity_micromaps = true;
-    let module = compile_optix_module_parallel(optix_ctx, &ModuleOptions::default(), &opts, rt_ptx)?;
+    let mod_opts = ModuleOptions::default();
+    let module = compile_optix_module_parallel(optix_ctx, &mod_opts, &opts, rt_ptx)?;
+    let csg_sdf_module = compile_optix_module_parallel(optix_ctx, &mod_opts, &opts, sdf_ptx)
+        .map_err(|e| format!("csg_sdf module: {e}"))?;
 
     let raygen =
         ProgramGroup::raygen(&module, "__raygen__render").map_err(|e| format!("raygen: {e}"))?;
@@ -1777,8 +1846,10 @@ fn build_optix_pipeline(
     let miss_shadow =
         ProgramGroup::miss(&module, "__miss__shadow").map_err(|e| format!("miss_shadow: {e}"))?;
 
-    // Paired `[primary, shadow]` hit groups (`SBT_STRIDE = 2`, 14 records total):
-    // 0,1: Floor/Mesh/Neon | 2,3: Fractal | 4,5: Sphere | 6,7: OMM | 8,9: CSG RPN | 10,11: CSG Prim/pure-union Multi-AABB | 12,13: CSG first-hit-union Multi-AABB
+    // Paired `[primary, shadow]` hit groups (`SBT_STRIDE = 2`, 16 records total):
+    // 0,1: Floor/Mesh/Neon | 2,3: Fractal | 4,5: Sphere | 6,7: OMM | 8,9: CSG RPN |
+    // 10,11: CSG Prim/pure-union Multi-AABB | 12,13: CSG first-hit-union Multi-AABB |
+    // 14,15: CSG smooth-Boolean strict-FP32 SDF (`csg_sdf.cu`)
     let hit_floor = ProgramGroup::hit_group(
         optix_ctx,
         HitGroup {
@@ -1905,6 +1976,27 @@ fn build_optix_pipeline(
         },
     )
     .map_err(|e| format!("hit_csg_union_shadow: {e}"))?;
+    // Smooth-Boolean compounds (`HAS_SMOOTH_BOOL`, SBT 14 & 15): strict IEEE-754 FP32 SDF
+    // sphere-tracing intersection programs isolated in `csg_sdf_module`, paired with the main
+    // module's `__closesthit__csg` and `__closesthit__shadow`.
+    let hit_csg_sdf = ProgramGroup::hit_group(
+        optix_ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__csg")),
+            intersection: Some((&csg_sdf_module, "__intersection__csg_sdf")),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("hit_csg_sdf: {e}"))?;
+    let hit_csg_sdf_shadow = ProgramGroup::hit_group(
+        optix_ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__shadow")),
+            intersection: Some((&csg_sdf_module, "__intersection__csg_sdf_shadow")),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("hit_csg_sdf_shadow: {e}"))?;
 
     let groups = [
         raygen.clone(),
@@ -1926,6 +2018,8 @@ fn build_optix_pipeline(
         hit_csg_prim_shadow.clone(),
         hit_csg_union.clone(),
         hit_csg_union_shadow.clone(),
+        hit_csg_sdf.clone(),
+        hit_csg_sdf_shadow.clone(),
     ];
     let (pipeline, _) = Pipeline::new(
         optix_ctx,
@@ -1959,6 +2053,8 @@ fn build_optix_pipeline(
         SbtRecord::new(&hit_csg_prim_shadow, 0u32).map_err(|e| format!("sbt hit11: {e}"))?,
         SbtRecord::new(&hit_csg_union, 0u32).map_err(|e| format!("sbt hit12: {e}"))?,
         SbtRecord::new(&hit_csg_union_shadow, 0u32).map_err(|e| format!("sbt hit13: {e}"))?,
+        SbtRecord::new(&hit_csg_sdf, 0u32).map_err(|e| format!("sbt hit14: {e}"))?,
+        SbtRecord::new(&hit_csg_sdf_shadow, 0u32).map_err(|e| format!("sbt hit15: {e}"))?,
     ];
     let sbt = ShaderBindingTable::new(
         stream,
@@ -2731,7 +2827,12 @@ fn initial_pipeline(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Stream,
 ) -> Result<OptixPipelineSet, String> {
-    build_optix_pipeline(optix_ctx, stream, EMBEDDED_RAYTRACER_PTX.as_bytes())
+    build_optix_pipeline(
+        optix_ctx,
+        stream,
+        EMBEDDED_RAYTRACER_PTX.as_bytes(),
+        EMBEDDED_CSG_SDF_PTX.as_bytes(),
+    )
 }
 
 #[cfg(not(has_embedded_ptx))]
@@ -2739,7 +2840,7 @@ fn initial_pipeline(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Stream,
 ) -> Result<OptixPipelineSet, String> {
-    raytracer_pipeline_from_source(RAYTRACER_CU, optix_ctx, stream)
+    raytracer_pipeline_from_source(RAYTRACER_CU, CSG_SDF_CU, optix_ctx, stream)
 }
 
 fn init_optix(
@@ -6191,11 +6292,16 @@ pub fn spawn_render_thread(
                                 EnginePhase::CompilingOptix,
                             ));
                             let disk_path = PathBuf::from(RAYTRACER_CU_PATH);
+                            let sdf_path = PathBuf::from(CSG_SDF_CU_PATH);
                             let res = std::fs::read_to_string(&disk_path)
                                 .map_err(|e| format!("Read {}: {e}", disk_path.display()))
-                                .and_then(|src| {
+                                .and_then(|rt_src| {
+                                    let sdf_src = std::fs::read_to_string(&sdf_path).map_err(
+                                        |e| format!("Read {}: {e}", sdf_path.display()),
+                                    )?;
                                     raytracer_pipeline_from_source(
-                                        &src,
+                                        &rt_src,
+                                        &sdf_src,
                                         &rig._optix_ctx,
                                         &rig.stream,
                                     )

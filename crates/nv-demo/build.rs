@@ -1,7 +1,9 @@
-//! Build-time PTX precompilation for `nv-demo` shaders (`raytracer.cu` and `tonemap.cu`).
+//! Build-time PTX precompilation for `nv-demo` shaders (`raytracer.cu`, `csg_sdf.cu`, and `tonemap.cu`).
 //!
-//! Compiles both `.cu` sources to `$OUT_DIR/*.ptx` via `nvcc` when CUDA + OptiX headers are
+//! Compiles all three `.cu` sources to `$OUT_DIR/*.ptx` via `nvcc` when CUDA + OptiX headers are
 //! available so `nv-demo` binaries start without runtime NVRTC or `<optix.h>` on target machines.
+//! `csg_sdf.cu` is always compiled with strict IEEE-754 FP32 (`strict_f32 = true`, no
+//! `--use_fast_math`) to preserve subnormal and root-finding precision in smooth-Boolean SDF rays.
 //! The OptiX SDK is chosen by `src/optix_sdk.rs`, the same module the runtime NVRTC path uses.
 
 use std::env;
@@ -180,7 +182,9 @@ fn stage_if_changed(src: &Path, dst: &Path) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_ptx)");
+    println!("cargo:rerun-if-changed=shaders/launch_params.cuh");
     println!("cargo:rerun-if-changed=shaders/raytracer.cu");
+    println!("cargo:rerun-if-changed=shaders/csg_sdf.cu");
     println!("cargo:rerun-if-changed=shaders/tonemap.cu");
     println!("cargo:rerun-if-changed=shaders/overlay_segment.cuh");
     println!("cargo:rerun-if-changed=src/optix_sdk.rs");
@@ -220,6 +224,7 @@ fn main() {
     );
 
     let rt_out = out_dir.join("raytracer.ptx");
+    let sdf_out = out_dir.join("csg_sdf.ptx");
     let tm_out = out_dir.join("tonemap.ptx");
     if let Err(err) = compile_ptx(
         &nvcc,
@@ -227,6 +232,16 @@ fn main() {
         &rt_out,
         &[optix_inc.as_path(), csg_inc.as_path()],
         strict_f32,
+    ) {
+        println!("cargo:warning={err}");
+        return;
+    }
+    if let Err(err) = compile_ptx(
+        &nvcc,
+        Path::new("shaders/csg_sdf.cu"),
+        &sdf_out,
+        &[optix_inc.as_path(), csg_inc.as_path()],
+        true,
     ) {
         println!("cargo:warning={err}");
         return;

@@ -5,6 +5,7 @@
 #define CSG_SKIP_ROAD_TILE_IN_PRIM_IDX
 #include "csg_eval.cuh"
 #include "launch_params.cuh"
+#include "cache_desc.cuh"
 
 // Hidden-line wireframe G-buffer pass (`wireframe.rs`): one pixel-centre primary ray per pixel.
 // out_normal_f32 = (packed octahedral normal, object diameter, depth, instance key bits;
@@ -111,10 +112,15 @@ static_assert(__builtin_offsetof(NvPickRecord, frame) == 28, "NvPickRecord::fram
 #define NV_IS_GROUPS 12u
 #define NV_IS_STRIPES 32u
 
-// Visibility mask of every render ray (camera, bounce, shadow, probe, SDG). Bit 0x80 is reserved
-// for csg-rs LINES_OCCLUDER rays (semantic_filter.rs LINES_OCCLUDER_MASK): an instance hidden by
-// the category filter keeps only that bit, so render rays never traverse it.
-#define NV_RENDER_RAY_MASK 0x7Fu
+// Partitioned OptiX ray visibility masks (bit 0x80 is reserved for csg-rs LINES_OCCLUDER rays,
+// `semantic_filter.rs::LINES_OCCLUDER_MASK`; hidden instances keep only 0x80):
+//   0x01: visible to radiance / probe / SDG rays
+//   0x02: casts shadows (cleared when CSG_INST_FLAG_CAST_SHADOW == 0; RT Cores skip in 0 SM cycles)
+//   0x04: static scene geometry (cleared on DYNAMIC/MOTION_BLUR/CROWD_BONE for sun-column bake)
+#define NV_VIS_MASK_RADIANCE 0x01u
+#define NV_VIS_MASK_SHADOW   0x02u
+#define NV_VIS_MASK_STATIC   0x04u
+#define NV_RENDER_RAY_MASK   NV_VIS_MASK_RADIANCE
 
 // True for the one raygen thread that answers this launch's pick (uniform `false` otherwise).
 static __forceinline__ __device__ bool nv_pick_here(uint3 idx) {
@@ -2740,12 +2746,40 @@ static __forceinline__ __device__ bool trace_shadow(float3 origin, float3 dir, f
         (OptixTraversableHandle)params.handle,
         origin, dir,
         1.0e-5f, max_t, 0.0f,
-        OptixVisibilityMask(NV_RENDER_RAY_MASK),
+        OptixVisibilityMask(NV_VIS_MASK_SHADOW),
         OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
         1, 2, 1,
         hit
     );
     return hit != 0u;
+}
+
+// L1.2 Coarse Analytical Sun-Visibility accelerated directional sun shadow trace.
+// Uses the 256x32x256 2-bit macro-cell grid to skip long city traversals when provably LIT or
+// OCCLUDED, while preserving exact short-range contact/dynamic shadows and full BOUNDARY rays.
+static __forceinline__ __device__ bool trace_sun_shadow(
+    const NvCacheDesc* desc,
+    float3 origin,
+    float3 sdir,
+    float max_t,
+    int step
+) {
+    if (desc && (desc->rc_flags & NV_CACHE_FLAG_SUN_VIS) != 0u) {
+        const unsigned int code = nv_sun_vis_query(desc, origin);
+        if (code == NV_SUN_VIS_OCCLUDED) {
+            return true;
+        }
+        if (code == NV_SUN_VIS_LIT) {
+            if (step >= 1) {
+                return false;
+            }
+            return trace_shadow(origin, sdir, fminf(max_t, 4.0f));
+        }
+        if (code == NV_SUN_VIS_DYNAMIC_CORRIDOR) {
+            return trace_shadow(origin, sdir, fminf(max_t, 25.0f));
+        }
+    }
+    return trace_shadow(origin, sdir, max_t);
 }
 
 static __forceinline__ __device__ float3 turbo_colormap(float t) {
@@ -3003,6 +3037,11 @@ extern "C" __global__ void __raygen__render() {
     float3 ctr_diffuse = make_float3(0.0f, 0.0f, 0.0f);
     float3 ctr_specular = make_float3(0.0f, 0.0f, 0.0f);
 
+    const NvCacheDesc* cache_desc = (!aov_aa && params.cache_desc_ptr != 0ull)
+        ? reinterpret_cast<const NvCacheDesc*>(params.cache_desc_ptr)
+        : nullptr;
+    const unsigned int pixel_id = idx.y * params.width + idx.x;
+
     for (unsigned int s = 0; s < loop_spp; ++s) {
         if (aov_aa) {
             first_has_hit = false;
@@ -3124,6 +3163,11 @@ extern "C" __global__ void __raygen__render() {
         float water_depth_accum = 0.0f;
         float water_foam_gain = 1.0f;
         float water_surface_y = 0.0f;
+        bool prev_rough_diffuse = false;
+        bool rc_updating = false;
+        unsigned long long rc_update_key = 0ull;
+        float3 rc_entry_throughput = make_float3(1.0f, 1.0f, 1.0f);
+        float3 rc_radiance_before = make_float3(0.0f, 0.0f, 0.0f);
         for (int step = 0; step < 22; ++step) {
             if (bounce >= max_bounces) break;
             if (bounce >= 2) {
@@ -3365,6 +3409,7 @@ extern "C" __global__ void __raygen__render() {
                                 ++bounce;
                             }
                         }
+                        prev_rough_diffuse = false;
                         continue;
                     }
 
@@ -3390,7 +3435,7 @@ extern "C" __global__ void __raygen__render() {
                     if ((ndotl_w > 0.0f || (!is_pool && pr.water_height > 0.04f)) && params.enable_shadows != 0u) {
                         float3 jitter = make_float3(rand01(seed) - 0.5f, rand01(seed) - 0.5f, rand01(seed) - 0.5f);
                         float3 sdir = f3_norm(f3_add(sun_dir, f3_mul(jitter, 0.020f)));
-                        w_occluded = trace_shadow(biased_w, sdir, 1500.0f);
+                        w_occluded = trace_sun_shadow(cache_desc, biased_w, sdir, 1500.0f, step);
                     }
 
                     // 1. Direct sun specular glitter (Toksvig-filtered roughness prevents horizon shimmer)
@@ -3429,6 +3474,7 @@ extern "C" __global__ void __raygen__render() {
                         dir = sample_cosine_hemisphere(n, seed);
                         origin = biased_w;
                         throughput = f3_mul3(throughput, foam_col);
+                        prev_rough_diffuse = true;
                         ++bounce;
                         continue;
                     }
@@ -3475,6 +3521,7 @@ extern "C" __global__ void __raygen__render() {
                             ++bounce;
                         }
                     }
+                    prev_rough_diffuse = false;
                     continue;
                 }
 
@@ -3615,6 +3662,7 @@ extern "C" __global__ void __raygen__render() {
                             ++bounce;
                         }
                     }
+                    prev_rough_diffuse = false;
                     continue;
                 }
 
@@ -3639,6 +3687,47 @@ extern "C" __global__ void __raygen__render() {
                     break;
                 }
 
+                // L1.1 World-Space Radiance Hash Cache (`bounce >= 1` opaque rough diffuse surfaces only;
+                // never touches primary G-buffer `step == 0`, glass, water, mirrors, or emissive signs).
+                if (step >= 1
+                    && prev_rough_diffuse
+                    && rough >= 0.15f
+                    && hit_t >= 1.5f
+                    && !hit_from_underwater
+                    && max_em <= 1.0e-4f
+                    && cache_desc
+                    && (cache_desc->rc_flags & NV_CACHE_FLAG_RC) != 0u)
+                {
+                    const unsigned long long rc_key = nv_rc_compute_key(
+                        hit_pos,
+                        n,
+                        make_float3(cache_desc->rc_cam_x, cache_desc->rc_cam_y, cache_desc->rc_cam_z),
+                        cache_desc->rc_base_cell_m,
+                        cache_desc->rc_pixel_angle
+                    );
+                    float3 L_cached = make_float3(0.0f, 0.0f, 0.0f);
+                    unsigned int rc_slot = NV_RC_INVALID_SLOT;
+                    const bool rc_hit = nv_rc_probe(cache_desc, rc_key, &L_cached, &rc_slot);
+                    const bool is_updater = (((pixel_id ^ cache_desc->rc_frame_idx ^ s) & 15u) == 0u);
+                    if (rc_hit && (!is_updater || rc_updating)) {
+                        sample_col = f3_add(sample_col, f3_mul3(throughput, L_cached));
+                        break;
+                    }
+                    if (!rc_updating && fminf(throughput.x, fminf(throughput.y, throughput.z)) > 0.02f) {
+                        bool is_static_hit = true;
+                        if (params.csg_instances != 0ull && p6 < params.csg_instance_count) {
+                            const uint4 rc_meta = load_csg_instance_meta(p6);
+                            is_static_hit = ((rc_meta.w & (CSG_INST_FLAG_MOTION_BLUR | CSG_INST_FLAG_CROWD_BONE)) == 0u);
+                        }
+                        if (is_static_hit) {
+                            rc_updating = true;
+                            rc_update_key = rc_key;
+                            rc_entry_throughput = throughput;
+                            rc_radiance_before = sample_col;
+                        }
+                    }
+                }
+
                 float ray_bias = fmaxf(0.001f, hit_t * 0.0004f);
                 float3 biased_origin = f3_add(hit_pos, f3_mul(n, ray_bias));
                 float ndotl = fmaxf(0.0f, f3_dot(n, sun_dir));
@@ -3655,7 +3744,7 @@ extern "C" __global__ void __raygen__render() {
                             float t_surf = (water_surface_y - hit_pos.y) / sdir.y + 0.06f;
                             shadow_org = f3_add(hit_pos, f3_mul(sdir, t_surf));
                         }
-                        occluded = trace_shadow(shadow_org, sdir, 1500.0f);
+                        occluded = trace_sun_shadow(cache_desc, shadow_org, sdir, 1500.0f, step);
                     }
                     if (!occluded) {
                         float3 sun_rad = f3_mul3(sun_radiance(params.fractal_r1[3]), solar_water_atten);
@@ -3690,6 +3779,7 @@ extern "C" __global__ void __raygen__render() {
                     origin = biased_origin;
                     // Clearcoat is neutral white Fresnel reflection (preserves crisp sky/lamp reflections)
                     throughput = f3_mul(throughput, 0.88f);
+                    prev_rough_diffuse = (cc_rough >= 0.35f);
                 } else if (u_lobe < p_coat + p_spec) {
                     dir = f3_norm(f3_add(refl_dir, f3_mul(diff_dir, rough)));
                     origin = biased_origin;
@@ -3700,10 +3790,12 @@ extern "C" __global__ void __raygen__render() {
                         f3_mul(base_col, metallic)
                     );
                     throughput = f3_mul3(throughput, spec_col);
+                    prev_rough_diffuse = (rough >= 0.35f);
                 } else {
                     dir = diff_dir;
                     origin = biased_origin;
                     throughput = f3_mul3(throughput, base_col);
+                    prev_rough_diffuse = true;
                 }
                 ++bounce;
                 continue;
@@ -3777,6 +3869,7 @@ extern "C" __global__ void __raygen__render() {
                         ++bounce;
                     }
                 }
+                prev_rough_diffuse = false;
                 continue;
             }
 
@@ -3914,7 +4007,7 @@ extern "C" __global__ void __raygen__render() {
                 if (params.enable_shadows != 0u) {
                     float3 jitter = make_float3(rand01(seed) - 0.5f, rand01(seed) - 0.5f, rand01(seed) - 0.5f);
                     float3 sdir = f3_norm(f3_add(sun_dir, f3_mul(jitter, 0.028f)));
-                    occluded = trace_shadow(biased_origin, sdir, 1000.0f);
+                    occluded = trace_sun_shadow(cache_desc, biased_origin, sdir, 1000.0f, step);
                 }
                 if (!occluded) {
                     float3 sun_rad = sun_radiance(params.fractal_r1[3]);
@@ -3939,7 +4032,23 @@ extern "C" __global__ void __raygen__render() {
             dir = do_spec ? spec_dir : diff_dir;
             origin = biased_origin;
             throughput = f3_mul3(throughput, base_col);
+            prev_rough_diffuse = (!do_spec || rough >= 0.35f);
             ++bounce;
+        }
+
+        if (rc_updating && cache_desc) {
+            const float3 delta = f3_sub(sample_col, rc_radiance_before);
+            float3 L_out = make_float3(
+                (rc_entry_throughput.x > 1.0e-4f) ? (delta.x / rc_entry_throughput.x) : 0.0f,
+                (rc_entry_throughput.y > 1.0e-4f) ? (delta.y / rc_entry_throughput.y) : 0.0f,
+                (rc_entry_throughput.z > 1.0e-4f) ? (delta.z / rc_entry_throughput.z) : 0.0f
+            );
+            if (isfinite(L_out.x) && isfinite(L_out.y) && isfinite(L_out.z)) {
+                L_out.x = fminf(fmaxf(L_out.x, 0.0f), NV_RC_MAX_SAMPLE_RADIANCE);
+                L_out.y = fminf(fmaxf(L_out.y, 0.0f), NV_RC_MAX_SAMPLE_RADIANCE);
+                L_out.z = fminf(fmaxf(L_out.z, 0.0f), NV_RC_MAX_SAMPLE_RADIANCE);
+                nv_rc_accum(cache_desc, rc_update_key, L_out);
+            }
         }
 
         if (aov_aa) {
@@ -4184,6 +4293,108 @@ extern "C" __global__ void __raygen__sdg_keypoints() {
     // Same IDs as the SDG EXR `instance.id` channel; 0xFFFFFFFF = unobstructed.
     unsigned int blocker_uid = (p0 != 0u) ? hit_instance_id(p0, p6) : 0xFFFFFFFFu;
     ((unsigned int*)params.sdg_ray_results)[idx.x] = blocker_uid;
+}
+
+// One-shot `512x512` OptiX analytical column-span bake (`L1.2` Sun-Visibility Cache).
+// Traces vertical downward rays (`+Y -> -Y`, `NV_VIS_MASK_STATIC = 0x04u`) against the static
+// CSG scene to record `(y_ground, y_top, y_ov0, y_ov1)` as `4 x f16` in `desc->sun_cols_ptr`.
+extern "C" __global__ void __raygen__bake_sun_cols() {
+    if (params.cache_desc_ptr == 0ull || params.handle == 0ull) return;
+    const NvCacheDesc* desc = reinterpret_cast<const NvCacheDesc*>(params.cache_desc_ptr);
+    const unsigned int col_dim = desc->sun_col_dim;
+    if (desc->sun_cols_ptr == 0ull || col_dim == 0u) return;
+
+    const uint3 idx = optixGetLaunchIndex();
+    if (idx.x >= col_dim || idx.y >= col_dim) return;
+
+    const float x = desc->sun_origin_x + ((float)idx.x + 0.5f) * desc->sun_col_cell_xz;
+    const float z = desc->sun_origin_z + ((float)idx.y + 0.5f) * desc->sun_col_cell_xz;
+    const float y_start = desc->sun_col_y_top;
+    const float y_min = desc->sun_col_y_min;
+    const float max_dist = fmaxf(1.0f, y_start - y_min);
+    const float3 down = make_float3(0.0f, -1.0f, 0.0f);
+
+    unsigned int p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0, p7 = 0;
+    optixTrace(
+        (OptixTraversableHandle)params.handle,
+        make_float3(x, y_start, z), down,
+        1.0e-3f, max_dist, 0.0f,
+        OptixVisibilityMask(NV_VIS_MASK_STATIC),
+        OPTIX_RAY_FLAG_NONE,
+        0, 2, 0,
+        p0, p1, p2, p3, p4, p5, p6, p7
+    );
+
+    uint2 packed = nv_sun_col_pack(
+        NV_SUN_COL_EMPTY_Y,
+        NV_SUN_COL_EMPTY_Y,
+        NV_SUN_COL_EMPTY_Y,
+        NV_SUN_COL_EMPTY_Y
+    );
+    if (p0 != 0u) {
+        const float y1 = y_start - __uint_as_float(p1);
+        float y_ground = y1;
+        float y_top = y1;
+        float y_ov0 = NV_SUN_COL_EMPTY_Y;
+        float y_ov1 = NV_SUN_COL_EMPTY_Y;
+
+        // Continuation probe below `y1` to capture bridge decks / canopies / overhangs `[y_ov0, y_ov1]`.
+        if (y1 > y_min + 2.5f) {
+            const float y2_org = y1 - 0.15f;
+            const float d2_max = fmaxf(0.5f, y2_org - y_min);
+            unsigned int q0 = 0, q1 = 0, q2 = 0, q3 = 0, q4 = 0, q5 = 0, q6 = 0, q7 = 0;
+            optixTrace(
+                (OptixTraversableHandle)params.handle,
+                make_float3(x, y2_org, z), down,
+                1.0e-3f, d2_max, 0.0f,
+                OptixVisibilityMask(NV_VIS_MASK_STATIC),
+                OPTIX_RAY_FLAG_NONE,
+                0, 2, 0,
+                q0, q1, q2, q3, q4, q5, q6, q7
+            );
+            if (q0 != 0u) {
+                const float y2 = y2_org - __uint_as_float(q1);
+                const float ny2 = __uint_as_float(q3);
+                if (ny2 < -0.25f && y2 < y1 - 0.05f) {
+                    // Exited an elevated overhang/bridge slab at `y2`; find lower ground `y3`.
+                    y_ov0 = y2;
+                    y_ov1 = y1;
+                    y_ground = NV_SUN_COL_EMPTY_Y;
+                    if (y2 > y_min + 0.5f) {
+                        const float y3_org = y2 - 0.15f;
+                        const float d3_max = fmaxf(0.5f, y3_org - y_min);
+                        unsigned int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0, r5 = 0, r6 = 0, r7 = 0;
+                        optixTrace(
+                            (OptixTraversableHandle)params.handle,
+                            make_float3(x, y3_org, z), down,
+                            1.0e-3f, d3_max, 0.0f,
+                            OptixVisibilityMask(NV_VIS_MASK_STATIC),
+                            OPTIX_RAY_FLAG_NONE,
+                            0, 2, 0,
+                            r0, r1, r2, r3, r4, r5, r6, r7
+                        );
+                        if (r0 != 0u) {
+                            const float y3 = y3_org - __uint_as_float(r1);
+                            if (y3 < y2 - 0.5f) {
+                                y_ground = y3;
+                            }
+                        }
+                    }
+                    y_top = fmaxf(y_ground, y_ov1);
+                } else if (ny2 >= 0.25f && y2 < y1 - 2.0f) {
+                    // Thin canopy / balcony above ground without a separate exit face.
+                    y_ground = y2;
+                    y_ov0 = y1 - 0.5f;
+                    y_ov1 = y1;
+                    y_top = y1;
+                }
+            }
+        }
+        packed = nv_sun_col_pack(y_ground, y_top, y_ov0, y_ov1);
+    }
+
+    uint2* cols = reinterpret_cast<uint2*>(desc->sun_cols_ptr);
+    cols[idx.y * col_dim + idx.x] = packed;
 }
 
 extern "C" __global__ void __miss__miss() {
@@ -4656,10 +4867,11 @@ extern "C" __global__ void __intersection__csg_prim_shadow() {
     }
 }
 
-// Cell stride per hardware RT-Core sub-patch in a `RoadTerrainTile` GAS (`1 << 3 = 8` cells =
-// `32 m` on standard `4 m` tiles; mirrors `ROAD_PATCH_CELLS = 8` in `csg_scene_host.rs`).
-#define NV_ROAD_PATCH_SHIFT 3u
-#define NV_ROAD_PATCH_CELLS 8u
+// High-bit tag in `CustomPrimitives::primitive_offset` selecting `16x16`-cell sub-patches on flat
+// coastal `RoadTerrainTile` GASes (`shift = 4u`, `64 m` patches) vs standard `8x8`-cell (`shift = 3u`,
+// `32 m` patches) on hilly tiles. Mirrors `CSG_ROAD_PATCH_16_BIT` in `csg_scene_host.rs`.
+#define NV_ROAD_PATCH_16_BIT 0x80000000u
+#define NV_ROAD_PATCH_ID_MASK 0x7FFFFFFFu
 
 // Out-of-line semantic-filtered shadow fallback for `RoadTerrainTile` sub-patches: only invoked
 // when the viewport eye-filter hides a subset of road/curb/sidewalk/ground classes, keeping the
@@ -4686,9 +4898,10 @@ static __noinline__ __device__ bool nv_road_patch_shadow_filtered(
     return !nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id));
 }
 
-// Dedicated hardware RT-Core 8x8-cell sub-patch intersector for `SINGLE_PRIM` `ROAD_TERRAIN_TILE`
-// GASes (SBT offset 16, `CSG_SBT_ROAD_OFFSET`). Links ONLY `csg_intersect_road_terrain_patch_direct`
-// so OptiX RT Cores skip empty/occluded sub-patches front-to-back with minimal SM register usage.
+// Dedicated hardware RT-Core adaptive `8x8` / `16x16`-cell sub-patch intersector for `SINGLE_PRIM`
+// `ROAD_TERRAIN_TILE` GASes (SBT offset 16, `CSG_SBT_ROAD_OFFSET`). Links ONLY
+// `csg_intersect_road_terrain_patch_direct` so OptiX RT Cores skip empty/occluded sub-patches
+// front-to-back with minimal SM register usage.
 extern "C" __global__ void __intersection__csg_road() {
     nv_is_count(NV_IS_ROAD_TILE);
     if (params.csg_instances == 0ull || params.csg_compounds == 0ull
@@ -4722,18 +4935,21 @@ extern "C" __global__ void __intersection__csg_road() {
     const unsigned int grid_nz = (packed_dims >> 16u) & 0xFFFFu;
     if (grid_nx == 0u || grid_nz == 0u) return;
 
-    const unsigned int patch_id   = optixGetPrimitiveIndex();
-    const unsigned int patch_cols = (grid_nx + (NV_ROAD_PATCH_CELLS - 1u)) >> NV_ROAD_PATCH_SHIFT;
+    const unsigned int raw_id      = optixGetPrimitiveIndex();
+    const unsigned int patch_shift = (raw_id & NV_ROAD_PATCH_16_BIT) != 0u ? 4u : 3u;
+    const unsigned int patch_cells = 1u << patch_shift;
+    const unsigned int patch_id    = raw_id & NV_ROAD_PATCH_ID_MASK;
+    const unsigned int patch_cols  = (grid_nx + (patch_cells - 1u)) >> patch_shift;
     const unsigned int px  = patch_id % patch_cols;
     const unsigned int pz  = patch_id / patch_cols;
-    const unsigned int ix0 = px << NV_ROAD_PATCH_SHIFT;
-    const unsigned int iz0 = pz << NV_ROAD_PATCH_SHIFT;
+    const unsigned int ix0 = px << patch_shift;
+    const unsigned int iz0 = pz << patch_shift;
     if (ix0 >= grid_nx || iz0 >= grid_nz) return;
-    const unsigned int ix1 = (ix0 + NV_ROAD_PATCH_CELLS < grid_nx)
-        ? (ix0 + NV_ROAD_PATCH_CELLS)
+    const unsigned int ix1 = (ix0 + patch_cells < grid_nx)
+        ? (ix0 + patch_cells)
         : grid_nx;
-    const unsigned int iz1 = (iz0 + NV_ROAD_PATCH_CELLS < grid_nz)
-        ? (iz0 + NV_ROAD_PATCH_CELLS)
+    const unsigned int iz1 = (iz0 + patch_cells < grid_nz)
+        ? (iz0 + patch_cells)
         : grid_nz;
 
     float3 ro = optixGetObjectRayOrigin();
@@ -4804,18 +5020,21 @@ extern "C" __global__ void __intersection__csg_road_shadow() {
     const unsigned int grid_nz = (packed_dims >> 16u) & 0xFFFFu;
     if (grid_nx == 0u || grid_nz == 0u) return;
 
-    const unsigned int patch_id   = optixGetPrimitiveIndex();
-    const unsigned int patch_cols = (grid_nx + (NV_ROAD_PATCH_CELLS - 1u)) >> NV_ROAD_PATCH_SHIFT;
+    const unsigned int raw_id      = optixGetPrimitiveIndex();
+    const unsigned int patch_shift = (raw_id & NV_ROAD_PATCH_16_BIT) != 0u ? 4u : 3u;
+    const unsigned int patch_cells = 1u << patch_shift;
+    const unsigned int patch_id    = raw_id & NV_ROAD_PATCH_ID_MASK;
+    const unsigned int patch_cols  = (grid_nx + (patch_cells - 1u)) >> patch_shift;
     const unsigned int px  = patch_id % patch_cols;
     const unsigned int pz  = patch_id / patch_cols;
-    const unsigned int ix0 = px << NV_ROAD_PATCH_SHIFT;
-    const unsigned int iz0 = pz << NV_ROAD_PATCH_SHIFT;
+    const unsigned int ix0 = px << patch_shift;
+    const unsigned int iz0 = pz << patch_shift;
     if (ix0 >= grid_nx || iz0 >= grid_nz) return;
-    const unsigned int ix1 = (ix0 + NV_ROAD_PATCH_CELLS < grid_nx)
-        ? (ix0 + NV_ROAD_PATCH_CELLS)
+    const unsigned int ix1 = (ix0 + patch_cells < grid_nx)
+        ? (ix0 + patch_cells)
         : grid_nx;
-    const unsigned int iz1 = (iz0 + NV_ROAD_PATCH_CELLS < grid_nz)
-        ? (iz0 + NV_ROAD_PATCH_CELLS)
+    const unsigned int iz1 = (iz0 + patch_cells < grid_nz)
+        ? (iz0 + patch_cells)
         : grid_nz;
 
     float3 ro = optixGetObjectRayOrigin();

@@ -22,6 +22,7 @@ mod app_events;
 mod attr_editor;
 mod bench;
 mod csg_scene_host;
+mod cuda_cache;
 mod cuda_camera;
 mod cuda_crowd;
 mod cuda_ocean;

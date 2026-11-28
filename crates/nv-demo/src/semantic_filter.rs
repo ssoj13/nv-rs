@@ -488,9 +488,25 @@ mod tests {
         assert_eq!(visibility_mask(0x7F, InstanceFilter::Hidden), 0);
         assert_eq!(visibility_mask(0xFF, InstanceFilter::Partial), 0xFF);
         assert_eq!(visibility_mask(0xFF, InstanceFilter::Unaffected), 0xFF);
+        assert_eq!((0x01u8 | 0x02u8 | 0x04u8) & LINES_OCCLUDER_MASK, 0);
         let cu = include_str!("../shaders/raytracer.cu");
-        assert!(cu.contains("#define NV_RENDER_RAY_MASK 0x7Fu"), "render rays must skip the LINES_OCCLUDER bit");
-        assert!(!cu.contains("OptixVisibilityMask(255)"), "every trace uses NV_RENDER_RAY_MASK");
+        assert!(
+            cu.contains("#define NV_VIS_MASK_RADIANCE 0x01u"),
+            "radiance mask must stay disjoint from LINES_OCCLUDER (0x80)"
+        );
+        assert!(
+            cu.contains("#define NV_VIS_MASK_SHADOW   0x02u"),
+            "shadow mask must stay disjoint from LINES_OCCLUDER (0x80)"
+        );
+        assert!(
+            cu.contains("#define NV_VIS_MASK_STATIC   0x04u"),
+            "static sun-bake mask must stay disjoint from LINES_OCCLUDER (0x80)"
+        );
+        assert!(
+            cu.contains("#define NV_RENDER_RAY_MASK   NV_VIS_MASK_RADIANCE"),
+            "render rays must alias NV_VIS_MASK_RADIANCE and skip LINES_OCCLUDER"
+        );
+        assert!(!cu.contains("OptixVisibilityMask(255)"), "every trace uses partitioned NV_VIS_MASK_*");
     }
 
     #[test]

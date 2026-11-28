@@ -90,15 +90,59 @@ pub const CSG_SBT_UNION_OFFSET: u32 = 12;
 /// with shadow hit group `CSG_SBT_SDF_OFFSET + 1` (15) under `SBT_STRIDE = 2`.
 pub const CSG_SBT_SDF_OFFSET: u32 = 14;
 
-/// SBT hit-group offset for hardware RT-Core `8x8`-cell sub-patch `RoadTerrainTile` GASes
-/// (`__intersection__csg_road` + `__closesthit__csg`, paired with shadow hit group
-/// `CSG_SBT_ROAD_OFFSET + 1` (17) under `SBT_STRIDE = 2`).
+/// SBT hit-group offset for hardware RT-Core adaptive `8x8` / `16x16`-cell sub-patch
+/// `RoadTerrainTile` GASes (`__intersection__csg_road` + `__closesthit__csg`, paired with shadow
+/// hit group `CSG_SBT_ROAD_OFFSET + 1` (17) under `SBT_STRIDE = 2`).
 pub const CSG_SBT_ROAD_OFFSET: u32 = 16;
 
-/// Cell stride along X and Z per hardware RT-Core sub-patch in a `RoadTerrainTile` GAS (`8x8`
-/// cells = `32x32 m` on `4 m` tiles; `113x113` -> `15x15 = 225` patches). Mirrors
-/// `NV_ROAD_PATCH_SHIFT = 3u` / `NV_ROAD_PATCH_CELLS = 8u` in `shaders/raytracer.cu`.
-const ROAD_PATCH_CELLS: u32 = 8;
+/// OptiX visibility mask bit for primary/bounce radiance, probe, and SDG rays (`bit 0`).
+/// Mirrors `NV_VIS_MASK_RADIANCE` in `shaders/raytracer.cu`.
+pub const VIS_MASK_RADIANCE: u8 = 0x01;
+
+/// OptiX visibility mask bit for shadow rays (`bit 1`, cleared when `inst_flags::CAST_SHADOW` is
+/// clear so hardware RT Cores skip non-shadow-casters in 0 SM cycles).
+/// Mirrors `NV_VIS_MASK_SHADOW` in `shaders/raytracer.cu`.
+pub const VIS_MASK_SHADOW: u8 = 0x02;
+
+/// OptiX visibility mask bit for static scene geometry (`bit 2`, cleared on dynamic
+/// `DYNAMIC`/`MOTION_BLUR`/`CROWD_BONE` instances so `__raygen__bake_sun_cols` skips cars and
+/// pedestrians in hardware RT Cores). Mirrors `NV_VIS_MASK_STATIC` in `shaders/raytracer.cu`.
+pub const VIS_MASK_STATIC: u8 = 0x04;
+
+/// Computes the unfiltered OptiX visibility mask for a visible CSG instance from its `GpuInstance`
+/// `flags`, partitioning the lower bits into radiance (`0x01`), shadow (`0x02`), and static
+/// sun-column bake (`0x04`) while preserving `LINES_OCCLUDER_MASK` (`0x80`).
+#[inline]
+pub const fn csg_instance_base_mask(flags: u32) -> u8 {
+    let mut mask = sf::LINES_OCCLUDER_MASK | VIS_MASK_RADIANCE;
+    if (flags & inst_flags::CAST_SHADOW) != 0 {
+        mask |= VIS_MASK_SHADOW;
+    }
+    if (flags & (inst_flags::DYNAMIC | inst_flags::MOTION_BLUR | inst_flags::CROWD_BONE)) == 0 {
+        mask |= VIS_MASK_STATIC;
+    }
+    mask
+}
+
+/// Shift for standard `8x8`-cell (`32x32 m` on `4 m` tiles) sub-patches on hilly `RoadTerrainTile`
+/// GASes (`113x113` -> `15x15 = 225` patches). Mirrors adaptive `shift = 3u/4u` in `raytracer.cu`.
+const ROAD_PATCH_SHIFT_8: u32 = 3;
+
+/// Cell stride for standard `8x8`-cell sub-patches (`1 << 3 = 8`).
+#[cfg(test)]
+const ROAD_PATCH_CELLS: u32 = 1 << ROAD_PATCH_SHIFT_8;
+
+/// Shift for coarse `16x16`-cell (`64x64 m` on `4 m` tiles) sub-patches on flat coastal
+/// `RoadTerrainTile` GASes (`y_max_eff - min_cell_ymin < 2.5 m`, e.g. Marina del Rey), cutting
+/// BVH leaf count ~4x (`<= 8x8 = 64` patches) for grazing camera rays.
+const ROAD_PATCH_SHIFT_16: u32 = 4;
+
+/// Vertical relief threshold (m) below which a `RoadTerrainTile` uses `16x16`-cell sub-patches.
+const ROAD_FLAT_RELIEF_THRESHOLD_M: f32 = 2.5;
+
+/// High-bit tag in `CustomPrimitives::primitive_offset` selecting `16x16`-cell sub-patches on
+/// `CSG_SBT_ROAD_OFFSET` (SBT 16/17). Mirrors `NV_ROAD_PATCH_16_BIT` in `shaders/raytracer.cu`.
+const CSG_ROAD_PATCH_16_BIT: u32 = 1u32 << 31;
 
 /// High-bit tag packed into `CustomPrimitives::primitive_offset` for Multi-AABB `FINITE_REPEAT`
 /// leaves on `CSG_SBT_UNION_OFFSET` (SBT 12), leaving bit 31 clear for pure-prim `FirstHitUnion`
@@ -122,6 +166,13 @@ const SCENE_LRU_MAX_ENTRIES: usize = 4;
 
 /// Maximum combined estimated CPU byte budget for the `SceneBuilt` LRU cache (`512 MiB`).
 const SCENE_LRU_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum total resident GPU scene slots (active + cached) retained for `< 5 ms` hot switches
+/// between two scenes (e.g. `GundoOSM <-> Marina del Rey`) with 0 H2D uploads and 0 GAS rebuilds.
+const GPU_SCENE_CACHE_MAX_SLOTS: usize = 2;
+
+/// Combined VRAM byte budget (`128 MiB`) across active + cached GPU scene GASes and static buffers.
+const GPU_SCENE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Half extent (m) of the local AABB given to an `UNBOUNDED` compound (ground, ocean). It must
 /// exceed any camera-to-compound-origin distance plus the `CSG_VIEW_FAR_M` view range on the
@@ -307,7 +358,8 @@ fn repeat_geom_info(lib: &CompiledLibrary, rep_idx: u32) -> Option<RepeatGeomInf
 }
 
 /// Validated header/layout metadata for partitioning a `SINGLE_PRIM` `ROAD_TERRAIN_TILE`
-/// primitive into `patch_cols * patch_rows` tight `8x8`-cell hardware RT-Core sub-patch AABBs.
+/// primitive into `patch_cols * patch_rows` tight `8x8` or `16x16`-cell hardware RT-Core
+/// sub-patch AABBs.
 #[derive(Clone, Copy, Debug)]
 struct RoadTileSubPatchInfo {
     aux_offset: usize,
@@ -318,6 +370,7 @@ struct RoadTileSubPatchInfo {
     cell_z: f32,
     y_floor: f32,
     y_max_eff: f32,
+    patch_shift: u32,
     patch_cols: u32,
     patch_rows: u32,
     fwd_xform: Option<Mat3x4>,
@@ -329,17 +382,18 @@ impl RoadTileSubPatchInfo {
     fn push_patch_aabbs(&self, aux_planes: &[[f32; 4]], out: &mut Vec<Aabb>) {
         let grid_nx = self.layout.grid_nx as u32;
         let grid_nz = self.layout.grid_nz as u32;
+        let patch_cells = 1u32 << self.patch_shift;
         let cell_base = self.aux_offset + self.layout.cell_base;
         let min_y_hi = (self.y_floor + 0.1).min(self.y_max_eff);
         out.reserve((self.patch_cols as usize) * (self.patch_rows as usize));
         for pz in 0..self.patch_rows {
-            let iz0 = pz * ROAD_PATCH_CELLS;
-            let iz1 = (iz0 + ROAD_PATCH_CELLS).min(grid_nz);
+            let iz0 = pz * patch_cells;
+            let iz1 = (iz0 + patch_cells).min(grid_nz);
             let z0 = self.min_z + (iz0 as f32) * self.cell_z;
             let z1 = self.min_z + (iz1 as f32) * self.cell_z;
             for px in 0..self.patch_cols {
-                let ix0 = px * ROAD_PATCH_CELLS;
-                let ix1 = (ix0 + ROAD_PATCH_CELLS).min(grid_nx);
+                let ix0 = px * patch_cells;
+                let ix1 = (ix0 + patch_cells).min(grid_nx);
                 let x0 = self.min_x + (ix0 as f32) * self.cell_x;
                 let x1 = self.min_x + (ix1 as f32) * self.cell_x;
 
@@ -377,7 +431,9 @@ impl RoadTileSubPatchInfo {
 }
 
 /// Decodes and validates a `ROAD_TERRAIN_TILE` primitive's `aux_planes` header and Morton cell
-/// table for sub-patch multi-AABB GAS packing. Returns `None` for non-road or malformed tiles.
+/// table for adaptive sub-patch multi-AABB GAS packing (`16x16` cells when tile relief
+/// `y_max_eff - min_cell_ymin < 2.5 m`, else `8x8` cells). Returns `None` for non-road or
+/// malformed tiles.
 fn road_tile_sub_patch_info(lib: &CompiledLibrary, prim_idx: u32) -> Option<RoadTileSubPatchInfo> {
     let prim = lib.prims.get(prim_idx as usize)?;
     if prim.kind != prim_kind::ROAD_TERRAIN_TILE {
@@ -405,8 +461,28 @@ fn road_tile_sub_patch_info(lib: &CompiledLibrary, prim_idx: u32) -> Option<Road
     }
     let grid_nx = layout.grid_nx as u32;
     let grid_nz = layout.grid_nz as u32;
-    let patch_cols = grid_nx.div_ceil(ROAD_PATCH_CELLS);
-    let patch_rows = grid_nz.div_ceil(ROAD_PATCH_CELLS);
+    let cell_base = aux_offset + layout.cell_base;
+    let mut min_cell_ymin = f32::INFINITY;
+    for iz in 0..grid_nz {
+        for ix in 0..grid_nx {
+            let cell_idx = cell_base + (morton2d(ix, iz) as usize);
+            if let Some(w) = lib.aux_planes.get(cell_idx)
+                && w[0].is_finite()
+            {
+                min_cell_ymin = min_cell_ymin.min(w[0]);
+            }
+        }
+    }
+    let patch_shift = if min_cell_ymin.is_finite()
+        && (y_max_eff - min_cell_ymin) < ROAD_FLAT_RELIEF_THRESHOLD_M
+    {
+        ROAD_PATCH_SHIFT_16
+    } else {
+        ROAD_PATCH_SHIFT_8
+    };
+    let patch_cells = 1u32 << patch_shift;
+    let patch_cols = grid_nx.div_ceil(patch_cells);
+    let patch_rows = grid_nz.div_ceil(patch_cells);
     if patch_cols == 0 || patch_rows == 0 {
         return None;
     }
@@ -428,6 +504,7 @@ fn road_tile_sub_patch_info(lib: &CompiledLibrary, prim_idx: u32) -> Option<Road
         cell_z,
         y_floor,
         y_max_eff,
+        patch_shift,
         patch_cols,
         patch_rows,
         fwd_xform,
@@ -440,11 +517,13 @@ enum CompoundGasPlan {
     /// Single primitive (`op_count == 1`, `PUSH_PRIM`) -> 1-AABB GAS with `primitive_offset = prim_idx`, SBT 10.
     SinglePrim { prim_idx: u32 },
     /// Standalone `ROAD_TERRAIN_TILE` (`op_count == 1`, `PUSH_PRIM`) -> `patch_cols * patch_rows`
-    /// tight `8x8`-cell sub-patch AABBs inside the SAME terrain GAS (`primitive_offset = 0`), SBT 16.
+    /// tight adaptive `8x8` (`primitive_offset = 0`) or `16x16`-cell (`primitive_offset =
+    /// CSG_ROAD_PATCH_16_BIT`) sub-patch AABBs inside the SAME terrain GAS, SBT 16.
     RoadTileSubPatches {
         prim_idx: u32,
         grid_nx: u32,
         grid_nz: u32,
+        patch_shift: u32,
         patch_cols: u32,
         patch_rows: u32,
     },
@@ -572,6 +651,7 @@ fn compound_gas_plan_with_materials(
                     prim_idx,
                     grid_nx: info.layout.grid_nx as u32,
                     grid_nz: info.layout.grid_nz as u32,
+                    patch_shift: info.patch_shift,
                     patch_cols: info.patch_cols,
                     patch_rows: info.patch_rows,
                 };
@@ -1331,6 +1411,112 @@ impl<T: Pod> GrowDeviceBuffer<T> {
     fn active_bytes(&self) -> usize {
         self.len_elems * std::mem::size_of::<T>()
     }
+
+    fn allocated_bytes(&self) -> usize {
+        self.buf.as_ref().map_or(0, DeviceBuffer::len)
+    }
+}
+
+/// Owned static GPU state (per-compound OptiX GASes + compiled library buffers) for one cached
+/// [`CsgSceneKey`], enabling `< 5 ms` hot switches between two scenes with zero H2D copies and
+/// zero OptiX GAS rebuilds.
+#[derive(Default)]
+struct GpuSceneBundle {
+    compound_gases: Vec<Arc<Accel>>,
+    compound_sbt_offsets: Vec<u32>,
+    compound_semantic_masks: Vec<u64>,
+    compounds_buf: GrowDeviceBuffer<GpuCompound>,
+    ops_buf: GrowDeviceBuffer<GpuOp>,
+    prims_buf: GrowDeviceBuffer<GpuPrim>,
+    aux_planes_buf: GrowDeviceBuffer<[f32; 4]>,
+    guard_aabbs_buf: GrowDeviceBuffer<GpuAabb>,
+    repeats_buf: GrowDeviceBuffer<GpuRepeat>,
+    materials_buf: GrowDeviceBuffer<GpuMaterial>,
+    sign_text_bytes_buf: GrowDeviceBuffer<u8>,
+    static_gpu_bytes: usize,
+}
+
+impl GpuSceneBundle {
+    /// Exact total VRAM bytes owned by this bundle (all OptiX GAS buffers + static device buffers).
+    fn vram_bytes(&self) -> usize {
+        let gas_bytes: usize = self.compound_gases.iter().map(|g| g.size_bytes()).sum();
+        gas_bytes
+            .saturating_add(self.compounds_buf.allocated_bytes())
+            .saturating_add(self.ops_buf.allocated_bytes())
+            .saturating_add(self.prims_buf.allocated_bytes())
+            .saturating_add(self.aux_planes_buf.allocated_bytes())
+            .saturating_add(self.guard_aabbs_buf.allocated_bytes())
+            .saturating_add(self.repeats_buf.allocated_bytes())
+            .saturating_add(self.materials_buf.allocated_bytes())
+            .saturating_add(self.sign_text_bytes_buf.allocated_bytes())
+    }
+}
+
+/// Bounded VRAM-budgeted LRU cache of inactive GPU scene bundles (front = most recently used).
+///
+/// Enforces both a maximum total resident slot count (`max_slots`, covering active + cached scenes)
+/// and a strict VRAM byte budget (`max_bytes`) so eviction drops old GPU buffers cleanly before
+/// uploading a 3rd scene.
+struct GpuSceneLru<T> {
+    entries: VecDeque<(CsgSceneKey, usize, T)>,
+    max_slots: usize,
+    max_bytes: usize,
+}
+
+impl<T> GpuSceneLru<T> {
+    fn new(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_slots),
+            max_slots,
+            max_bytes,
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(_, b, _)| *b).sum()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Inserts an inactive scene bundle at the MRU front, evicting LRU entries that exceed
+    /// `max_slots` or `max_bytes`. Drops `value` immediately if it alone exceeds `max_bytes`.
+    fn insert(&mut self, key: CsgSceneKey, bytes: usize, value: T) {
+        if key.scene_idx == 0 || self.max_slots == 0 || bytes > self.max_bytes {
+            return;
+        }
+        self.entries.retain(|(k, _, _)| *k != key);
+        self.entries.push_front((key, bytes, value));
+        while self.entries.len() > self.max_slots || self.total_bytes() > self.max_bytes {
+            let _evicted = self.entries.pop_back();
+        }
+    }
+
+    /// Pops and returns the cached bundle matching `key`, if present.
+    fn take(&mut self, key: CsgSceneKey) -> Option<T> {
+        let pos = self.entries.iter().position(|(k, _, _)| *k == key)?;
+        self.entries.remove(pos).map(|(_, _, v)| v)
+    }
+
+    /// Evicts oldest cached bundles BEFORE allocating/uploading a new active scene so that
+    /// `1 (active) + cached_len <= max_slots` and `incoming_bytes + cached_bytes <= max_bytes`.
+    fn evict_for_active(&mut self, incoming_bytes: usize) {
+        let max_inactive = self.max_slots.saturating_sub(1);
+        while self.entries.len() > max_inactive {
+            let _evicted = self.entries.pop_back();
+        }
+        while !self.entries.is_empty()
+            && self.total_bytes().saturating_add(incoming_bytes) > self.max_bytes
+        {
+            let _evicted = self.entries.pop_back();
+        }
+    }
 }
 
 /// Serializable Synthetic Data Generation (SDG) frame ground-truth payload exported as JSON.
@@ -1976,19 +2162,26 @@ fn pack_compound_batch_aabbs_with_materials(
                 prim_idx,
                 grid_nx,
                 grid_nz,
+                patch_shift,
                 patch_cols,
                 patch_rows,
             } => {
                 if let Some(info) = road_tile_sub_patch_info(lib, prim_idx)
                     && info.layout.grid_nx as u32 == grid_nx
                     && info.layout.grid_nz as u32 == grid_nz
+                    && info.patch_shift == patch_shift
                     && info.patch_cols == patch_cols
                     && info.patch_rows == patch_rows
                 {
                     info.push_patch_aabbs(&lib.aux_planes, out_aabbs);
                     let emitted = out_aabbs.len() - aabb_offset;
                     debug_assert_eq!(emitted, (patch_cols as usize) * (patch_rows as usize));
-                    (emitted, 0, None)
+                    let prim_offset = if patch_shift == ROAD_PATCH_SHIFT_16 {
+                        CSG_ROAD_PATCH_16_BIT
+                    } else {
+                        0
+                    };
+                    (emitted, prim_offset, None)
                 } else {
                     out_aabbs.push(sanitized_compound_aabb(comp));
                     (1, 0, None)
@@ -2260,6 +2453,9 @@ pub struct CsgGpuHost {
     scene: Option<SceneBuilt>,
     /// Most-recently-used `SceneBuilt` cache for instant scene / road-mode switches.
     scene_cache: VecDeque<(CsgSceneKey, SceneBuilt)>,
+    /// Bounded 2-slot (`<= 128 MiB`) VRAM-budgeted LRU cache of inactive GPU scene bundles
+    /// (per-compound OptiX GASes + static library buffers) for `< 5 ms` hot scene switches.
+    gpu_scene_cache: GpuSceneLru<GpuSceneBundle>,
     /// BLAKE3-verified on-disk cache persisting compiled `SceneBuilt` worlds across restarts.
     disk_cache: SceneDiskCache,
     /// Provenance of the most recent scene load (`None` / `Built` / `MemoryHit` / `DiskHit`).
@@ -2409,6 +2605,7 @@ impl CsgGpuHost {
             active_reg_idx: None,
             scene: None,
             scene_cache: VecDeque::with_capacity(SCENE_LRU_MAX_ENTRIES),
+            gpu_scene_cache: GpuSceneLru::new(GPU_SCENE_CACHE_MAX_SLOTS, GPU_SCENE_CACHE_MAX_BYTES),
             disk_cache: SceneDiskCache::default_cache(),
             last_load_source: SceneLoadSource::None,
             scene_mutated_stress: false,
@@ -2496,15 +2693,116 @@ impl CsgGpuHost {
         }
     }
 
-    /// Clears both the in-memory `SceneBuilt` LRU cache and the BLAKE3 on-disk scene cache,
-    /// returning the refreshed [`SceneCacheStats`].
+    /// Clears both the in-memory `SceneBuilt` LRU cache, the 2-slot GPU scene GAS cache, and the
+    /// BLAKE3 on-disk scene cache, returning the refreshed [`SceneCacheStats`].
     pub fn clear_scene_cache(&mut self) -> SceneCacheStats {
         self.scene_cache.clear();
+        self.gpu_scene_cache.clear();
         if let Err(err) = self.disk_cache.clear() {
             eprintln!("nv-demo: failed to clear CSG scene disk cache: {err}");
         }
         self.last_load_source = SceneLoadSource::None;
         self.scene_cache_stats()
+    }
+
+    /// Computes the finite world-space AABB `(min, max)` covering all bounded static geometry of
+    /// the active CSG scene (excluding unbounded planes/ocean slabs `> 4000 m`), used to size the
+    /// L1.2 Sun-Visibility column table and 3D macro-cell grid.
+    pub fn static_world_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        const MAX_FINITE_EXTENT_M: f32 = 4000.0;
+        let scene = self.scene.as_ref()?;
+        let world = &scene.world;
+        let mut union = CsgAabb::EMPTY;
+        let is_bounded = |b: CsgAabb| -> bool {
+            b.is_finite()
+                && !b.is_empty()
+                && (b.max.x - b.min.x) <= MAX_FINITE_EXTENT_M
+                && (b.max.y - b.min.y) <= MAX_FINITE_EXTENT_M
+                && (b.max.z - b.min.z) <= MAX_FINITE_EXTENT_M
+        };
+        for chunk in world.chunks() {
+            if is_bounded(chunk.bounds) {
+                union = union.union(chunk.bounds);
+            } else {
+                for inst in chunk.instances() {
+                    if !inst.is_visible() {
+                        continue;
+                    }
+                    if let Some(asm) = world.assembly(inst.assembly_id) {
+                        let b = inst.xform.xform_aabb(asm.local_aabb);
+                        if is_bounded(b) {
+                            union = union.union(b);
+                        }
+                    }
+                }
+            }
+        }
+        if union.is_empty() || !union.is_finite() {
+            return None;
+        }
+        Some((
+            [union.min.x, union.min.y, union.min.z],
+            [union.max.x, union.max.y, union.max.z],
+        ))
+    }
+
+    /// Collects all static visible CSG instances across the entire scene (independent of camera
+    /// frustum culling and excluding all `DYNAMIC`/`MOTION_BLUR`/`CROWD_BONE` actors/vehicles)
+    /// into parallel `(out_csg, out_optix)` arrays for the one-shot `__raygen__bake_sun_cols`
+    /// OptiX column-span bake without disturbing the active frustum-culled IAS or GPU buffers.
+    pub fn collect_static_sun_bake_instances(
+        &mut self,
+        out_csg: &mut Vec<GpuInstance>,
+        out_optix: &mut Vec<Instance>,
+    ) {
+        out_csg.clear();
+        out_optix.clear();
+        if !self.is_active() {
+            return;
+        }
+        let Some(ref mut scene) = self.scene else {
+            return;
+        };
+        let gas_count = self.compound_gases.len();
+        if gas_count == 0 {
+            return;
+        }
+        let mut full_packed = PackedGpuScene::new();
+        scene.world.pack_all(Vec3::ZERO, &mut full_packed);
+        let slice = full_packed.instances_slice();
+        out_csg.reserve(slice.len());
+        out_optix.reserve(slice.len());
+        for gpu_inst in slice {
+            if out_csg.len() >= (1 << 24) {
+                break;
+            }
+            if (gpu_inst.flags & inst_flags::VISIBLE) == 0 {
+                continue;
+            }
+            if (gpu_inst.flags
+                & (inst_flags::DYNAMIC | inst_flags::MOTION_BLUR | inst_flags::CROWD_BONE))
+                != 0
+            {
+                continue;
+            }
+            let cid = gpu_inst.compound_id as usize;
+            let Some((gas_idx, true)) = optix_slot_gas(cid, gas_count) else {
+                continue;
+            };
+            let slot = out_csg.len() as u32;
+            out_csg.push(*gpu_inst);
+            let mut inst = Instance::new(&self.compound_gases[gas_idx]);
+            inst.mask = csg_instance_base_mask(gpu_inst.flags);
+            inst.id = slot;
+            inst.sbt_offset = self
+                .compound_sbt_offsets
+                .get(cid)
+                .copied()
+                .unwrap_or(CSG_SBT_OFFSET);
+            inst.flags = OPTIX_INST_DISABLE_ANYHIT;
+            inst.transform = gpu_inst.xform;
+            out_optix.push(inst);
+        }
     }
 
     /// Returns the human-readable display name for 1-based `scene_idx` (`0` -> `"Classic"`).
@@ -4409,7 +4707,7 @@ impl CsgGpuHost {
             let mut inst = Instance::new(&self.compound_gases[gas_idx]);
             inst.mask = if visible {
                 sf::visibility_mask(
-                    inst.mask,
+                    csg_instance_base_mask(gpu_inst.flags),
                     self.classify_packed_slot(idx, gpu_inst, hidden, hidden_osm),
                 )
             } else {
@@ -4463,7 +4761,7 @@ impl CsgGpuHost {
             let mut inst = Instance::new(&self.compound_gases[gas_idx]);
             inst.mask = if visible {
                 sf::visibility_mask(
-                    inst.mask,
+                    csg_instance_base_mask(gpu_inst.flags),
                     self.classify_packed_slot(idx, gpu_inst, hidden, hidden_osm),
                 )
             } else {
@@ -4511,6 +4809,56 @@ impl CsgGpuHost {
         self.scene_cache.remove(pos).map(|(_, s)| s)
     }
 
+    /// Moves the active scene's static GPU buffers and per-compound OptiX GASes into an owned
+    /// [`GpuSceneBundle`] for insertion into the 2-slot VRAM LRU cache.
+    fn take_active_gpu_bundle(&mut self) -> GpuSceneBundle {
+        GpuSceneBundle {
+            compound_gases: std::mem::take(&mut self.compound_gases),
+            compound_sbt_offsets: std::mem::take(&mut self.compound_sbt_offsets),
+            compound_semantic_masks: std::mem::take(&mut self.compound_semantic_masks),
+            compounds_buf: std::mem::take(&mut self.compounds_buf),
+            ops_buf: std::mem::take(&mut self.ops_buf),
+            prims_buf: std::mem::take(&mut self.prims_buf),
+            aux_planes_buf: std::mem::take(&mut self.aux_planes_buf),
+            guard_aabbs_buf: std::mem::take(&mut self.guard_aabbs_buf),
+            repeats_buf: std::mem::take(&mut self.repeats_buf),
+            materials_buf: std::mem::take(&mut self.materials_buf),
+            sign_text_bytes_buf: std::mem::take(&mut self.sign_text_bytes_buf),
+            static_gpu_bytes: std::mem::take(&mut self.static_gpu_bytes),
+        }
+    }
+
+    /// Restores a cached [`GpuSceneBundle`] into the active GPU slots in O(1) with zero H2D copies
+    /// and zero OptiX GAS rebuilds.
+    fn restore_gpu_bundle(&mut self, bundle: GpuSceneBundle) {
+        self.compound_gases = bundle.compound_gases;
+        self.compound_sbt_offsets = bundle.compound_sbt_offsets;
+        self.compound_semantic_masks = bundle.compound_semantic_masks;
+        self.compounds_buf = bundle.compounds_buf;
+        self.ops_buf = bundle.ops_buf;
+        self.prims_buf = bundle.prims_buf;
+        self.aux_planes_buf = bundle.aux_planes_buf;
+        self.guard_aabbs_buf = bundle.guard_aabbs_buf;
+        self.repeats_buf = bundle.repeats_buf;
+        self.materials_buf = bundle.materials_buf;
+        self.sign_text_bytes_buf = bundle.sign_text_bytes_buf;
+        self.static_gpu_bytes = bundle.static_gpu_bytes;
+    }
+
+    /// Exact total VRAM bytes currently owned by the active scene's GASes and static buffers.
+    fn active_gpu_vram_bytes(&self) -> usize {
+        let gas_bytes: usize = self.compound_gases.iter().map(|g| g.size_bytes()).sum();
+        gas_bytes
+            .saturating_add(self.compounds_buf.allocated_bytes())
+            .saturating_add(self.ops_buf.allocated_bytes())
+            .saturating_add(self.prims_buf.allocated_bytes())
+            .saturating_add(self.aux_planes_buf.allocated_bytes())
+            .saturating_add(self.guard_aabbs_buf.allocated_bytes())
+            .saturating_add(self.repeats_buf.allocated_bytes())
+            .saturating_add(self.materials_buf.allocated_bytes())
+            .saturating_add(self.sign_text_bytes_buf.allocated_bytes())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal scene rebuild pipeline with explicit OptiX resources, asset params, build clock, and rich progress sink"
@@ -4527,38 +4875,48 @@ impl CsgGpuHost {
         started_at: Instant,
         on_progress: &mut dyn FnMut(SceneBuildProgress),
     ) -> Result<(), String> {
-        // Synchronize before dropping old GASes / GPU buffers so no in-flight launch reads them.
+        // Synchronize before swapping/dropping old GASes / GPU buffers so no in-flight launch reads them.
         stream
             .synchronize()
             .map_err(|e| format!("CSG pre-rebuild sync failed: {e}"))?;
 
         let old_key = self.scene_key;
+        let save_old_gpu = old_key.scene_idx != 0
+            && !self.scene_mutated_stress
+            && !self.compound_gases.is_empty();
         if let Some(old_scene) = self.scene.take()
             && old_key.scene_idx != 0
             && !self.scene_mutated_stress
         {
             self.cache_insert_scene(old_key, old_scene);
         }
+        if save_old_gpu {
+            let bundle = self.take_active_gpu_bundle();
+            let vram_bytes = bundle.vram_bytes();
+            self.gpu_scene_cache.insert(old_key, vram_bytes, bundle);
+        } else {
+            self.compound_gases.clear();
+            self.compound_sbt_offsets.clear();
+            self.compound_semantic_masks.clear();
+            self.compounds_buf.clear();
+            self.ops_buf.clear();
+            self.prims_buf.clear();
+            self.aux_planes_buf.clear();
+            self.guard_aabbs_buf.clear();
+            self.repeats_buf.clear();
+            self.materials_buf.clear();
+            self.sign_text_bytes_buf.clear();
+            self.static_gpu_bytes = 0;
+        }
 
         self.scene_key = key;
         self.active_reg_idx = None;
         self.scene_mutated_stress = false;
         self.crowd_frozen = false;
-        self.compound_gases.clear();
-        self.compound_sbt_offsets.clear();
-        self.compound_semantic_masks.clear();
-        self.compounds_buf.clear();
-        self.ops_buf.clear();
-        self.prims_buf.clear();
-        self.aux_planes_buf.clear();
-        self.guard_aabbs_buf.clear();
-        self.repeats_buf.clear();
-        self.materials_buf.clear();
         self.instances_buf.clear();
         self.prev_xforms_buf.clear();
         self.instance_obj_keys_buf.clear();
         self.instance_text_buf.clear();
-        self.sign_text_bytes_buf.clear();
         self.instance_obj_keys_host.clear();
         self.obj_primary_slot_scratch.clear();
         self.sem_partial_stale = true;
@@ -4624,15 +4982,16 @@ impl CsgGpuHost {
             ..SceneBuildConfig::default()
         };
 
-        let (scene_id, scene_name) = {
+        let (scene_name, disk_key) = {
             let module = self
                 .registry
                 .get_by_index(reg_idx)
                 .ok_or_else(|| format!("Scene index {reg_idx} not found in SceneRegistry"))?;
-            let desc = module.descriptor();
-            (desc.id, desc.name)
+            (
+                module.descriptor().name,
+                SceneCacheKey::from_module(module, &build_cfg),
+            )
         };
-        let disk_key = SceneCacheKey::from_build_config(scene_id, &build_cfg);
 
         let cached_built = if let Some(mem) = self.cache_take_scene(key) {
             self.last_load_source = SceneLoadSource::MemoryHit;
@@ -4682,12 +5041,39 @@ impl CsgGpuHost {
         module.refresh_materials(&mut built.world, wetness.clamp(0.0, 1.0), tod);
         self.last_mat_state = (wetness.clamp(0.0, 1.0).to_bits(), time_of_day);
 
-        if let Err(e) =
-            self.upload_scene_gpu(optix_ctx, stream, scratch, &mut built, &mut reporter)
+        if let Some(cached_gpu) = self.gpu_scene_cache.take(key)
+            && cached_gpu.compound_gases.len() == built.world.library.compounds.len()
+            && cached_gpu.compounds_buf.len_elems == built.world.library.compounds.len()
         {
-            // Keep the CPU build for a cheap retry; `compound_gases` is still empty from above.
-            self.cache_insert_scene(key, built);
-            return Err(e);
+            reporter.emit(2, "Restoring cached GPU scene buffers", 8, 8);
+            self.restore_gpu_bundle(cached_gpu);
+            // Refresh the tiny material palette in case wetness or time-of-day changed while cached.
+            self.materials_buf
+                .upload(stream, built.world.materials.as_slice())?;
+            let total_gases = self.compound_gases.len().max(1) as u32;
+            reporter.emit(3, "Restoring cached OptiX GAS", total_gases, total_gases);
+        } else {
+            // Estimate static library VRAM before allocating a 3rd scene so evicted GPU bundles
+            // drop cleanly before new CUDA allocations run.
+            let est_incoming = built.world.library.compounds.len() * std::mem::size_of::<GpuCompound>()
+                + built.world.library.ops.len() * std::mem::size_of::<GpuOp>()
+                + built.world.library.prims.len() * std::mem::size_of::<GpuPrim>()
+                + built.world.library.aux_planes.len() * std::mem::size_of::<[f32; 4]>()
+                + built.world.library.guard_aabbs.len() * std::mem::size_of::<GpuAabb>()
+                + built.world.library.repeats.len() * std::mem::size_of::<GpuRepeat>()
+                + built.world.materials.len() * std::mem::size_of::<GpuMaterial>()
+                + built.world.sign_text.bytes().len();
+            self.gpu_scene_cache.evict_for_active(est_incoming);
+            if let Err(e) =
+                self.upload_scene_gpu(optix_ctx, stream, scratch, &mut built, &mut reporter)
+            {
+                // Keep the CPU build for a cheap retry; `compound_gases` is still empty from above.
+                self.cache_insert_scene(key, built);
+                return Err(e);
+            }
+            // Clamp inactive cache against actual built GAS + static buffer VRAM.
+            let actual_active_vram = self.active_gpu_vram_bytes();
+            self.gpu_scene_cache.evict_for_active(actual_active_vram);
         }
 
         self.packed
@@ -5230,6 +5616,7 @@ mod tests {
                 prim_idx: 0,
                 grid_nx: 16,
                 grid_nz: 16,
+                patch_shift: ROAD_PATCH_SHIFT_8,
                 patch_cols: 2,
                 patch_rows: 2,
             }
@@ -7097,7 +7484,7 @@ mod tests {
             .expect("inspector module");
         let cfg = SceneBuildConfig::default();
         let built = module.build(&cfg).expect("inspector scene builds");
-        let disk_key = SceneCacheKey::from_build_config(module.descriptor().id, &cfg);
+        let disk_key = SceneCacheKey::from_module(module, &cfg);
         let bytes = host
             .disk_cache
             .store(&disk_key, &built)
@@ -7371,6 +7758,7 @@ mod tests {
                 prim_idx: 0,
                 grid_nx,
                 grid_nz,
+                patch_shift: ROAD_PATCH_SHIFT_8,
                 patch_cols: expected_cols,
                 patch_rows: expected_rows,
             }
@@ -7533,5 +7921,137 @@ mod tests {
             );
             assert_eq!(tplan.sbt_offset(), CSG_SBT_UNION_OFFSET);
         }
+    }
+
+    #[test]
+    fn csg_instance_base_mask_partitions_radiance_shadow_static_and_preserves_lines() {
+        let static_shadow = inst_flags::VISIBLE | inst_flags::CAST_SHADOW;
+        let m_ss = csg_instance_base_mask(static_shadow);
+        assert_eq!(
+            m_ss,
+            sf::LINES_OCCLUDER_MASK | VIS_MASK_RADIANCE | VIS_MASK_SHADOW | VIS_MASK_STATIC
+        );
+        // Hidden category keeps only 0x80 (`LINES_OCCLUDER_MASK`), clearing 0x07.
+        assert_eq!(
+            sf::visibility_mask(m_ss, sf::InstanceFilter::Hidden),
+            sf::LINES_OCCLUDER_MASK
+        );
+
+        // Non-shadow-caster clears bit 0x02 so RT Cores skip it on shadow rays in 0 SM cycles.
+        let static_noshadow = inst_flags::VISIBLE;
+        let m_sn = csg_instance_base_mask(static_noshadow);
+        assert_ne!(m_sn & VIS_MASK_RADIANCE, 0);
+        assert_eq!(m_sn & VIS_MASK_SHADOW, 0);
+        assert_ne!(m_sn & VIS_MASK_STATIC, 0);
+        assert_ne!(m_sn & sf::LINES_OCCLUDER_MASK, 0);
+
+        // Dynamic traffic/crowd instances clear bit 0x04 so `__raygen__bake_sun_cols` skips them.
+        for dyn_flag in [
+            inst_flags::DYNAMIC,
+            inst_flags::MOTION_BLUR,
+            inst_flags::CROWD_BONE,
+        ] {
+            let m_dyn = csg_instance_base_mask(inst_flags::VISIBLE | inst_flags::CAST_SHADOW | dyn_flag);
+            assert_ne!(m_dyn & VIS_MASK_RADIANCE, 0);
+            assert_ne!(m_dyn & VIS_MASK_SHADOW, 0);
+            assert_eq!(m_dyn & VIS_MASK_STATIC, 0);
+            assert_eq!(
+                sf::visibility_mask(m_dyn, sf::InstanceFilter::Hidden),
+                sf::LINES_OCCLUDER_MASK
+            );
+        }
+    }
+
+    #[test]
+    fn flat_coastal_road_tile_promotes_to_16x16_sub_patches_with_high_bit_tag() {
+        use csg_core::road_tile::{RoadTerrainTileData, RoadTileCurve};
+        use csg_core::{CsgNode, HeightGrid, MaterialId, OptimizeConfig, semantic};
+
+        let grid_nx: u32 = 36;
+        let grid_nz: u32 = 20;
+        let vnx = grid_nx + 1;
+        let vnz = grid_nz + 1;
+        // Flat coastal elevation (0.4..0.9 m -> relief < 2.5 m), matching Marina del Rey.
+        let heights: Vec<f32> = (0..(vnx * vnz))
+            .map(|i| 0.4 + 0.5 * ((i % 7) as f32 / 6.0))
+            .collect();
+        let dem = HeightGrid::new([-72.0, -40.0], [4.0, 4.0], vnx, vnz, heights);
+        let road = RoadTileCurve::line([-60.0, 0.0], [60.0, 0.0], 0.6, 0.6, 3.5);
+        let tile = RoadTerrainTileData::from_dem_and_curves(dem, -2.0, vec![road]);
+
+        let mut lib = CompiledLibrary::new();
+        let node = CsgNode::road_terrain_tile(tile, MaterialId(37), semantic::GROUND);
+        let cid = lib
+            .compile_single(&node, OptimizeConfig::default(), 0)
+            .expect("flat coastal road tile compiles");
+        let comp = &lib.compounds[cid.0 as usize];
+
+        let expected_cols = grid_nx.div_ceil(1 << ROAD_PATCH_SHIFT_16);
+        let expected_rows = grid_nz.div_ceil(1 << ROAD_PATCH_SHIFT_16);
+        assert_eq!((expected_cols, expected_rows), (3, 2));
+
+        let plan = compound_gas_plan(&lib, comp);
+        assert_eq!(
+            plan,
+            CompoundGasPlan::RoadTileSubPatches {
+                prim_idx: 0,
+                grid_nx,
+                grid_nz,
+                patch_shift: ROAD_PATCH_SHIFT_16,
+                patch_cols: expected_cols,
+                patch_rows: expected_rows,
+            }
+        );
+
+        let mut aabbs = Vec::new();
+        let entries = pack_compound_batch_aabbs(
+            &lib,
+            std::slice::from_ref(comp),
+            cid.0,
+            None,
+            &mut aabbs,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sbt_offset, CSG_SBT_ROAD_OFFSET);
+        assert_eq!(entries[0].primitive_offset, CSG_ROAD_PATCH_16_BIT);
+        assert_eq!(entries[0].aabb_count, (expected_cols * expected_rows) as usize);
+        assert_eq!(aabbs.len(), (expected_cols * expected_rows) as usize);
+    }
+
+    #[test]
+    fn gpu_scene_lru_enforces_two_slots_vram_budget_and_pre_upload_eviction() {
+        let mib = 1024 * 1024;
+        let key_a = CsgSceneKey { scene_idx: 1, ..Default::default() };
+        let key_b = CsgSceneKey { scene_idx: 2, ..Default::default() };
+        let key_c = CsgSceneKey { scene_idx: 3, ..Default::default() };
+
+        let mut cache: GpuSceneLru<&'static str> =
+            GpuSceneLru::new(GPU_SCENE_CACHE_MAX_SLOTS, GPU_SCENE_CACHE_MAX_BYTES);
+
+        // Switch A -> B: A is cached (40 MiB); B uploads (40 MiB) -> A stays cached.
+        cache.insert(key_a, 40 * mib, "A");
+        cache.evict_for_active(40 * mib);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 40 * mib);
+
+        // Hot-switch B -> A: save B, take A -> cache hit with B retained.
+        cache.insert(key_b, 40 * mib, "B");
+        assert_eq!(cache.take(key_a), Some("A"));
+        assert_eq!(cache.len(), 1);
+
+        // Switch A -> C (3rd scene): save A (cache now holds [A, B]); before uploading C,
+        // `evict_for_active` must evict B so at most 1 inactive + 1 active (= 2 slots) stay live.
+        cache.insert(key_a, 40 * mib, "A");
+        assert_eq!(cache.len(), 2);
+        cache.evict_for_active(40 * mib);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.take(key_b), None, "LRU scene B must be evicted before uploading C");
+        assert_eq!(cache.take(key_a), Some("A"), "MRU scene A stays resident");
+
+        // VRAM budget check: 90 MiB incoming evicts an 50 MiB cached scene (90 + 50 > 128 MiB).
+        cache.insert(key_c, 50 * mib, "C");
+        cache.evict_for_active(90 * mib);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
     }
 }

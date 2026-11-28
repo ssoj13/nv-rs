@@ -93,7 +93,7 @@ struct Params {
     unsigned int csg_sign_text_len;         // byte length of csg_sign_text_bytes
     unsigned int _pad_sign_text;            // explicit 16-byte alignment padding
     unsigned long long ocean_cascades_ptr;  // device float4[3 * 256 * 256] cuFFT ocean cascades (height, sx, sz, foam); 0 = Analytical
-    unsigned long long _pad_ocean;          // explicit 16-byte alignment padding before float4 ocean_params_a
+    unsigned long long cache_desc_ptr;      // device ptr to 128 B NvCacheDesc (cache_desc.cuh); 0 = runtime RT caches disabled
     float ocean_params_a[4];                // [wind_speed, wind_dir_rad, choppiness, swell]
     float ocean_params_b[4];                // [foam, clarity, cascade_dim_f, mode_flags (1.0 = CuFft)]
 };
@@ -101,6 +101,7 @@ struct Params {
 static_assert(sizeof(Params) == 752, "Params size must match LaunchParams (752 B)");
 static_assert(__builtin_offsetof(Params, ocean_params_b) == 736, "Params::ocean_params_b offset must be 736");
 static_assert(__builtin_offsetof(Params, ocean_params_a) == 720, "Params::ocean_params_a offset must be 720");
+static_assert(__builtin_offsetof(Params, cache_desc_ptr) == 712, "Params::cache_desc_ptr offset must be 712");
 static_assert(__builtin_offsetof(Params, ocean_cascades_ptr) == 704, "Params::ocean_cascades_ptr offset must be 704");
 static_assert(__builtin_offsetof(Params, csg_sign_text_len) == 696, "Params::csg_sign_text_len offset must be 696");
 static_assert(__builtin_offsetof(Params, csg_sign_text_bytes) == 688, "Params::csg_sign_text_bytes offset must be 688");

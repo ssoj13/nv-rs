@@ -737,8 +737,61 @@ fn read_cached_ptx(entry: &PtxCacheEntry) -> Option<Vec<u8>> {
     Some(cached)
 }
 
+/// Maximum cumulative size of cached `.ptx` files retained under `ptx_cache_v1` (`256 MiB`).
+const PTX_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of cached `.ptx` files retained under `ptx_cache_v1`.
+const PTX_CACHE_MAX_FILES: usize = 128;
+
+/// Enforces `max_bytes` and `max_files` caps on `.ptx` files inside `dir` via oldest-mtime LRU
+/// eviction, skipping `keep_path` and treating all filesystem errors as non-fatal.
+fn prune_ptx_cache_dir(dir: &Path, keep_path: &Path, max_bytes: u64, max_files: usize) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for item in read_dir.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ptx") {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((path, len, mtime));
+    }
+
+    let mut total_files = entries.len();
+    if total_bytes <= max_bytes && total_files <= max_files {
+        return;
+    }
+
+    // Oldest mtime first (deterministic path tiebreak).
+    entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    for (path, len, _) in entries {
+        if total_bytes <= max_bytes && total_files <= max_files {
+            break;
+        }
+        if path == keep_path {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            total_files = total_files.saturating_sub(1);
+        }
+    }
+}
+
 /// Compiles `src` with NVRTC and stores the PTX in the cache entry (best effort: a read-only cache
-/// directory never fails compilation).
+/// directory never fails compilation), enforcing the `256 MiB` / `128-file` mtime-LRU cap.
 fn compile_and_store_ptx(
     src: &str,
     unit_name: &str,
@@ -755,15 +808,23 @@ fn compile_and_store_ptx(
         ptx.push(0);
     }
 
-    if std::fs::create_dir_all(&entry.dir).is_ok()
-        && std::fs::write(&entry.tmp_path, &ptx).is_ok()
-        && std::fs::rename(&entry.tmp_path, &entry.path).is_err()
-        && let Err(rm_err) = std::fs::remove_file(&entry.tmp_path)
-    {
-        eprintln!(
-            "nv-demo: failed to clean temp PTX cache '{}': {rm_err}",
-            entry.tmp_path.display()
-        );
+    if std::fs::create_dir_all(&entry.dir).is_ok() && std::fs::write(&entry.tmp_path, &ptx).is_ok() {
+        match std::fs::rename(&entry.tmp_path, &entry.path) {
+            Ok(()) => prune_ptx_cache_dir(
+                &entry.dir,
+                &entry.path,
+                PTX_CACHE_MAX_BYTES,
+                PTX_CACHE_MAX_FILES,
+            ),
+            Err(_) => {
+                if let Err(rm_err) = std::fs::remove_file(&entry.tmp_path) {
+                    eprintln!(
+                        "nv-demo: failed to clean temp PTX cache '{}': {rm_err}",
+                        entry.tmp_path.display()
+                    );
+                }
+            }
+        }
     }
     Ok(ptx)
 }
@@ -1615,6 +1676,45 @@ mod tests {
             ptx_cache_key_128("test.cu", "compute_75", 12080, "void f(){}", &[b"hdr_v2"])
         );
         assert!(nv_demo_cache_dir("ptx_cache_v1").ends_with("ptx_cache_v1"));
+    }
+
+    #[test]
+    fn prune_ptx_cache_dir_enforces_file_count_and_byte_caps_by_mtime() {
+        let root = std::env::temp_dir().join(format!("nv_demo_ptx_prune_{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clean stale prune test dir");
+        }
+        std::fs::create_dir_all(&root).expect("create prune test dir");
+
+        let p0 = root.join("a_oldest.ptx");
+        let p1 = root.join("b_mid.ptx");
+        let p2 = root.join("c_newest.ptx");
+        let keep = root.join("d_keep.ptx");
+        let non_ptx = root.join("readme.txt");
+
+        std::fs::write(&p0, vec![0u8; 64]).expect("write p0");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p1, vec![1u8; 64]).expect("write p1");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p2, vec![2u8; 64]).expect("write p2");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&keep, vec![3u8; 64]).expect("write keep");
+        std::fs::write(&non_ptx, b"untouched").expect("write non-ptx");
+
+        // Cap at 2 files (and generous byte cap) -> oldest two (`p0`, `p1`) evicted, `p2`, `keep`, `non_ptx` kept.
+        prune_ptx_cache_dir(&root, &keep, 1024, 2);
+        assert!(!p0.exists(), "oldest ptx must be evicted");
+        assert!(!p1.exists(), "second-oldest ptx must be evicted");
+        assert!(p2.exists(), "newer ptx must survive file-count cap");
+        assert!(keep.exists(), "keep_path must never be evicted");
+        assert!(non_ptx.exists(), "non-.ptx files must be ignored");
+
+        // Cap at 64 bytes -> `p2` evicted while `keep` survives.
+        prune_ptx_cache_dir(&root, &keep, 64, 10);
+        assert!(!p2.exists(), "p2 must be evicted to satisfy byte cap");
+        assert!(keep.exists(), "keep_path must survive byte cap");
+
+        std::fs::remove_dir_all(&root).expect("cleanup prune test dir");
     }
 
     #[test]

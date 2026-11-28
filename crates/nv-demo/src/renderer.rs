@@ -47,6 +47,7 @@ use crate::app_events::{
 use crate::csg_scene_host::{
     CsgCameraParams, CsgGpuHost, CsgSceneKey, CsgStats, CsgSyncResult, SdgExportFrame, csg_flags,
 };
+use crate::cuda_cache::{CacheFrameInput, GpuRayCache, SUN_COL_DIM};
 use crate::cuda_camera::GpuCameraComposer;
 use crate::cuda_crowd::{CrowdLodParams, CudaCrowdBackend, GpuScatterTarget};
 use crate::cuda_ocean::{CudaOcean, pack_ocean_uniforms};
@@ -112,6 +113,9 @@ const LAUNCH_PARAMS_CUH: &str = include_str!("../shaders/launch_params.cuh");
 
 /// Absolute path of `launch_params.cuh` read for PTX cache invalidation during `ReloadShader`.
 const LAUNCH_PARAMS_CUH_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/launch_params.cuh");
+
+/// Absolute path of `cache_desc.cuh` read for PTX cache invalidation during `ReloadShader`.
+const CACHE_DESC_CUH_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/cache_desc.cuh");
 
 /// Absolute path of the ray-tracing shader read by `ReloadShader`, independent of the working
 /// directory the binary was launched from.
@@ -271,8 +275,9 @@ struct LaunchParams {
     /// Device pointer to 3-cascade 256x256 packed cuFFT ocean tiles (`float4[3 * 256 * 256]`),
     /// `0` when analytical fallback is active or before initialization.
     ocean_cascades_ptr: u64,
-    /// Explicit 16-byte alignment padding (`0`).
-    _pad_ocean: u64,
+    /// Device pointer to 128-byte `NvCacheDesc` (L1.1 World-Space Radiance Hash Cache +
+    /// L1.2 Sun-Visibility Cache), `0` when caches are disabled.
+    cache_desc_ptr: u64,
     /// `[wind_speed_mps, wind_dir_rad, choppiness, swell]`.
     ocean_params_a: [f32; 4],
     /// `[foam_amount, clarity_depth_m, cascade_dim, use_cufft_flag]`.
@@ -282,7 +287,7 @@ struct LaunchParams {
 const _: () = assert!(std::mem::size_of::<LaunchParams>() == 752);
 const _: () = assert!(std::mem::offset_of!(LaunchParams, ocean_params_b) == 736);
 const _: () = assert!(std::mem::offset_of!(LaunchParams, ocean_params_a) == 720);
-const _: () = assert!(std::mem::offset_of!(LaunchParams, _pad_ocean) == 712);
+const _: () = assert!(std::mem::offset_of!(LaunchParams, cache_desc_ptr) == 712);
 const _: () = assert!(std::mem::offset_of!(LaunchParams, ocean_cascades_ptr) == 704);
 const _: () = assert!(std::mem::offset_of!(LaunchParams, csg_sign_text_len) == 696);
 const _: () = assert!(std::mem::offset_of!(LaunchParams, csg_sign_text_bytes) == 688);
@@ -1345,14 +1350,11 @@ struct OptixRig {
     stream: Arc<Stream>,
     _optix_ctx: Arc<DeviceContext>,
     _scratch: Scratch,
-    floor_gas: Arc<Accel>,
-    fractal_gas: Arc<Accel>,
-    glass_analytic_gas: Arc<Accel>,
-    glass_mesh_gas: Arc<Accel>,
-    glass_mesh_segs: (u32, u32),
-    neon_gas: Arc<Accel>,
-    omm_gas: Arc<Accel>,
-    omm_anyhit_gas: Arc<Accel>,
+    /// Classic showcase & OMM GASes, built lazily only when `!csg_mode || csg_show_fractal`.
+    classic_gases: Option<ClassicStageGases>,
+    /// Minimal 1-AABB fallback GAS built lazily only if an empty IAS is ever needed while
+    /// `classic_gases` is uninitialized.
+    empty_dummy_gas: Option<Arc<Accel>>,
     ias: Option<Arc<Accel>>,
     d_optix_instances: InstanceBuffer,
     ias_classic_count: usize,
@@ -1360,6 +1362,7 @@ struct OptixRig {
     sbt: ShaderBindingTable,
     probe_sbt: ShaderBindingTable,
     sdg_sbt: ShaderBindingTable,
+    sun_bake_sbt: ShaderBindingTable,
     ser_supported: bool,
     denoiser: Option<Denoiser>,
     /// Model actually running (`false` after a `TemporalAov` -> `Aov` downgrade).
@@ -1419,6 +1422,10 @@ struct OptixRig {
     cuda_traffic: Option<Result<CudaTrafficBackend, String>>,
     cuda_camera: Option<Result<GpuCameraComposer, String>>,
     cuda_ocean: Option<Result<CudaOcean, String>>,
+    /// Runtime L1.1 radiance hash + L1.2 sun-visibility cache (`None` if init failed).
+    ray_cache: Option<GpuRayCache>,
+    /// Scene key whose static world bounds were last configured on [`Self::ray_cache`].
+    ray_cache_scene_key: CsgSceneKey,
     crowd_slot_map_host: Vec<u32>,
     crowd_gas_handles_host: Vec<u64>,
     traffic_bindings_host: Vec<TrafficScatterBindingPod>,
@@ -1610,8 +1617,16 @@ fn launch_params_cache_blob() -> Vec<u8> {
         .unwrap_or_else(|_| LAUNCH_PARAMS_CUH.as_bytes().to_vec())
 }
 
+/// Returns the current `cache_desc.cuh` bytes (from disk when present so `ReloadShader`
+/// invalidates `raytracer.ptx` on header edits, else the embedded copy).
+fn cache_desc_cache_blob() -> Vec<u8> {
+    std::fs::read(CACHE_DESC_CUH_PATH)
+        .unwrap_or_else(|_| crate::cuda_cache::CACHE_DESC_CUH.as_bytes().to_vec())
+}
+
 /// Include directories and extra PTX cache-key blobs (OptiX header-set digest, the CSG evaluator
-/// text `csg_device::CSG_EVAL_CUH`, and `launch_params.cuh`) for compiling `raytracer.cu`.
+/// text `csg_device::CSG_EVAL_CUH`, `launch_params.cuh`, and `cache_desc.cuh`) for compiling
+/// `raytracer.cu`.
 fn raytracer_ptx_inputs() -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
     let optix = optix_headers()?;
     let mut include_dirs = Vec::with_capacity(4);
@@ -1627,6 +1642,7 @@ fn raytracer_ptx_inputs() -> Result<(Vec<String>, Vec<Vec<u8>>), String> {
             optix.digest.to_vec(),
             csg_device::CSG_EVAL_CUH.as_bytes().to_vec(),
             launch_params_cache_blob(),
+            cache_desc_cache_blob(),
         ],
     ))
 }
@@ -1690,38 +1706,50 @@ fn raytracer_pipeline_from_source(
     )
 }
 
-/// Compiles an OptiX `Module` in parallel via `Module::with_tasks` across a scoped worker pool,
-/// falling back cleanly to `Module::new` if task-based compilation is unavailable.
-fn compile_optix_module_parallel(
+/// Compiles both `raytracer.cu` and `csg_sdf.cu` OptiX `Module`s concurrently via
+/// `Module::with_tasks` on a single shared scoped worker pool, falling back cleanly to
+/// `Module::new` if task-based compilation is unavailable.
+fn compile_optix_modules_pair_parallel(
     optix_ctx: &Arc<DeviceContext>,
     mod_opts: &ModuleOptions<'_>,
     pipe_opts: &PipelineOptions,
     rt_ptx: &[u8],
-) -> Result<Arc<Module>, String> {
-    let (pending, first_task) = match Module::with_tasks(optix_ctx, mod_opts, pipe_opts, rt_ptx) {
-        Ok(pair) => pair,
-        Err(optix::Error::Unavailable(_)) => {
-            let (module, _) = Module::new(optix_ctx, mod_opts, pipe_opts, rt_ptx)
-                .map_err(|e| format!("Module::new: {e}"))?;
-            return Ok(module);
+    sdf_ptx: &[u8],
+) -> Result<(Arc<Module>, Arc<Module>), String> {
+    let rt_start = Module::with_tasks(optix_ctx, mod_opts, pipe_opts, rt_ptx);
+    let sdf_start = Module::with_tasks(optix_ctx, mod_opts, pipe_opts, sdf_ptx);
+    let ((rt_pending, rt_first), (sdf_pending, sdf_first)) = match (rt_start, sdf_start) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(optix::Error::Unavailable(_)), _) | (_, Err(optix::Error::Unavailable(_))) => {
+            let (rt_mod, _) = Module::new(optix_ctx, mod_opts, pipe_opts, rt_ptx)
+                .map_err(|e| format!("Module::new(raytracer): {e}"))?;
+            let (sdf_mod, _) = Module::new(optix_ctx, mod_opts, pipe_opts, sdf_ptx)
+                .map_err(|e| format!("Module::new(csg_sdf): {e}"))?;
+            return Ok((rt_mod, sdf_mod));
         }
-        Err(e) => return Err(format!("Module::with_tasks: {e}")),
+        (Err(e), _) => return Err(format!("Module::with_tasks(raytracer): {e}")),
+        (_, Err(e)) => return Err(format!("Module::with_tasks(csg_sdf): {e}")),
     };
 
     let worker_count = thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
-    let queue_state = Mutex::new((VecDeque::from([first_task]), 0usize, false));
+    let queue_state = Mutex::new((
+        VecDeque::from([(0usize, rt_first), (1usize, sdf_first)]),
+        0usize,
+        false,
+    ));
     let queue_cv = Condvar::new();
+    let pendings = [&rt_pending, &sdf_pending];
 
     thread::scope(|scope| {
         for _ in 0..worker_count {
             let state_ref = &queue_state;
             let cv_ref = &queue_cv;
-            let pending_ref = &pending;
+            let pendings_ref = &pendings;
             scope.spawn(move || {
                 loop {
-                    let mut task = {
+                    let (mod_idx, mut task) = {
                         let mut guard = state_ref
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1729,9 +1757,9 @@ fn compile_optix_module_parallel(
                             if guard.2 {
                                 return;
                             }
-                            if let Some(t) = guard.0.pop_front() {
+                            if let Some(item) = guard.0.pop_front() {
                                 guard.1 += 1;
-                                break t;
+                                break item;
                             }
                             if guard.1 == 0 {
                                 return;
@@ -1750,16 +1778,18 @@ fn compile_optix_module_parallel(
                     match exec_res {
                         Ok(more) => {
                             for next in more {
-                                guard.0.push_back(next);
+                                guard.0.push_back((mod_idx, next));
                             }
                         }
                         Err(_) => {
                             guard.2 = true;
                             guard.0.clear();
-                            if let Err(cancel_err) = pending_ref.cancel(false) {
-                                eprintln!(
-                                    "nv-demo: OptiX parallel compile cancel warning: {cancel_err}"
-                                );
+                            for pending_ref in pendings_ref {
+                                if let Err(cancel_err) = pending_ref.cancel(false) {
+                                    eprintln!(
+                                        "nv-demo: OptiX parallel compile cancel warning: {cancel_err}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1769,16 +1799,20 @@ fn compile_optix_module_parallel(
         }
     });
 
-    let (module, _) = pending
+    let (rt_mod, _) = rt_pending
         .finish()
-        .map_err(|e| format!("PendingModule::finish: {e}"))?;
-    Ok(module)
+        .map_err(|e| format!("PendingModule::finish(raytracer): {e}"))?;
+    let (sdf_mod, _) = sdf_pending
+        .finish()
+        .map_err(|e| format!("PendingModule::finish(csg_sdf): {e}"))?;
+    Ok((rt_mod, sdf_mod))
 }
 
-/// Render, probe and SDG pipelines of one compiled `raytracer.cu`: `(pipeline, render SBT,
-/// probe SBT, SDG SBT, per-kind stack needs the pipeline stack was sized from)`.
+/// Render, probe, SDG, and sun-column bake pipelines of one compiled `raytracer.cu`:
+/// `(pipeline, render SBT, probe SBT, SDG SBT, sun-bake SBT, per-kind stack needs)`.
 type OptixPipelineSet = (
     Pipeline,
+    ShaderBindingTable,
     ShaderBindingTable,
     ShaderBindingTable,
     ShaderBindingTable,
@@ -1832,9 +1866,8 @@ fn build_optix_pipeline(
             | optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE) as u32;
     opts.opacity_micromaps = true;
     let mod_opts = ModuleOptions::default();
-    let module = compile_optix_module_parallel(optix_ctx, &mod_opts, &opts, rt_ptx)?;
-    let csg_sdf_module = compile_optix_module_parallel(optix_ctx, &mod_opts, &opts, sdf_ptx)
-        .map_err(|e| format!("csg_sdf module: {e}"))?;
+    let (module, csg_sdf_module) =
+        compile_optix_modules_pair_parallel(optix_ctx, &mod_opts, &opts, rt_ptx, sdf_ptx)?;
 
     let raygen =
         ProgramGroup::raygen(&module, "__raygen__render").map_err(|e| format!("raygen: {e}"))?;
@@ -1842,6 +1875,8 @@ fn build_optix_pipeline(
         .map_err(|e| format!("raygen_probe: {e}"))?;
     let raygen_sdg = ProgramGroup::raygen(&module, "__raygen__sdg_keypoints")
         .map_err(|e| format!("raygen_sdg: {e}"))?;
+    let raygen_sun_bake = ProgramGroup::raygen(&module, "__raygen__bake_sun_cols")
+        .map_err(|e| format!("raygen_sun_bake: {e}"))?;
     let miss = ProgramGroup::miss(&module, "__miss__miss").map_err(|e| format!("miss: {e}"))?;
     let miss_shadow =
         ProgramGroup::miss(&module, "__miss__shadow").map_err(|e| format!("miss_shadow: {e}"))?;
@@ -2024,6 +2059,7 @@ fn build_optix_pipeline(
         raygen.clone(),
         raygen_probe.clone(),
         raygen_sdg.clone(),
+        raygen_sun_bake.clone(),
         miss.clone(),
         miss_shadow.clone(),
         hit_floor.clone(),
@@ -2103,8 +2139,16 @@ fn build_optix_pipeline(
         &hit_recs,
     )
     .map_err(|e| format!("sdg SBT::new: {e}"))?;
+    let sun_bake_sbt = ShaderBindingTable::new(
+        stream,
+        &SbtRecord::new(&raygen_sun_bake, 0u32)
+            .map_err(|e| format!("sbt sun-bake raygen: {e}"))?,
+        &miss_recs,
+        &hit_recs,
+    )
+    .map_err(|e| format!("sun-bake SBT::new: {e}"))?;
 
-    Ok((pipeline, sbt, probe_sbt, sdg_sbt, stack_needs))
+    Ok((pipeline, sbt, probe_sbt, sdg_sbt, sun_bake_sbt, stack_needs))
 }
 
 /// Creates the OptiX AI denoiser and returns `(denoiser, is_temporal, downgrade_reason)`.
@@ -2399,6 +2443,7 @@ fn build_omm_gases(
     Ok((omm_gas, omm_anyhit_gas))
 }
 
+#[derive(Clone, Copy)]
 struct SceneGas<'a> {
     floor: &'a Arc<Accel>,
     fractal: &'a Arc<Accel>,
@@ -2407,6 +2452,184 @@ struct SceneGas<'a> {
     neon: &'a Arc<Accel>,
     omm: &'a Arc<Accel>,
     omm_anyhit: &'a Arc<Accel>,
+}
+
+/// Owned OptiX GAS bundle for the Classic showcase stage (floor, fractal, analytic + mesh glass
+/// satellites, neon ring, hardware OMM + Any-Hit filigree halos). Built lazily on first demand so
+/// pure-CSG startup skips `bake_filigree_omm_bytes` and all 7 classic GAS builds.
+struct ClassicStageGases {
+    floor_gas: Arc<Accel>,
+    fractal_gas: Arc<Accel>,
+    glass_analytic_gas: Arc<Accel>,
+    glass_mesh_gas: Arc<Accel>,
+    glass_mesh_segs: (u32, u32),
+    neon_gas: Arc<Accel>,
+    omm_gas: Arc<Accel>,
+    omm_anyhit_gas: Arc<Accel>,
+}
+
+impl ClassicStageGases {
+    fn build(
+        optix_ctx: &Arc<DeviceContext>,
+        stream: &Arc<Stream>,
+        scratch: &mut Scratch,
+        sat_u_segs: u32,
+        sat_v_segs: u32,
+    ) -> Result<Self, String> {
+        let floor_verts = DeviceBuffer::from_host(
+            stream,
+            &[
+                [-15.0f32, -1.35, -15.0],
+                [15.0, -1.35, -15.0],
+                [15.0, -1.35, 15.0],
+                [-15.0, -1.35, -15.0],
+                [15.0, -1.35, 15.0],
+                [-15.0, -1.35, 15.0],
+            ],
+        )
+        .map_err(|e| format!("floor vertex upload failed: {e}"))?;
+        let tri_build_opts = BuildOptions {
+            random_vertex_access: true,
+            ..BuildOptions::default()
+        };
+        let floor_gas = Accel::triangles(
+            optix_ctx,
+            stream,
+            scratch,
+            &[TriangleMesh {
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                ..TriangleMesh::new(&floor_verts)
+            }],
+            tri_build_opts,
+        )
+        .map_err(|e| format!("floor GAS build failed: {e}"))?;
+
+        let aabb_buf = DeviceBuffer::from_host(
+            stream,
+            &[Aabb {
+                min: [-1.85, -1.85, -1.85],
+                max: [1.85, 1.85, 1.85],
+            }],
+        )
+        .map_err(|e| format!("fractal AABB upload failed: {e}"))?;
+        let fractal_gas = Accel::custom(
+            optix_ctx,
+            stream,
+            scratch,
+            &[CustomPrimitives::new(&aabb_buf)],
+            BuildOptions::default(),
+        )
+        .map_err(|e| format!("fractal GAS build failed: {e}"))?;
+
+        let sphere_aabb_buf = DeviceBuffer::from_host(
+            stream,
+            &[Aabb {
+                min: [-1.0, -1.0, -1.0],
+                max: [1.0, 1.0, 1.0],
+            }],
+        )
+        .map_err(|e| format!("sphere AABB upload failed: {e}"))?;
+        let glass_analytic_gas = Accel::custom(
+            optix_ctx,
+            stream,
+            scratch,
+            &[CustomPrimitives::new(&sphere_aabb_buf)],
+            BuildOptions::default(),
+        )
+        .map_err(|e| format!("glass analytic GAS build failed: {e}"))?;
+
+        let glass_mesh_segs = (sat_u_segs, sat_v_segs);
+        let glass_mesh_gas =
+            build_sphere_mesh_gas(optix_ctx, stream, scratch, sat_u_segs, sat_v_segs)?;
+
+        let ring_tris = build_torus_ring(1.95, 0.045, 72, 14);
+        let ring_verts = DeviceBuffer::from_host(stream, &ring_tris)
+            .map_err(|e| format!("neon ring vertex upload failed: {e}"))?;
+        let neon_gas = Accel::triangles(
+            optix_ctx,
+            stream,
+            scratch,
+            &[TriangleMesh {
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                ..TriangleMesh::new(&ring_verts)
+            }],
+            tri_build_opts,
+        )
+        .map_err(|e| format!("neon GAS build failed: {e}"))?;
+
+        let (omm_gas, omm_anyhit_gas) = build_omm_gases(optix_ctx, stream, scratch)?;
+        Ok(Self {
+            floor_gas,
+            fractal_gas,
+            glass_analytic_gas,
+            glass_mesh_gas,
+            glass_mesh_segs,
+            neon_gas,
+            omm_gas,
+            omm_anyhit_gas,
+        })
+    }
+
+    fn as_scene_gas(&self) -> SceneGas<'_> {
+        SceneGas {
+            floor: &self.floor_gas,
+            fractal: &self.fractal_gas,
+            glass_analytic: &self.glass_analytic_gas,
+            glass_mesh: &self.glass_mesh_gas,
+            neon: &self.neon_gas,
+            omm: &self.omm_gas,
+            omm_anyhit: &self.omm_anyhit_gas,
+        }
+    }
+}
+
+fn ensure_classic_gases<'a>(
+    slot: &'a mut Option<ClassicStageGases>,
+    optix_ctx: &Arc<DeviceContext>,
+    stream: &Arc<Stream>,
+    scratch: &mut Scratch,
+    sat_u_segs: u32,
+    sat_v_segs: u32,
+) -> Result<&'a mut ClassicStageGases, String> {
+    if slot.is_none() {
+        *slot = Some(ClassicStageGases::build(
+            optix_ctx, stream, scratch, sat_u_segs, sat_v_segs,
+        )?);
+    }
+    slot.as_mut()
+        .ok_or_else(|| "Classic stage GAS bundle missing after init".to_string())
+}
+
+fn ensure_empty_dummy_gas<'a>(
+    slot: &'a mut Option<Arc<Accel>>,
+    optix_ctx: &Arc<DeviceContext>,
+    stream: &Arc<Stream>,
+    scratch: &mut Scratch,
+) -> Result<&'a Arc<Accel>, String> {
+    if slot.is_none() {
+        let aabb_buf = DeviceBuffer::from_host(
+            stream,
+            &[Aabb {
+                min: [-0.01, -0.01, -0.01],
+                max: [0.01, 0.01, 0.01],
+            }],
+        )
+        .map_err(|e| format!("empty dummy AABB upload failed: {e}"))?;
+        let gas = Accel::custom(
+            optix_ctx,
+            stream,
+            scratch,
+            &[CustomPrimitives::new(&aabb_buf)],
+            BuildOptions {
+                compact: false,
+                ..BuildOptions::default()
+            },
+        )
+        .map_err(|e| format!("empty dummy GAS build failed: {e}"))?;
+        *slot = Some(gas);
+    }
+    slot.as_ref()
+        .ok_or_else(|| "Empty dummy GAS missing after init".to_string())
 }
 
 /// Builds the row-major 3x4 OptiX TLAS instance transform `T * R_z * R_y * R_x * S`
@@ -2666,7 +2889,8 @@ fn build_ias_into(
     scratch: &mut Scratch,
     d_instances: &mut InstanceBuffer,
     target_ias: &mut Option<Arc<Accel>>,
-    gas: SceneGas<'_>,
+    gas: Option<SceneGas<'_>>,
+    empty_dummy_gas: &mut Option<Arc<Accel>>,
     csg_host: &CsgGpuHost,
     instances: &mut Vec<Instance>,
     state: &IasClassicState,
@@ -2675,24 +2899,27 @@ fn build_ias_into(
     force_rebuild: bool,
 ) -> Result<ClassicXforms, String> {
     instances.clear();
-    if let IasClassicState::Visible {
-        sat_on,
-        glass_analytic,
-        sat_count,
-        sat_seed,
-        neon_on,
-        omm_mode,
-        sat_size,
-        sat_orbit,
-        sat_height,
-        sat_speed,
-        sat_bob_amp,
-        sat_bob_freq,
-        sat_hue_spread,
-        sat_angle,
-        fractal_transform,
-        ..
-    } = *state
+    if let (
+        IasClassicState::Visible {
+            sat_on,
+            glass_analytic,
+            sat_count,
+            sat_seed,
+            neon_on,
+            omm_mode,
+            sat_size,
+            sat_orbit,
+            sat_height,
+            sat_speed,
+            sat_bob_amp,
+            sat_bob_freq,
+            sat_hue_spread,
+            sat_angle,
+            fractal_transform,
+            ..
+        },
+        Some(gas),
+    ) = (*state, gas)
     {
         let count = (sat_count as usize).min(MAX_SATELLITES);
         let mut i0 = Instance::new(gas.floor);
@@ -2801,16 +3028,22 @@ fn build_ias_into(
     // Bits 16..24 of a classic id name its slot in the classic motion table. Classic instances go
     // through the same category-filter rule as CSG instances (`semantic_filter::classify` on
     // their override flags); their class is exact, so they are hidden or unaffected, never partial.
+    // Clear `VIS_MASK_STATIC` so classic showcase objects never bake into CSG static sun columns.
     for (slot, inst) in instances.iter_mut().enumerate() {
         let m = sf::instance_semantic_mask(classic_instance_flags(inst.id & 0xFF), u64::MAX);
-        inst.mask = sf::visibility_mask(inst.mask, sf::classify(m, hidden));
+        let base_mask = inst.mask & !crate::csg_scene_host::VIS_MASK_STATIC;
+        inst.mask = sf::visibility_mask(base_mask, sf::classify(m, hidden));
         inst.id |= (slot as u32) << CLASSIC_SLOT_SHIFT;
     }
     let classic = ClassicXforms::capture(instances);
     csg_host.append_optix_instances(instances, hidden, hidden_osm);
 
     if instances.is_empty() {
-        let mut dummy = Instance::new(gas.floor);
+        let dummy_accel = match gas {
+            Some(g) => g.floor,
+            None => ensure_empty_dummy_gas(empty_dummy_gas, optix_ctx, stream, scratch)?,
+        };
+        let mut dummy = Instance::new(dummy_accel);
         dummy.mask = 0;
         dummy.flags = OPTIX_INST_DISABLE_ANYHIT;
         instances.push(dummy);
@@ -2927,6 +3160,11 @@ fn init_optix(
             );
         }
     }
+    if !env_cache_disabled
+        && let Err(e) = optix_ctx.set_cache_sizes(64 * 1024 * 1024, 256 * 1024 * 1024)
+    {
+        eprintln!("nv-demo: failed to set OptiX cache database sizes: {e}");
+    }
     let ser_supported = optix_ctx.shader_reordering().unwrap_or(false);
     let mut scratch = Scratch::new(&stream);
 
@@ -2967,100 +3205,24 @@ fn init_optix(
     tonemap.ovl_composite = cu_module_function(tonemap.module, c"ovl_composite")?;
     tonemap.pack_rr_func = cu_module_function(tonemap.module, c"pack_dlss_rr_aovs_f16")?;
 
-    let (pipeline, sbt, probe_sbt, sdg_sbt, _stack_needs) = initial_pipeline(&optix_ctx, &stream)
-        .map_err(|e| format!("OptiX pipeline: {e}"))?;
+    let (pipeline, sbt, probe_sbt, sdg_sbt, sun_bake_sbt, _stack_needs) =
+        initial_pipeline(&optix_ctx, &stream).map_err(|e| format!("OptiX pipeline: {e}"))?;
 
-    // Raytraced metal stage floor (~10x the [-1.5, 1.5] fractal, y = -1.35)
-    let floor_verts = DeviceBuffer::from_host(
-        &stream,
-        &[
-            [-15.0f32, -1.35, -15.0],
-            [15.0, -1.35, -15.0],
-            [15.0, -1.35, 15.0],
-            [-15.0, -1.35, -15.0],
-            [15.0, -1.35, 15.0],
-            [-15.0, -1.35, 15.0],
-        ],
-    )
-    .map_err(|e| format!("floor vertex upload failed: {e}"))?;
-    let tri_build_opts = BuildOptions {
-        random_vertex_access: true,
-        ..BuildOptions::default()
-    };
-    let floor_gas = Accel::triangles(
-        &optix_ctx,
-        &stream,
-        &mut scratch,
-        &[TriangleMesh {
-            flags: &[GeometryFlags::DISABLE_ANYHIT],
-            ..TriangleMesh::new(&floor_verts)
-        }],
-        tri_build_opts,
-    )
-    .map_err(|e| format!("floor GAS build failed: {e}"))?;
-
-    // Fractal AABB custom primitive [-1.85, 1.85]^3 (matches raytracer.cu; avoids rotated KIFS corner clipping)
-    let aabb_buf = DeviceBuffer::from_host(
-        &stream,
-        &[Aabb {
-            min: [-1.85, -1.85, -1.85],
-            max: [1.85, 1.85, 1.85],
-        }],
-    )
-    .map_err(|e| format!("fractal AABB upload failed: {e}"))?;
-    let fractal_gas = Accel::custom(
-        &optix_ctx,
-        &stream,
-        &mut scratch,
-        &[CustomPrimitives::new(&aabb_buf)],
-        BuildOptions::default(),
-    )
-    .map_err(|e| format!("fractal GAS build failed: {e}"))?;
-
-    // Analytic glass satellite sphere (unit sphere AABB, transformed via IAS)
-    let sphere_aabb_buf = DeviceBuffer::from_host(
-        &stream,
-        &[Aabb {
-            min: [-1.0, -1.0, -1.0],
-            max: [1.0, 1.0, 1.0],
-        }],
-    )
-    .map_err(|e| format!("sphere AABB upload failed: {e}"))?;
-    let glass_analytic_gas = Accel::custom(
-        &optix_ctx,
-        &stream,
-        &mut scratch,
-        &[CustomPrimitives::new(&sphere_aabb_buf)],
-        BuildOptions::default(),
-    )
-    .map_err(|e| format!("glass analytic GAS build failed: {e}"))?;
-    let glass_mesh_segs = (initial_settings.sat_u_segs, initial_settings.sat_v_segs);
-    let glass_mesh_gas = build_sphere_mesh_gas(
-        &optix_ctx,
-        &stream,
-        &mut scratch,
-        glass_mesh_segs.0,
-        glass_mesh_segs.1,
-    )?;
-
-    // Emissive neon accent ring around the stage
-    let ring_tris = build_torus_ring(1.95, 0.045, 72, 14);
-    let ring_verts = DeviceBuffer::from_host(&stream, &ring_tris)
-        .map_err(|e| format!("neon ring vertex upload failed: {e}"))?;
-    let neon_gas = Accel::triangles(
-        &optix_ctx,
-        &stream,
-        &mut scratch,
-        &[TriangleMesh {
-            flags: &[GeometryFlags::DISABLE_ANYHIT],
-            ..TriangleMesh::new(&ring_verts)
-        }],
-        tri_build_opts,
-    )
-    .map_err(|e| format!("neon GAS build failed: {e}"))?;
-
-    // Perforated filigree halo GAS pair (hardware OMM vs pure Any-Hit benchmark)
-    let (omm_gas, omm_anyhit_gas) = build_omm_gases(&optix_ctx, &stream, &mut scratch)?;
+    // Defer Classic/OMM GAS creation (`bake_filigree_omm_bytes` + 7 classic GASes) until Classic
+    // mode or `csg_show_fractal` is actually active, shaving cold CSG startup latency.
+    let initial_classic = compute_ias_classic_state(initial_settings, 0.0, 0.0);
+    let mut classic_gases: Option<ClassicStageGases> = None;
+    let mut empty_dummy_gas: Option<Arc<Accel>> = None;
+    if matches!(initial_classic, IasClassicState::Visible { .. }) {
+        ensure_classic_gases(
+            &mut classic_gases,
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            initial_settings.sat_u_segs,
+            initial_settings.sat_v_segs,
+        )?;
+    }
 
     let mut init_warnings = Vec::new();
     let mut csg_host = CsgGpuHost::new();
@@ -3120,7 +3282,6 @@ fn init_optix(
     let ias_dyn_scratch = Vec::with_capacity(1024);
     let mut d_optix_instances = InstanceBuffer::new(&optix_ctx, &stream);
     let mut ias: Option<Arc<Accel>> = None;
-    let initial_classic = compute_ias_classic_state(initial_settings, 0.0, 0.0);
 
     if initial_csg_key.scene_idx != 0 {
         bus.publish_build_progress(Some(SceneBuildProgress::new(
@@ -3139,15 +3300,8 @@ fn init_optix(
         &mut scratch,
         &mut d_optix_instances,
         &mut ias,
-        SceneGas {
-            floor: &floor_gas,
-            fractal: &fractal_gas,
-            glass_analytic: &glass_analytic_gas,
-            glass_mesh: &glass_mesh_gas,
-            neon: &neon_gas,
-            omm: &omm_gas,
-            omm_anyhit: &omm_anyhit_gas,
-        },
+        classic_gases.as_ref().map(ClassicStageGases::as_scene_gas),
+        &mut empty_dummy_gas,
         &csg_host,
         &mut ias_instances_scratch,
         &initial_classic,
@@ -3179,6 +3333,28 @@ fn init_optix(
             None
         }
     };
+    let mut ray_cache = match GpuRayCache::new(cuda, &stream) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            init_warnings.push(format!(
+                "GPU ray cache unavailable ({e}); continuing uncached"
+            ));
+            None
+        }
+    };
+    let mut ray_cache_scene_key = CsgSceneKey::default();
+    if csg_host.is_active()
+        && let Some(ref mut rc) = ray_cache
+    {
+        let (bmin, bmax) = csg_host
+            .static_world_bounds()
+            .unwrap_or(([-512.0, -16.0, -512.0], [512.0, 112.0, 512.0]));
+        if let Err(e) = rc.configure_scene_bounds(&stream, bmin, bmax) {
+            init_warnings.push(format!("GPU ray cache scene-bounds setup failed: {e}"));
+        } else {
+            ray_cache_scene_key = csg_host.scene_key();
+        }
+    }
     stream
         .synchronize()
         .map_err(|e| format!("OptiX init stream sync failed: {e}"))?;
@@ -3187,14 +3363,8 @@ fn init_optix(
         stream,
         _optix_ctx: optix_ctx,
         _scratch: scratch,
-        floor_gas,
-        fractal_gas,
-        glass_analytic_gas,
-        glass_mesh_gas,
-        glass_mesh_segs,
-        neon_gas,
-        omm_gas,
-        omm_anyhit_gas,
+        classic_gases,
+        empty_dummy_gas,
         ias,
         d_optix_instances,
         ias_classic_count: classic_xforms.len,
@@ -3202,6 +3372,7 @@ fn init_optix(
         sbt,
         probe_sbt,
         sdg_sbt,
+        sun_bake_sbt,
         ser_supported,
         denoiser: None,
         denoiser_is_temporal: initial_settings.temporal_denoise,
@@ -3248,10 +3419,107 @@ fn init_optix(
         cuda_traffic: None,
         cuda_camera: None,
         cuda_ocean: None,
+        ray_cache,
+        ray_cache_scene_key,
         crowd_slot_map_host: Vec::with_capacity(1024),
         crowd_gas_handles_host: Vec::with_capacity(256),
         traffic_bindings_host: Vec::with_capacity(512),
     })
+}
+
+/// Runs the one-shot `512x512` OptiX analytical column-span bake (`__raygen__bake_sun_cols`)
+/// whenever a CSG scene is active and `rig.ray_cache` needs fresh static sun columns.
+///
+/// Builds a static-only full-city throwaway IAS (excluding `DYNAMIC`/`MOTION_BLUR`/`CROWD_BONE`
+/// and independent of camera frustum culling) so turning the camera 180 degrees never hits unbaked
+/// city quadrants and moving cars/pedestrians never bake into the static column table.
+fn maybe_bake_sun_cols(rig: &mut OptixRig) -> Result<(), String> {
+    if !rig.csg_host.is_active() {
+        return Ok(());
+    }
+    let scene_key = rig.csg_host.scene_key();
+    let needs_config = rig.ray_cache_scene_key != scene_key;
+    let needs_bake = match rig.ray_cache.as_mut() {
+        Some(rc) => {
+            if needs_config {
+                let (bmin, bmax) = rig
+                    .csg_host
+                    .static_world_bounds()
+                    .unwrap_or(([-512.0, -16.0, -512.0], [512.0, 112.0, 512.0]));
+                rc.configure_scene_bounds(&rig.stream, bmin, bmax)?;
+                rig.ray_cache_scene_key = scene_key;
+            }
+            rc.needs_sun_col_bake()
+        }
+        None => return Ok(()),
+    };
+    if !needs_bake {
+        return Ok(());
+    }
+
+    let mut bake_csg = Vec::new();
+    let mut bake_optix = Vec::new();
+    rig.csg_host
+        .collect_static_sun_bake_instances(&mut bake_csg, &mut bake_optix);
+    if bake_optix.is_empty() {
+        if let Some(ref mut rc) = rig.ray_cache {
+            rc.mark_sun_cols_baked();
+        }
+        return Ok(());
+    }
+
+    let bake_csg_bytes: &[u8] = bytemuck::cast_slice(&bake_csg);
+    let bake_csg_buf = DeviceBuffer::from_host(&rig.stream, bake_csg_bytes)
+        .map_err(|e| format!("sun-bake CSG instance upload failed: {e}"))?;
+    let bake_ias = Accel::instances(
+        &rig._optix_ctx,
+        &rig.stream,
+        &mut rig._scratch,
+        &bake_optix,
+        probe_ias_build_opts(),
+    )
+    .map_err(|e| format!("sun-bake static IAS build failed: {e}"))?;
+
+    let csg_ptrs = rig.csg_host.device_pointers();
+    let cache_desc_ptr = rig.ray_cache.as_ref().map_or(0, GpuRayCache::desc_ptr);
+    let bake_lp = LaunchParams {
+        handle: bake_ias.handle(),
+        pick_px: crate::pick::PICK_NONE,
+        csg_compounds: csg_ptrs.compounds,
+        csg_ops: csg_ptrs.ops,
+        csg_prims: csg_ptrs.prims,
+        csg_aux_planes: csg_ptrs.aux_planes,
+        csg_guard_aabbs: csg_ptrs.guard_aabbs,
+        csg_repeats: csg_ptrs.repeats,
+        csg_materials: csg_ptrs.materials,
+        csg_instances: bake_csg_buf.cu_deviceptr(),
+        csg_instance_count: bake_csg.len() as u32,
+        csg_material_count: csg_ptrs.material_count,
+        csg_compound_count: csg_ptrs.compound_count,
+        cache_desc_ptr,
+        ..LaunchParams::zeroed()
+    };
+
+    rig.launch_upload
+        .upload(&rig.stream, &bake_lp, &mut rig.params_buf, None)?;
+    // SAFETY: `params_buf` holds valid `LaunchParams`, `bake_ias` and `bake_csg_buf` remain alive
+    // until `rig.stream.synchronize()` completes right below, and `sun_cols` has `512x512` slots.
+    unsafe {
+        rig.pipeline.launch(
+            &rig.stream,
+            &rig.params_buf,
+            &rig.sun_bake_sbt,
+            [SUN_COL_DIM, SUN_COL_DIM, 1],
+        )
+    }
+    .map_err(|e| format!("OptiX __raygen__bake_sun_cols launch failed: {e}"))?;
+    rig.stream
+        .synchronize()
+        .map_err(|e| format!("sun-bake stream sync failed: {e}"))?;
+    if let Some(ref mut rc) = rig.ray_cache {
+        rc.mark_sun_cols_baked();
+    }
+    Ok(())
 }
 
 /// Lazily initializes and advances `rig.cuda_ocean` (3-cascade JONSWAP/TMA `cuFFT` ocean
@@ -6334,7 +6602,7 @@ pub fn spawn_render_thread(
                                     )
                                 });
                             match res {
-                                Ok((pipeline, sbt, probe_sbt, sdg_sbt, _stack_needs)) => {
+                                Ok((pipeline, sbt, probe_sbt, sdg_sbt, sun_bake_sbt, _stack_needs)) => {
                                     if let Err(sync_err) = rig.stream.synchronize() {
                                         bus.emit_render_event(RenderEvent::StatusMessage(format!(
                                             "Hot-reload stream sync failed: {sync_err}"
@@ -6344,6 +6612,14 @@ pub fn spawn_render_thread(
                                     rig.sbt = sbt;
                                     rig.probe_sbt = probe_sbt;
                                     rig.sdg_sbt = sdg_sbt;
+                                    rig.sun_bake_sbt = sun_bake_sbt;
+                                    if let Some(ref mut rc) = rig.ray_cache
+                                        && let Err(e) = rc.reset_radiance(&rig.stream)
+                                    {
+                                        bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                            "GPU ray cache reset on shader reload failed: {e}"
+                                        )));
+                                    }
                                     accum_count = 0;
                                     fast_preview_reduced = false;
                                     bus.emit_render_event(RenderEvent::StatusMessage(
@@ -7189,29 +7465,64 @@ pub fn spawn_render_thread(
                     bus.emit_render_event(RenderEvent::SceneCacheStats(
                         rig.csg_host.scene_cache_stats(),
                     ));
+                    if let Some(ref mut rc) = rig.ray_cache {
+                        if rig.csg_host.is_active() {
+                            let (bmin, bmax) = rig
+                                .csg_host
+                                .static_world_bounds()
+                                .unwrap_or(([-512.0, -16.0, -512.0], [512.0, 112.0, 512.0]));
+                            if let Err(e) = rc.configure_scene_bounds(&rig.stream, bmin, bmax) {
+                                bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                    "GPU ray cache bounds config failed: {e}"
+                                )));
+                            } else {
+                                rig.ray_cache_scene_key = rig.csg_host.scene_key();
+                            }
+                        } else {
+                            rig.ray_cache_scene_key = CsgSceneKey::default();
+                        }
+                    }
                 }
 
-                if show_classic
-                    && settings.sat_on
-                    && !settings.glass_analytic
-                    && (settings.sat_u_segs, settings.sat_v_segs) != rig.glass_mesh_segs
-                {
-                    match build_sphere_mesh_gas(
+                if show_classic {
+                    match ensure_classic_gases(
+                        &mut rig.classic_gases,
                         &rig._optix_ctx,
                         &rig.stream,
                         &mut rig._scratch,
                         settings.sat_u_segs,
                         settings.sat_v_segs,
                     ) {
-                        Ok(gas) => rig.glass_mesh_gas = gas,
+                        Ok(cg) => {
+                            if settings.sat_on
+                                && !settings.glass_analytic
+                                && (settings.sat_u_segs, settings.sat_v_segs) != cg.glass_mesh_segs
+                            {
+                                match build_sphere_mesh_gas(
+                                    &rig._optix_ctx,
+                                    &rig.stream,
+                                    &mut rig._scratch,
+                                    settings.sat_u_segs,
+                                    settings.sat_v_segs,
+                                ) {
+                                    Ok(gas) => cg.glass_mesh_gas = gas,
+                                    Err(e) => {
+                                        bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                            "{e}; keeping the previous glass mesh"
+                                        )));
+                                    }
+                                }
+                                // Recorded on failure too, so a failing size is not rebuilt every frame.
+                                cg.glass_mesh_segs = (settings.sat_u_segs, settings.sat_v_segs);
+                            }
+                        }
                         Err(e) => {
-                            bus.emit_render_event(RenderEvent::StatusMessage(format!(
-                                "{e}; keeping the previous glass mesh"
+                            bus.emit_render_event(RenderEvent::Fatal(format!(
+                                "Lazy Classic stage GAS init failed: {e}"
                             )));
+                            break 'render;
                         }
                     }
-                    // Recorded on failure too, so a failing size is not rebuilt every frame.
-                    rig.glass_mesh_segs = (settings.sat_u_segs, settings.sat_v_segs);
                 }
                 let ias_state = compute_ias_classic_state(&settings, spin_angle, sat_angle);
                 let classic_changed = ias_state != last_ias_state;
@@ -7306,15 +7617,8 @@ pub fn spawn_render_thread(
                             &mut rig._scratch,
                             &mut rig.d_optix_instances,
                             &mut rig.ias,
-                            SceneGas {
-                                floor: &rig.floor_gas,
-                                fractal: &rig.fractal_gas,
-                                glass_analytic: &rig.glass_analytic_gas,
-                                glass_mesh: &rig.glass_mesh_gas,
-                                neon: &rig.neon_gas,
-                                omm: &rig.omm_gas,
-                                omm_anyhit: &rig.omm_anyhit_gas,
-                            },
+                            rig.classic_gases.as_ref().map(ClassicStageGases::as_scene_gas),
+                            &mut rig.empty_dummy_gas,
                             &rig.csg_host,
                             &mut rig.ias_instances_scratch,
                             &ias_state,
@@ -7338,6 +7642,12 @@ pub fn spawn_render_thread(
                         }
                         last_ias_state = ias_state;
                     }
+                }
+
+                if let Err(e) = maybe_bake_sun_cols(&mut rig) {
+                    bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                        "GPU sun-column bake failed (L1.2 sun cache disabled for scene): {e}"
+                    )));
                 }
 
                 let mut gpu_camera_composed_this_frame = false;
@@ -7968,6 +8278,37 @@ pub fn spawn_render_thread(
                     };
                 let (ocean_params_a, ocean_params_b) =
                     pack_ocean_uniforms(ocean_params, ocean_cascades_ptr);
+                // Enable L1.1 Radiance Hash Cache + L1.2 Sun-Visibility Cache for CSG Beauty
+                // frames (disabled automatically on Wireframe, non-Beauty AOVs, and Classic mode).
+                let ray_cache_enabled = rig.csg_host.is_active() && launch_aov == 0;
+                let cache_pixel_angle =
+                    (2.0 * active_camera.tan_half_fov.max(0.05)) / (cur_h.max(64) as f32);
+                let cache_desc_ptr = if let Some(ref mut rc) = rig.ray_cache {
+                    match rc.prepare_frame(
+                        &rig.stream,
+                        &CacheFrameInput {
+                            cam_pos: active_camera.eye,
+                            pixel_angle: cache_pixel_angle,
+                            frame_idx: frame_index,
+                            sun_dir: [sun_x, sun_y, sun_z],
+                            sky_mode: settings.sky_mode,
+                            sky_blend: settings.sky_blend,
+                            wetness: settings.csg_wetness,
+                            enable_rc: ray_cache_enabled,
+                            enable_sun_vis: ray_cache_enabled && settings.shadows_on,
+                        },
+                    ) {
+                        Ok(ptr) => ptr,
+                        Err(e) => {
+                            bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                "GPU ray cache prepare failed: {e}"
+                            )));
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
                 let lp = LaunchParams {
                     out_color_f32: rig.color_f32.cu_deviceptr(),
                     out_albedo_f32: rig.albedo_f32.cu_deviceptr(),
@@ -8117,7 +8458,7 @@ pub fn spawn_render_thread(
                     csg_sign_text_len: csg_ptrs.sign_text_len,
                     _pad_sign_text: 0,
                     ocean_cascades_ptr,
-                    _pad_ocean: 0,
+                    cache_desc_ptr,
                     ocean_params_a,
                     ocean_params_b,
                 };
@@ -8158,6 +8499,14 @@ pub fn spawn_render_thread(
                         )));
                         break 'render;
                     }
+                }
+                if cache_desc_ptr != 0
+                    && let Some(ref mut rc) = rig.ray_cache
+                    && let Err(e) = rc.resolve_after_rt(&rig.stream)
+                {
+                    bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                        "GPU ray cache resolve failed: {e}"
+                    )));
                 }
                 if let (Some(prof), Some(slot)) = (rig.gpu_profiler.as_ref(), prof_slot) {
                     prof.mark_rt_end(slot, &rig.stream);
@@ -9007,7 +9356,7 @@ mod tests {
         cuda.bind_to_thread().expect("bind CUDA context");
         let stream = cuda.default_stream();
         let optix_ctx = DeviceContext::new(&cuda, None, 0, false).expect("OptiX context");
-        let (_pipeline, _sbt, _probe_sbt, _sdg_sbt, needs) =
+        let (_pipeline, _sbt, _probe_sbt, _sdg_sbt, _sun_bake_sbt, needs) =
             initial_pipeline(&optix_ctx, &stream).expect("raytracer pipeline");
         let stack = needs
             .compute(PIPELINE_MAX_TRACE_DEPTH, 0, 0)
@@ -9053,7 +9402,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LaunchParams, csg_sign_text_bytes), 688);
         assert_eq!(std::mem::offset_of!(LaunchParams, csg_sign_text_len), 696);
         assert_eq!(std::mem::offset_of!(LaunchParams, ocean_cascades_ptr), 704);
-        assert_eq!(std::mem::offset_of!(LaunchParams, _pad_ocean), 712);
+        assert_eq!(std::mem::offset_of!(LaunchParams, cache_desc_ptr), 712);
         assert_eq!(std::mem::offset_of!(LaunchParams, ocean_params_a), 720);
         assert_eq!(std::mem::offset_of!(LaunchParams, ocean_params_b), 736);
         assert_eq!(std::mem::offset_of!(LaunchParams, env_from_lo), 192);

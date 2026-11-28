@@ -29,7 +29,10 @@ use std::time::Instant;
 
 use csg_scene::voxel_volume::{VoxelVolume, VoxelVolumeConfig};
 use csg_scene::world_ray::WorldRayQuery;
-use csg_scene::{GroundKerbMode, RoadMode, SceneBuildConfig, SceneBuilt, SmartFill};
+use csg_scene::{
+    GroundKerbMode, RoadMode, SceneBuildConfig, SceneBuilt, SceneCacheKey, SceneDiskCache,
+    SmartFill,
+};
 use flight_navigator::camera_guide::GuideLimits;
 use flight_navigator::fnav_plan::{PlanCache, PlanRequest, RailPlan};
 use fnav_csg::{CsgObjectTable, CsgSceneOracle, PlanBodyPoseSource, plan_world_track};
@@ -324,12 +327,20 @@ impl CsgAutoPlanner {
 /// Main loop of the dedicated `"nv-flight-planner"` thread (blocks on `job_rx.recv()`).
 fn planner_worker_loop(job_rx: Receiver<AutoPlanJob>, ev_tx: Sender<AutoPlanEvent>) {
     let registry = csg_scenes::default_scene_registry();
+    let disk_cache = SceneDiskCache::default_cache();
     let mut cached: Option<CachedOracle> = None;
     let mut gpu_baker: Option<Result<GpuVoxelBaker, String>> = None;
 
     while let Ok(job) = job_rx.recv() {
         let started = Instant::now();
-        let outcome = execute_auto_plan_job(&registry, &mut cached, &mut gpu_baker, &job, &ev_tx);
+        let outcome = execute_auto_plan_job(
+            &registry,
+            &disk_cache,
+            &mut cached,
+            &mut gpu_baker,
+            &job,
+            &ev_tx,
+        );
         let event = match outcome {
             Ok(plan) => AutoPlanEvent::Ready {
                 scene_id: job.scene_id,
@@ -350,6 +361,7 @@ fn planner_worker_loop(job_rx: Receiver<AutoPlanJob>, ev_tx: Sender<AutoPlanEven
 /// `req.limits` changes.
 fn execute_auto_plan_job(
     registry: &csg_scene::SceneRegistry,
+    disk_cache: &SceneDiskCache,
     cached: &mut Option<CachedOracle>,
     gpu_baker: &mut Option<Result<GpuVoxelBaker, String>>,
     job: &AutoPlanJob,
@@ -380,12 +392,22 @@ fn execute_auto_plan_job(
             smart_fill: job.smart_fill,
             ..SceneBuildConfig::default()
         };
-        let built = module.build(&build_cfg).map_err(|e| {
-            format!(
-                "CSG scene '{}' failed to build: {e}",
-                module.descriptor().name
-            )
-        })?;
+        let desc = module.descriptor();
+        let disk_key = SceneCacheKey::from_module(module, &build_cfg);
+        let built = if let Some(cached_built) = disk_cache.load(&disk_key) {
+            cached_built
+        } else {
+            let built = module.build(&build_cfg).map_err(|e| {
+                format!("CSG scene '{}' failed to build: {e}", desc.name)
+            })?;
+            if let Err(err) = disk_cache.store(&disk_key, &built) {
+                eprintln!(
+                    "nv-demo: flight planner failed to store CSG scene '{}' in disk cache: {err}",
+                    desc.name
+                );
+            }
+            built
+        };
 
         ev_tx
             .send(AutoPlanEvent::Stage(AutoPlanStage::BakingVolume))

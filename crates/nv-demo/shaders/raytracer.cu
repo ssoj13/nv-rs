@@ -1,4 +1,8 @@
 #include <optix.h>
+// Standalone `ROAD_TERRAIN_TILE` GASes dispatch to dedicated SBT 16/17 (`__intersection__csg_road[_shadow]`);
+// omit road-tile dispatch from `csg_intersect_prim_direct_other_impl` so SBT 10/11 and SBT 12 do not
+// link `csg_intersect_road_terrain_direct` into their register budgets (SBT 8 RPN keeps road spans).
+#define CSG_SKIP_ROAD_TILE_IN_PRIM_IDX
 #include "csg_eval.cuh"
 #include "launch_params.cuh"
 
@@ -106,16 +110,6 @@ static_assert(__builtin_offsetof(NvPickRecord, frame) == 28, "NvPickRecord::fram
 #define NV_IS_RAYS_SHADOW 10u
 #define NV_IS_GROUPS 12u
 #define NV_IS_STRIPES 32u
-#define NV_CSG_PRIM_ROAD_TERRAIN_TILE 12u  // CSG_PRIM_ROAD_TERRAIN_TILE (csg-device)
-
-// Road-tile share of the single-primitive / pure-union route (the RPN route evaluates road tiles
-// inside csg-rs code and is not split out).
-static __forceinline__ __device__ void nv_is_count_road(unsigned int prim_idx) {
-    if (params.is_counters != 0ull
-        && reinterpret_cast<const CsgGpuPrim*>(params.csg_prims)[prim_idx].kind == NV_CSG_PRIM_ROAD_TERRAIN_TILE) {
-        nv_is_count(NV_IS_ROAD_TILE);
-    }
-}
 
 // Visibility mask of every render ray (camera, bounce, shadow, probe, SDG). Bit 0x80 is reserved
 // for csg-rs LINES_OCCLUDER rays (semantic_filter.rs LINES_OCCLUDER_MASK): an instance hidden by
@@ -4591,7 +4585,6 @@ extern "C" __global__ void __intersection__csg_prim() {
     // Host sets CustomPrimitives::primitive_offset = first_prim_idx for both SINGLE_PRIM and
     // Multi-AABB PURE_UNION GASes, so optixGetPrimitiveIndex() is the exact global prim_idx.
     unsigned int prim_idx = optixGetPrimitiveIndex();
-    nv_is_count_road(prim_idx);
     float3 orig = optixGetObjectRayOrigin();
     float3 dir  = optixGetObjectRayDirection();
     float tmin  = optixGetRayTmin();
@@ -4638,7 +4631,6 @@ extern "C" __global__ void __intersection__csg_prim_shadow() {
     }
 
     unsigned int prim_idx = optixGetPrimitiveIndex();
-    nv_is_count_road(prim_idx);
     float3 orig = optixGetObjectRayOrigin();
     float3 dir  = optixGetObjectRayDirection();
     float tmin  = optixGetRayTmin();
@@ -4660,6 +4652,193 @@ extern "C" __global__ void __intersection__csg_prim_shadow() {
             reinterpret_cast<const float4*>(params.csg_aux_planes),
             prim_idx,
             orig, dir, tmin, tmax)) {
+        optixReportIntersection(tmin, 0u);
+    }
+}
+
+// Cell stride per hardware RT-Core sub-patch in a `RoadTerrainTile` GAS (`1 << 3 = 8` cells =
+// `32 m` on standard `4 m` tiles; mirrors `ROAD_PATCH_CELLS = 8` in `csg_scene_host.rs`).
+#define NV_ROAD_PATCH_SHIFT 3u
+#define NV_ROAD_PATCH_CELLS 8u
+
+// Out-of-line semantic-filtered shadow fallback for `RoadTerrainTile` sub-patches: only invoked
+// when the viewport eye-filter hides a subset of road/curb/sidewalk/ground classes, keeping the
+// hot `__intersection__csg_road_shadow` kernel free of `csg_road_finish_hit` register pressure.
+static __noinline__ __device__ bool nv_road_patch_shadow_filtered(
+    const float4* __restrict__ aux_planes,
+    const CsgGpuPrim* __restrict__ p_ptr,
+    float3 ro,
+    float3 rd,
+    float tmin,
+    float tmax,
+    unsigned int ix0,
+    unsigned int iz0,
+    unsigned int ix1,
+    unsigned int iz1,
+    unsigned int inst_flags
+) {
+    CsgHit h = csg_hit_miss();
+    if (!csg_intersect_road_terrain_patch_direct(
+            aux_planes, *p_ptr, ro, rd, tmin, tmax, false,
+            ix0, iz0, ix1, iz1, csg_pos_inf(), &h)) {
+        return false;
+    }
+    return !nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id));
+}
+
+// Dedicated hardware RT-Core 8x8-cell sub-patch intersector for `SINGLE_PRIM` `ROAD_TERRAIN_TILE`
+// GASes (SBT offset 16, `CSG_SBT_ROAD_OFFSET`). Links ONLY `csg_intersect_road_terrain_patch_direct`
+// so OptiX RT Cores skip empty/occluded sub-patches front-to-back with minimal SM register usage.
+extern "C" __global__ void __intersection__csg_road() {
+    nv_is_count(NV_IS_ROAD_TILE);
+    if (params.csg_instances == 0ull || params.csg_compounds == 0ull
+        || params.csg_ops == 0ull || params.csg_prims == 0ull || params.csg_aux_planes == 0ull) {
+        return;
+    }
+    unsigned int inst_idx = optixGetInstanceId();
+    if (inst_idx >= params.csg_instance_count) return;
+
+    uint4 meta = load_csg_instance_meta(inst_idx);
+    unsigned int compound_id  = meta.x;
+    unsigned int mat_override = meta.z;
+    unsigned int flags        = meta.w;
+    if ((flags & CSG_INST_FLAG_VISIBLE) == 0u) return;
+    if (compound_id >= params.csg_compound_count) return;
+
+    const unsigned int op_offset =
+        __ldg(&reinterpret_cast<const CsgGpuCompound*>(params.csg_compounds)[compound_id].op_offset);
+    const unsigned int prim_idx =
+        __ldg(&reinterpret_cast<const CsgGpuOp*>(params.csg_ops)[op_offset].arg0);
+    const CsgGpuPrim* __restrict__ p_ptr =
+        reinterpret_cast<const CsgGpuPrim*>(params.csg_prims) + prim_idx;
+    const float4* __restrict__ aux_planes =
+        reinterpret_cast<const float4*>(params.csg_aux_planes);
+
+    const unsigned int aux_offset = __ldg(&p_ptr->aux_offset);
+    const unsigned int aux_count  = __ldg(&p_ptr->aux_count);
+    if (aux_count < 3u) return;
+    const unsigned int packed_dims = __float_as_uint(__ldg(&aux_planes[aux_offset + 1u]).w);
+    const unsigned int grid_nx = packed_dims & 0xFFFFu;
+    const unsigned int grid_nz = (packed_dims >> 16u) & 0xFFFFu;
+    if (grid_nx == 0u || grid_nz == 0u) return;
+
+    const unsigned int patch_id   = optixGetPrimitiveIndex();
+    const unsigned int patch_cols = (grid_nx + (NV_ROAD_PATCH_CELLS - 1u)) >> NV_ROAD_PATCH_SHIFT;
+    const unsigned int px  = patch_id % patch_cols;
+    const unsigned int pz  = patch_id / patch_cols;
+    const unsigned int ix0 = px << NV_ROAD_PATCH_SHIFT;
+    const unsigned int iz0 = pz << NV_ROAD_PATCH_SHIFT;
+    if (ix0 >= grid_nx || iz0 >= grid_nz) return;
+    const unsigned int ix1 = (ix0 + NV_ROAD_PATCH_CELLS < grid_nx)
+        ? (ix0 + NV_ROAD_PATCH_CELLS)
+        : grid_nx;
+    const unsigned int iz1 = (iz0 + NV_ROAD_PATCH_CELLS < grid_nz)
+        ? (iz0 + NV_ROAD_PATCH_CELLS)
+        : grid_nz;
+
+    float3 ro = optixGetObjectRayOrigin();
+    float3 rd = optixGetObjectRayDirection();
+    if ((__ldg(&p_ptr->flags) & CSG_PRIM_FLAG_IDENTITY) == 0u) {
+        float3 lro, lrd;
+        csg_ldg_xform_ray(p_ptr->inv_xform, ro, rd, &lro, &lrd);
+        ro = lro;
+        rd = lrd;
+    }
+
+    const float tmin = optixGetRayTmin();
+    const float tmax = optixGetRayTmax();
+    CsgHit hit = csg_hit_miss();
+    if (csg_intersect_road_terrain_patch_direct(
+            aux_planes, *p_ptr, ro, rd, tmin, tmax, false,
+            ix0, iz0, ix1, iz1, csg_pos_inf(), &hit)) {
+        unsigned int mat_id = (mat_override != CSG_MAT_OVERRIDE_NONE)
+            ? (mat_override & 0xFFFFu)
+            : (hit.mat_id & 0xFFFFu);
+        unsigned int sem_id = csg_instance_semantic(flags, hit.sem_id);
+        if (nv_filter_partial(inst_idx) && nv_sem_hidden(sem_id)) return;
+        unsigned int mat_sem = (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u);
+        optixReportIntersection(
+            hit.t,
+            1u,
+            __float_as_uint(hit.normal.x),
+            __float_as_uint(hit.normal.y),
+            __float_as_uint(hit.normal.z),
+            mat_sem,
+            hit.part_id
+        );
+    }
+}
+
+extern "C" __global__ void __intersection__csg_road_shadow() {
+    nv_is_count(NV_IS_ROAD_TILE);
+    if (params.csg_instances == 0ull || params.csg_compounds == 0ull
+        || params.csg_ops == 0ull || params.csg_prims == 0ull || params.csg_aux_planes == 0ull) {
+        return;
+    }
+    unsigned int inst_idx = optixGetInstanceId();
+    if (inst_idx >= params.csg_instance_count) return;
+
+    uint4 meta = load_csg_instance_meta(inst_idx);
+    unsigned int compound_id = meta.x;
+    unsigned int flags       = meta.w;
+    if ((flags & (CSG_INST_FLAG_VISIBLE | CSG_INST_FLAG_CAST_SHADOW))
+        != (CSG_INST_FLAG_VISIBLE | CSG_INST_FLAG_CAST_SHADOW)) {
+        return;
+    }
+    if (compound_id >= params.csg_compound_count) return;
+
+    const unsigned int op_offset =
+        __ldg(&reinterpret_cast<const CsgGpuCompound*>(params.csg_compounds)[compound_id].op_offset);
+    const unsigned int prim_idx =
+        __ldg(&reinterpret_cast<const CsgGpuOp*>(params.csg_ops)[op_offset].arg0);
+    const CsgGpuPrim* __restrict__ p_ptr =
+        reinterpret_cast<const CsgGpuPrim*>(params.csg_prims) + prim_idx;
+    const float4* __restrict__ aux_planes =
+        reinterpret_cast<const float4*>(params.csg_aux_planes);
+
+    const unsigned int aux_offset = __ldg(&p_ptr->aux_offset);
+    const unsigned int aux_count  = __ldg(&p_ptr->aux_count);
+    if (aux_count < 3u) return;
+    const unsigned int packed_dims = __float_as_uint(__ldg(&aux_planes[aux_offset + 1u]).w);
+    const unsigned int grid_nx = packed_dims & 0xFFFFu;
+    const unsigned int grid_nz = (packed_dims >> 16u) & 0xFFFFu;
+    if (grid_nx == 0u || grid_nz == 0u) return;
+
+    const unsigned int patch_id   = optixGetPrimitiveIndex();
+    const unsigned int patch_cols = (grid_nx + (NV_ROAD_PATCH_CELLS - 1u)) >> NV_ROAD_PATCH_SHIFT;
+    const unsigned int px  = patch_id % patch_cols;
+    const unsigned int pz  = patch_id / patch_cols;
+    const unsigned int ix0 = px << NV_ROAD_PATCH_SHIFT;
+    const unsigned int iz0 = pz << NV_ROAD_PATCH_SHIFT;
+    if (ix0 >= grid_nx || iz0 >= grid_nz) return;
+    const unsigned int ix1 = (ix0 + NV_ROAD_PATCH_CELLS < grid_nx)
+        ? (ix0 + NV_ROAD_PATCH_CELLS)
+        : grid_nx;
+    const unsigned int iz1 = (iz0 + NV_ROAD_PATCH_CELLS < grid_nz)
+        ? (iz0 + NV_ROAD_PATCH_CELLS)
+        : grid_nz;
+
+    float3 ro = optixGetObjectRayOrigin();
+    float3 rd = optixGetObjectRayDirection();
+    if ((__ldg(&p_ptr->flags) & CSG_PRIM_FLAG_IDENTITY) == 0u) {
+        float3 lro, lrd;
+        csg_ldg_xform_ray(p_ptr->inv_xform, ro, rd, &lro, &lrd);
+        ro = lro;
+        rd = lrd;
+    }
+
+    const float tmin = optixGetRayTmin();
+    const float tmax = optixGetRayTmax();
+    if (nv_filter_partial(inst_idx)) {
+        if (nv_road_patch_shadow_filtered(
+                aux_planes, p_ptr, ro, rd, tmin, tmax, ix0, iz0, ix1, iz1, flags)) {
+            optixReportIntersection(tmin, 0u);
+        }
+        return;
+    }
+    if (csg_intersect_road_terrain_patch_direct(
+            aux_planes, *p_ptr, ro, rd, tmin, tmax, true,
+            ix0, iz0, ix1, iz1, csg_pos_inf(), nullptr)) {
         optixReportIntersection(tmin, 0u);
     }
 }
@@ -4697,8 +4876,9 @@ static __forceinline__ __device__ CsgHit nv_csg_trace_visible_aabb(
     return hit;
 }
 
-// Whether compound-space `pt` lies inside the padded local OBB of `FINITE_REPEAT` `rep`
-// (NaN-conservative: any NaN counts as inside and forces exact RPN fallback).
+// Whether compound-space `pt` lies inside ANY cell's padded child AABB of `FINITE_REPEAT` `rep`
+// in O(1) time (exact for both disjoint and overlapping grids; NaN-conservative so any non-finite
+// coordinate counts as inside and forces exact RPN fallback).
 static __forceinline__ __device__ bool nv_point_in_repeat_box(
     const CsgGpuCompound* __restrict__ compounds,
     const CsgGpuRepeat* __restrict__ rep,
@@ -4717,25 +4897,40 @@ static __forceinline__ __device__ bool nv_point_in_repeat_box(
     const float hx = 0.5f * sx * static_cast<float>(rep_cnt.x);
     const float hy = 0.5f * sy * static_cast<float>(rep_cnt.y);
     const float hz = 0.5f * sz * static_cast<float>(rep_cnt.z);
-    const float3 rmin = make_float3(
-        -hx + 0.5f * sx + cmin.x,
-        -hy + 0.5f * sy + cmin.y,
-        -hz + 0.5f * sz + cmin.z
-    );
-    const float3 rmax = make_float3(
-        hx - 0.5f * sx + cmax.x,
-        hy - 0.5f * sy + cmax.y,
-        hz - 0.5f * sz + cmax.z
-    );
     float3 lpt, zero_d;
     csg_ldg_xform_ray(rep->inv_xform, pt, make_float3(0.0f, 0.0f, 0.0f), &lpt, &zero_d);
     (void)zero_d;
+    if (!isfinite(lpt.x) || !isfinite(lpt.y) || !isfinite(lpt.z)) return true;
     const float px = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.x));
     const float py = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.y));
     const float pz = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.z));
-    return !(lpt.x < rmin.x - px || lpt.x > rmax.x + px
-          || lpt.y < rmin.y - py || lpt.y > rmax.y + py
-          || lpt.z < rmin.z - pz || lpt.z > rmax.z + pz);
+    if (lpt.x < -hx + 0.5f * sx + cmin.x - px || lpt.x > hx - 0.5f * sx + cmax.x + px
+        || lpt.y < -hy + 0.5f * sy + cmin.y - py || lpt.y > hy - 0.5f * sy + cmax.y + py
+        || lpt.z < -hz + 0.5f * sz + cmin.z - pz || lpt.z > hz - 0.5f * sz + cmax.z + pz) {
+        return false;
+    }
+    // O(1) exact cell-index interval along each axis: cell k holds lpt iff
+    //   (lpt + h - (cmax + p)) / s - 0.5 <= k <= (lpt + h - (cmin - p)) / s - 0.5.
+    // An empty clamped integer interval on any axis proves `lpt` lies strictly in open air
+    // between repeated cells (eliminating >95% of false RPN fallbacks on floor/louver stacks).
+    const float inv_sx = 1.0f / sx;
+    const float inv_sy = 1.0f / sy;
+    const float inv_sz = 1.0f / sz;
+    const int x_raw_lo = static_cast<int>(ceilf((lpt.x + hx - (cmax.x + px)) * inv_sx - 0.5f - 1e-5f));
+    const int x_raw_hi = static_cast<int>(floorf((lpt.x + hx - (cmin.x - px)) * inv_sx - 0.5f + 1e-5f));
+    const int kx_lo = (x_raw_lo > 0) ? x_raw_lo : 0;
+    const int kx_hi = (x_raw_hi < static_cast<int>(rep_cnt.x) - 1) ? x_raw_hi : (static_cast<int>(rep_cnt.x) - 1);
+    if (kx_lo > kx_hi) return false;
+    const int y_raw_lo = static_cast<int>(ceilf((lpt.y + hy - (cmax.y + py)) * inv_sy - 0.5f - 1e-5f));
+    const int y_raw_hi = static_cast<int>(floorf((lpt.y + hy - (cmin.y - py)) * inv_sy - 0.5f + 1e-5f));
+    const int ky_lo = (y_raw_lo > 0) ? y_raw_lo : 0;
+    const int ky_hi = (y_raw_hi < static_cast<int>(rep_cnt.y) - 1) ? y_raw_hi : (static_cast<int>(rep_cnt.y) - 1);
+    if (ky_lo > ky_hi) return false;
+    const int z_raw_lo = static_cast<int>(ceilf((lpt.z + hz - (cmax.z + pz)) * inv_sz - 0.5f - 1e-5f));
+    const int z_raw_hi = static_cast<int>(floorf((lpt.z + hz - (cmin.z - pz)) * inv_sz - 0.5f + 1e-5f));
+    const int kz_lo = (z_raw_lo > 0) ? z_raw_lo : 0;
+    const int kz_hi = (z_raw_hi < static_cast<int>(rep_cnt.z) - 1) ? z_raw_hi : (static_cast<int>(rep_cnt.z) - 1);
+    return kz_lo <= kz_hi;
 }
 
 // Whether `pt` lies outside every OTHER `PUSH_PRIM` and `FINITE_REPEAT` sibling in a
@@ -4759,8 +4954,40 @@ static __forceinline__ __device__ bool nv_union_repeat_point_clear(
     return true;
 }
 
+// Out-of-line RPN fallback for rare `FINITE_REPEAT` children that contain `SUBTRACT`/`INTERSECT`
+// or interior `FIRST_HIT_UNION` rays, keeping `nv_csg_trace_repeat_cell[_shadow]` register-lean
+// for the dominant `SINGLE_PRIM` and `PURE_UNION` repeat children (`window_block_node`, floors,
+// louvers, walkways).
+static __noinline__ __device__ CsgHit nv_csg_trace_repeat_child_rpn(
+    CsgSceneView view,
+    unsigned int child_cid,
+    float3 cell_ro,
+    float3 lrd,
+    float tmin,
+    float tmax,
+    bool filt,
+    unsigned int inst_flags
+) {
+    return filt
+        ? nv_csg_trace_visible_aabb(view, child_cid, inst_flags, cell_ro, lrd, tmin, tmax, true)
+        : csg_trace_compound_val(view, child_cid, cell_ro, lrd, tmin, tmax, true);
+}
+
+static __noinline__ __device__ bool nv_csg_trace_repeat_child_rpn_shadow(
+    CsgSceneView view,
+    unsigned int child_cid,
+    float3 cell_ro,
+    float3 lrd,
+    float tmin,
+    float tmax
+) {
+    return csg_trace_shadow(view, child_cid, cell_ro, lrd, tmin, tmax, true);
+}
+
 // Traces one cell `cell_idx` (`(iz * ny + iy) * nx + ix`) of `view.repeats[repeat_idx]` directly,
 // matching `RepeatGeomInfo::push_cell_aabbs` in `csg_scene_host.rs` without a 3D DDA loop.
+// Fast-paths `SINGLE_PRIM` (`csg_intersect_prim_idx`) and `PURE_UNION` / exterior `FIRST_HIT_UNION`
+// (`csg_trace_pure_union_slow_val`) without touching the heavy RPN stack frame.
 static __noinline__ __device__ CsgHit nv_csg_trace_repeat_cell(
     CsgSceneView view,
     unsigned int repeat_idx,
@@ -4772,7 +4999,9 @@ static __noinline__ __device__ CsgHit nv_csg_trace_repeat_cell(
     bool filt,
     unsigned int inst_flags
 ) {
-    if (view.repeats == nullptr) return csg_hit_miss();
+    if (view.repeats == nullptr || view.compounds == nullptr || view.ops == nullptr) {
+        return csg_hit_miss();
+    }
     const CsgGpuRepeat& rep = view.repeats[repeat_idx];
     const float4* rep_f4 = reinterpret_cast<const float4*>(&rep);
     const float4 rep_cs_ch = __ldg(rep_f4 + 3);
@@ -4792,6 +5021,7 @@ static __noinline__ __device__ CsgHit nv_csg_trace_repeat_cell(
     const float sy = fmaxf(fabsf(rep_cs_ch.y), 1e-5f);
     const float sz = fmaxf(fabsf(rep_cs_ch.z), 1e-5f);
     const unsigned int child_cid = __float_as_uint(rep_cs_ch.w);
+    if (view.compound_count > 0u && child_cid >= view.compound_count) return csg_hit_miss();
 
     float3 lro, lrd;
     csg_ldg_xform_ray(rep.inv_xform, orig, dir, &lro, &lrd);
@@ -4808,10 +5038,65 @@ static __noinline__ __device__ CsgHit nv_csg_trace_repeat_cell(
     );
     const float3 cell_ro = csg_sub(lro, cell_center);
 
-    // `skip_comp_aabb = false` keeps rotated/multi-prim cells tightly culled in local space.
-    CsgHit h = filt
-        ? nv_csg_trace_visible_aabb(view, child_cid, inst_flags, cell_ro, lrd, tmin, tmax, false)
-        : csg_trace_compound_val(view, child_cid, cell_ro, lrd, tmin, tmax, false);
+    const uint4 chdr = csg_ldg_compound_hdr(view.compounds + child_cid);
+    const unsigned int ch_op_off = chdr.x;
+    const unsigned int ch_op_cnt = chdr.y;
+    const unsigned int ch_flags  = chdr.w;
+    if (ch_op_cnt == 0u || (ch_flags & CSG_COMPOUND_FLAG_HAS_SMOOTH_BOOL) != 0u) {
+        return csg_hit_miss();
+    }
+
+    CsgHit h = csg_hit_miss();
+    if (ch_op_cnt == 1u) {
+        const CsgGpuOp op0 = csg_ldg_op(view.ops + ch_op_off);
+        if (op0.opcode == CSG_OP_PUSH_PRIM && view.prims != nullptr) {
+            h = csg_intersect_prim_idx(view.prims, view.aux_planes, op0.arg0, cell_ro, lrd, tmin, tmax);
+            if (filt && csg_hit_valid(h) && nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id))) {
+                return csg_hit_miss();
+            }
+            if (csg_hit_valid(h)) {
+                h.normal = csg_ldg_xform_normal_from_inv(rep.inv_xform, h.normal);
+            }
+            return h;
+        }
+    }
+
+    if ((ch_flags & CSG_COMPOUND_FLAG_UNBOUNDED) == 0u) {
+        float3 cmin, cmax;
+        csg_ldg_compound_aabb(view.compounds + child_cid, &cmin, &cmax);
+        float bt0 = 0.0f, bt1 = 0.0f;
+        if (!csg_aabb_intersect(cmin, cmax, cell_ro, lrd, tmin, tmax, &bt0, &bt1)) {
+            return csg_hit_miss();
+        }
+    }
+
+    if (csg_union_first_hit_applies(view.compounds + child_cid, ch_flags, cell_ro, lrd, tmin)) {
+        const CsgEvalPtrs ptrs = csg_eval_ptrs(view);
+        if (!filt) {
+            h = csg_trace_pure_union_slow_val(ptrs, child_cid, cell_ro, lrd, tmin, tmax);
+        } else {
+            float cur_tmin = tmin;
+            for (int k = 0; k <= NV_HIDDEN_RETRACE_MAX; ++k) {
+                h = csg_trace_pure_union_slow_val(ptrs, child_cid, cell_ro, lrd, cur_tmin, tmax);
+                if (!csg_hit_valid(h)
+                    || !nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id))) {
+                    break;
+                }
+                cur_tmin = h.t + fmaxf(1e-4f, h.t * 1e-5f);
+                if (cur_tmin >= tmax) {
+                    h = csg_hit_miss();
+                    break;
+                }
+            }
+            if (csg_hit_valid(h) && nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id))) {
+                h = csg_hit_miss();
+            }
+        }
+    } else {
+        h = nv_csg_trace_repeat_child_rpn(
+            view, child_cid, cell_ro, lrd, tmin, tmax, filt, inst_flags
+        );
+    }
     if (csg_hit_valid(h)) {
         h.normal = csg_ldg_xform_normal_from_inv(rep.inv_xform, h.normal);
     }
@@ -4827,7 +5112,7 @@ static __noinline__ __device__ bool nv_csg_trace_repeat_cell_shadow(
     float tmin,
     float tmax
 ) {
-    if (view.repeats == nullptr) return false;
+    if (view.repeats == nullptr || view.compounds == nullptr || view.ops == nullptr) return false;
     const CsgGpuRepeat& rep = view.repeats[repeat_idx];
     const float4* rep_f4 = reinterpret_cast<const float4*>(&rep);
     const float4 rep_cs_ch = __ldg(rep_f4 + 3);
@@ -4847,6 +5132,7 @@ static __noinline__ __device__ bool nv_csg_trace_repeat_cell_shadow(
     const float sy = fmaxf(fabsf(rep_cs_ch.y), 1e-5f);
     const float sz = fmaxf(fabsf(rep_cs_ch.z), 1e-5f);
     const unsigned int child_cid = __float_as_uint(rep_cs_ch.w);
+    if (view.compound_count > 0u && child_cid >= view.compound_count) return false;
 
     float3 lro, lrd;
     csg_ldg_xform_ray(rep.inv_xform, orig, dir, &lro, &lrd);
@@ -4861,7 +5147,38 @@ static __noinline__ __device__ bool nv_csg_trace_repeat_cell_shadow(
         -half_ext.y + (static_cast<float>(iy) + 0.5f) * sy,
         -half_ext.z + (static_cast<float>(iz) + 0.5f) * sz
     );
-    return csg_trace_shadow(view, child_cid, csg_sub(lro, cell_center), lrd, tmin, tmax, false);
+    const float3 cell_ro = csg_sub(lro, cell_center);
+
+    const uint4 chdr = csg_ldg_compound_hdr(view.compounds + child_cid);
+    const unsigned int ch_op_off = chdr.x;
+    const unsigned int ch_op_cnt = chdr.y;
+    const unsigned int ch_flags  = chdr.w;
+    if (ch_op_cnt == 0u || (ch_flags & CSG_COMPOUND_FLAG_HAS_SMOOTH_BOOL) != 0u) return false;
+
+    if (ch_op_cnt == 1u) {
+        const CsgGpuOp op0 = csg_ldg_op(view.ops + ch_op_off);
+        if (op0.opcode == CSG_OP_PUSH_PRIM && view.prims != nullptr) {
+            return csg_intersect_prim_idx_shadow(
+                view.prims, view.aux_planes, op0.arg0, cell_ro, lrd, tmin, tmax
+            );
+        }
+    }
+
+    if ((ch_flags & CSG_COMPOUND_FLAG_UNBOUNDED) == 0u) {
+        float3 cmin, cmax;
+        csg_ldg_compound_aabb(view.compounds + child_cid, &cmin, &cmax);
+        float bt0 = 0.0f, bt1 = 0.0f;
+        if (!csg_aabb_intersect(cmin, cmax, cell_ro, lrd, tmin, tmax, &bt0, &bt1)) {
+            return false;
+        }
+    }
+
+    if (csg_union_first_hit_applies(view.compounds + child_cid, ch_flags, cell_ro, lrd, tmin)) {
+        return csg_trace_pure_union_slow_shadow(
+            csg_eval_ptrs(view), child_cid, cell_ro, lrd, tmin, tmax
+        );
+    }
+    return nv_csg_trace_repeat_child_rpn_shadow(view, child_cid, cell_ro, lrd, tmin, tmax);
 }
 
 // Traces one whole `FINITE_REPEAT` op (`PerRepeat` mode: > 256 cells or touching cells) via

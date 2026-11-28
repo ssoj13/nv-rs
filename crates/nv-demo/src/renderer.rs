@@ -1846,10 +1846,11 @@ fn build_optix_pipeline(
     let miss_shadow =
         ProgramGroup::miss(&module, "__miss__shadow").map_err(|e| format!("miss_shadow: {e}"))?;
 
-    // Paired `[primary, shadow]` hit groups (`SBT_STRIDE = 2`, 16 records total):
+    // Paired `[primary, shadow]` hit groups (`SBT_STRIDE = 2`, 18 records total):
     // 0,1: Floor/Mesh/Neon | 2,3: Fractal | 4,5: Sphere | 6,7: OMM | 8,9: CSG RPN |
     // 10,11: CSG Prim/pure-union Multi-AABB | 12,13: CSG first-hit-union Multi-AABB |
-    // 14,15: CSG smooth-Boolean strict-FP32 SDF (`csg_sdf.cu`)
+    // 14,15: CSG smooth-Boolean strict-FP32 SDF (`csg_sdf.cu`) |
+    // 16,17: CSG RoadTerrainTile 8x8-cell sub-patch Multi-AABB
     let hit_floor = ProgramGroup::hit_group(
         optix_ctx,
         HitGroup {
@@ -1997,6 +1998,27 @@ fn build_optix_pipeline(
         },
     )
     .map_err(|e| format!("hit_csg_sdf_shadow: {e}"))?;
+    // Hardware RT-Core 8x8-cell sub-patch RoadTerrainTile GASes (SBT 16 & 17): dedicated
+    // intersection programs linking ONLY `csg_intersect_road_terrain_patch_direct`, keeping SBT
+    // 10/11 free of road-tile register pressure and SBT 16/17 free of unrelated curve/torus code.
+    let hit_csg_road = ProgramGroup::hit_group(
+        optix_ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__csg")),
+            intersection: Some((&module, "__intersection__csg_road")),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("hit_csg_road: {e}"))?;
+    let hit_csg_road_shadow = ProgramGroup::hit_group(
+        optix_ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__shadow")),
+            intersection: Some((&module, "__intersection__csg_road_shadow")),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| format!("hit_csg_road_shadow: {e}"))?;
 
     let groups = [
         raygen.clone(),
@@ -2020,6 +2042,8 @@ fn build_optix_pipeline(
         hit_csg_union_shadow.clone(),
         hit_csg_sdf.clone(),
         hit_csg_sdf_shadow.clone(),
+        hit_csg_road.clone(),
+        hit_csg_road_shadow.clone(),
     ];
     let (pipeline, _) = Pipeline::new(
         optix_ctx,
@@ -2055,6 +2079,8 @@ fn build_optix_pipeline(
         SbtRecord::new(&hit_csg_union_shadow, 0u32).map_err(|e| format!("sbt hit13: {e}"))?,
         SbtRecord::new(&hit_csg_sdf, 0u32).map_err(|e| format!("sbt hit14: {e}"))?,
         SbtRecord::new(&hit_csg_sdf_shadow, 0u32).map_err(|e| format!("sbt hit15: {e}"))?,
+        SbtRecord::new(&hit_csg_road, 0u32).map_err(|e| format!("sbt hit16: {e}"))?,
+        SbtRecord::new(&hit_csg_road_shadow, 0u32).map_err(|e| format!("sbt hit17: {e}"))?,
     ];
     let sbt = ShaderBindingTable::new(
         stream,

@@ -32,8 +32,8 @@ pub enum IsGroup {
     UnionPart = 4,
     /// `__intersection__csg_union_part_shadow`.
     UnionPartShadow = 5,
-    /// Road / terrain tile primitives among the `CsgPrim` + `CsgPrimShadow` invocations (the
-    /// RPN route evaluates road tiles inside csg-rs code and is not split out).
+    /// `__intersection__csg_road` + `__intersection__csg_road_shadow`: dedicated `RoadTerrainTile`
+    /// sub-patch multi-AABB hit group (SBT 16/17).
     RoadTile = 6,
     /// `__intersection__fractal` + shadow (classic stage).
     Fractal = 7,
@@ -126,11 +126,11 @@ impl IsCounts {
         self.per_group[g as usize]
     }
 
-    /// All intersection-program invocations (rays and the road-tile subset excluded).
+    /// All intersection-program invocations across every hit group (rays excluded).
     pub fn total_is(&self) -> u64 {
         IsGroup::ALL
             .iter()
-            .filter(|g| !matches!(g, IsGroup::RoadTile | IsGroup::RaysRadiance | IsGroup::RaysShadow))
+            .filter(|g| !matches!(g, IsGroup::RaysRadiance | IsGroup::RaysShadow))
             .map(|&g| self.get(g))
             .sum()
     }
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn stripes_sum_per_group_and_totals_skip_rays_and_the_road_subset() {
+    fn stripes_sum_per_group_and_totals_skip_rays() {
         let mut w = [0u64; IS_WORDS];
         for s in 0..IS_STRIPES {
             w[IsGroup::CsgPrim as usize * IS_STRIPES + s] = 2;
@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(c.get(IsGroup::RoadTile), 32);
         assert_eq!(c.get(IsGroup::CsgRpn), 3);
         assert_eq!(c.get(IsGroup::RaysRadiance), 160);
-        assert_eq!(c.total_is(), 67);
+        assert_eq!(c.total_is(), 99);
         let mut sum = c;
         sum.accumulate(&c);
         assert_eq!(sum.get(IsGroup::CsgPrim), 128);

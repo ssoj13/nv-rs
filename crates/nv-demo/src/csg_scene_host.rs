@@ -4,7 +4,8 @@
 //! What: loads any registered [`csg_scene::SceneModule`] from [`csg_scenes::default_scene_registry`]
 //! (`Gundo`, `GundoOSM`, `Marina del Rey`, `SF House of AI`, `Studio Asset Inspector`, or future
 //! scenes), caches one non-compacted custom-primitive GAS per unique `GpuCompound` across split
-//! SBT offsets (`8` RPN / `10` single-prim & `PURE_UNION` / `12` exact `FIRST_HIT_UNION`),
+//! SBT offsets (`8` RPN / `10` single-prim & `PURE_UNION` / `12` exact `FIRST_HIT_UNION` / `14`
+//! smooth-Boolean SDF / `16` hardware RT-Core `RoadTerrainTile` sub-patch multi-AABB),
 //! streams live build/upload/GAS milestones through [`CsgGpuHost::sync_with_rich_progress`], and
 //! refreshes material palettes, articulated crowds, and Frenet traffic in-place with zero
 //! steady-state GPU buffer reallocations.
@@ -39,8 +40,9 @@ use csg_actors::{
     ArchetypeKind, CrowdSim, CsgRayOccluder, RayOccluder, SdgActorRecord, SdgCamera, SdgProjection,
     Vec3 as ActorVec3, extract_sdg_frame,
 };
-use csg_core::abi::{compound_flags, opcode};
+use csg_core::abi::{compound_flags, opcode, prim_flags, prim_kind};
 use csg_core::math::{Aabb as CsgAabb, Mat3x4, Vec3};
+use csg_core::road_tile::{RoadTileAuxLayout, morton2d};
 use csg_core::{CompiledLibrary, CompoundId, GpuAabb, GpuCompound, GpuOp, GpuPrim, GpuRepeat};
 use csg_scene::traffic::{TrafficVehicleId, hazard_state};
 use csg_scene::traffic_gpu::{TRAFFIC_SLOTS_PER_VEHICLE, TrafficGpuScene};
@@ -87,6 +89,16 @@ pub const CSG_SBT_UNION_OFFSET: u32 = 12;
 /// strict IEEE-754 FP32 `__intersection__csg_sdf` (in `csg_sdf.cu`) + `__closesthit__csg`, paired
 /// with shadow hit group `CSG_SBT_SDF_OFFSET + 1` (15) under `SBT_STRIDE = 2`.
 pub const CSG_SBT_SDF_OFFSET: u32 = 14;
+
+/// SBT hit-group offset for hardware RT-Core `8x8`-cell sub-patch `RoadTerrainTile` GASes
+/// (`__intersection__csg_road` + `__closesthit__csg`, paired with shadow hit group
+/// `CSG_SBT_ROAD_OFFSET + 1` (17) under `SBT_STRIDE = 2`).
+pub const CSG_SBT_ROAD_OFFSET: u32 = 16;
+
+/// Cell stride along X and Z per hardware RT-Core sub-patch in a `RoadTerrainTile` GAS (`8x8`
+/// cells = `32x32 m` on `4 m` tiles; `113x113` -> `15x15 = 225` patches). Mirrors
+/// `NV_ROAD_PATCH_SHIFT = 3u` / `NV_ROAD_PATCH_CELLS = 8u` in `shaders/raytracer.cu`.
+const ROAD_PATCH_CELLS: u32 = 8;
 
 /// High-bit tag packed into `CustomPrimitives::primitive_offset` for Multi-AABB `FINITE_REPEAT`
 /// leaves on `CSG_SBT_UNION_OFFSET` (SBT 12), leaving bit 31 clear for pure-prim `FirstHitUnion`
@@ -294,11 +306,148 @@ fn repeat_geom_info(lib: &CompiledLibrary, rep_idx: u32) -> Option<RepeatGeomInf
     })
 }
 
+/// Validated header/layout metadata for partitioning a `SINGLE_PRIM` `ROAD_TERRAIN_TILE`
+/// primitive into `patch_cols * patch_rows` tight `8x8`-cell hardware RT-Core sub-patch AABBs.
+#[derive(Clone, Copy, Debug)]
+struct RoadTileSubPatchInfo {
+    aux_offset: usize,
+    layout: RoadTileAuxLayout,
+    min_x: f32,
+    min_z: f32,
+    cell_x: f32,
+    cell_z: f32,
+    y_floor: f32,
+    y_max_eff: f32,
+    patch_cols: u32,
+    patch_rows: u32,
+    fwd_xform: Option<Mat3x4>,
+}
+
+impl RoadTileSubPatchInfo {
+    /// Emits `patch_cols * patch_rows` tight compound-local AABBs in `(pz * patch_cols + px)`
+    /// row-major order, matching `__intersection__csg_road[_shadow]` in `shaders/raytracer.cu`.
+    fn push_patch_aabbs(&self, aux_planes: &[[f32; 4]], out: &mut Vec<Aabb>) {
+        let grid_nx = self.layout.grid_nx as u32;
+        let grid_nz = self.layout.grid_nz as u32;
+        let cell_base = self.aux_offset + self.layout.cell_base;
+        let min_y_hi = (self.y_floor + 0.1).min(self.y_max_eff);
+        out.reserve((self.patch_cols as usize) * (self.patch_rows as usize));
+        for pz in 0..self.patch_rows {
+            let iz0 = pz * ROAD_PATCH_CELLS;
+            let iz1 = (iz0 + ROAD_PATCH_CELLS).min(grid_nz);
+            let z0 = self.min_z + (iz0 as f32) * self.cell_z;
+            let z1 = self.min_z + (iz1 as f32) * self.cell_z;
+            for px in 0..self.patch_cols {
+                let ix0 = px * ROAD_PATCH_CELLS;
+                let ix1 = (ix0 + ROAD_PATCH_CELLS).min(grid_nx);
+                let x0 = self.min_x + (ix0 as f32) * self.cell_x;
+                let x1 = self.min_x + (ix1 as f32) * self.cell_x;
+
+                let mut raw_ymax = f32::NEG_INFINITY;
+                for iz in iz0..iz1 {
+                    for ix in ix0..ix1 {
+                        let cell_idx = cell_base + (morton2d(ix, iz) as usize);
+                        let cy = aux_planes
+                            .get(cell_idx)
+                            .map_or(self.y_max_eff, |w| w[1]);
+                        if cy.is_finite() {
+                            raw_ymax = raw_ymax.max(cy);
+                        } else {
+                            raw_ymax = self.y_max_eff;
+                        }
+                    }
+                }
+                let patch_ymax = if raw_ymax.is_finite() {
+                    raw_ymax.clamp(min_y_hi, self.y_max_eff)
+                } else {
+                    self.y_max_eff
+                };
+                let local = CsgAabb::new(
+                    Vec3::new(x0, self.y_floor, z0),
+                    Vec3::new(x1, patch_ymax, z1),
+                );
+                let world = match self.fwd_xform {
+                    Some(fwd) => fwd.xform_aabb(local),
+                    None => local,
+                };
+                out.push(sanitized_csg_aabb(world));
+            }
+        }
+    }
+}
+
+/// Decodes and validates a `ROAD_TERRAIN_TILE` primitive's `aux_planes` header and Morton cell
+/// table for sub-patch multi-AABB GAS packing. Returns `None` for non-road or malformed tiles.
+fn road_tile_sub_patch_info(lib: &CompiledLibrary, prim_idx: u32) -> Option<RoadTileSubPatchInfo> {
+    let prim = lib.prims.get(prim_idx as usize)?;
+    if prim.kind != prim_kind::ROAD_TERRAIN_TILE {
+        return None;
+    }
+    let aux_offset = prim.aux_offset as usize;
+    let aux_end = aux_offset.checked_add(prim.aux_count as usize)?;
+    let aux = lib.aux_planes.get(aux_offset..aux_end)?;
+    let layout = RoadTileAuxLayout::decode(aux)?;
+    let aux0 = aux.first()?;
+    let aux1 = aux.get(1)?;
+    let [min_x, min_z, cell_x, cell_z] = *aux0;
+    let [y_floor, _inv_lip, y_max_eff, _dims] = *aux1;
+    if !min_x.is_finite()
+        || !min_z.is_finite()
+        || !cell_x.is_finite()
+        || !cell_z.is_finite()
+        || !y_floor.is_finite()
+        || !y_max_eff.is_finite()
+        || cell_x <= 1.0e-6
+        || cell_z <= 1.0e-6
+        || y_max_eff <= y_floor + 1.0e-6
+    {
+        return None;
+    }
+    let grid_nx = layout.grid_nx as u32;
+    let grid_nz = layout.grid_nz as u32;
+    let patch_cols = grid_nx.div_ceil(ROAD_PATCH_CELLS);
+    let patch_rows = grid_nz.div_ceil(ROAD_PATCH_CELLS);
+    if patch_cols == 0 || patch_rows == 0 {
+        return None;
+    }
+    let fwd_xform = if (prim.flags & prim_flags::IDENTITY) != 0 {
+        None
+    } else {
+        let fwd = Mat3x4(prim.inv_xform).invert()?;
+        if !fwd.0.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(fwd)
+    };
+    Some(RoadTileSubPatchInfo {
+        aux_offset,
+        layout,
+        min_x,
+        min_z,
+        cell_x,
+        cell_z,
+        y_floor,
+        y_max_eff,
+        patch_cols,
+        patch_rows,
+        fwd_xform,
+    })
+}
+
 /// OptiX GAS build strategy chosen for a compiled CSG compound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompoundGasPlan {
     /// Single primitive (`op_count == 1`, `PUSH_PRIM`) -> 1-AABB GAS with `primitive_offset = prim_idx`, SBT 10.
     SinglePrim { prim_idx: u32 },
+    /// Standalone `ROAD_TERRAIN_TILE` (`op_count == 1`, `PUSH_PRIM`) -> `patch_cols * patch_rows`
+    /// tight `8x8`-cell sub-patch AABBs inside the SAME terrain GAS (`primitive_offset = 0`), SBT 16.
+    RoadTileSubPatches {
+        prim_idx: u32,
+        grid_nx: u32,
+        grid_nz: u32,
+        patch_cols: u32,
+        patch_rows: u32,
+    },
     /// Pure union of `count >= 2` contiguous finite primitives (no `FINITE_REPEAT`) -> `count`-AABB
     /// hardware BVH GAS with `primitive_offset = first_prim`, SBT 10.
     MultiAabbUnion { first_prim: u32, count: usize },
@@ -336,6 +485,7 @@ impl CompoundGasPlan {
     const fn sbt_offset(self) -> u32 {
         match self {
             Self::SinglePrim { .. } | Self::MultiAabbUnion { .. } => CSG_SBT_PRIM_OFFSET,
+            Self::RoadTileSubPatches { .. } => CSG_SBT_ROAD_OFFSET,
             Self::PureUnionWithRepeats { prim_count, .. } => {
                 if prim_count > 0 {
                     CSG_SBT_PRIM_OFFSET
@@ -352,29 +502,55 @@ impl CompoundGasPlan {
     }
 }
 
-/// Inspects a compiled compound in `lib` and selects the fastest valid OptiX GAS strategy.
+/// Returns `true` iff `mat` is strictly opaque (never refracts or transmits rays inside a solid):
+/// neither `mat_flags::TRANSMISSIVE` nor `proc_kind::WATER` nor `proc_kind::GLASS`.
+#[inline]
+fn material_is_strictly_opaque(mat: &GpuMaterial) -> bool {
+    (mat.flags & csg_scene::mat_flags::TRANSMISSIVE) == 0
+        && mat.procedural_kind != csg_scene::proc_kind::WATER
+        && mat.procedural_kind != csg_scene::proc_kind::GLASS
+}
+
+/// Inspects a compiled compound in `lib` and selects the fastest valid OptiX GAS strategy
+/// (conservatively assuming materials may be transmissive when `materials` is not supplied).
+#[cfg(test)]
+fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPlan {
+    compound_gas_plan_with_materials(lib, comp, None)
+}
+
+/// Inspects a compiled compound in `lib` (and optional scene [`GpuMaterial`] table) and selects
+/// the fastest valid OptiX GAS strategy.
 ///
 /// - Smooth-Boolean compounds (`HAS_SMOOTH_BOOL`, carrying per-op `fillet_k` in `GpuOp::arg2`)
 ///   route unconditionally to [`CompoundGasPlan::SmoothSdf`] -> `CSG_SBT_SDF_OFFSET` (14) ->
 ///   strict-FP32 `__intersection__csg_sdf` -> `csg_bk_sdf_trace`, keeping the hard-Boolean
 ///   `spans` hit groups free of SDF stack/register pressure.
-/// - Standalone `SINGLE_PRIM` compounds — including P37 W1 sweep primitives (`SWEEP_SEG = 13` and
-///   `SWEEP_TILE = 14`, the latter flagged `SINGLE_PRIM | DISJOINT_PARTS`) — route directly to
-///   [`CompoundGasPlan::SinglePrim`] -> `CSG_SBT_PRIM_OFFSET` (10) -> `__intersection__csg_prim`
-///   -> `csg_intersect_prim_idx`.
+/// - Standalone `SINGLE_PRIM` `ROAD_TERRAIN_TILE` compounds route to
+///   [`CompoundGasPlan::RoadTileSubPatches`] -> `CSG_SBT_ROAD_OFFSET` (16) -> hardware RT-Core
+///   `8x8`-cell sub-patch BVH (`__intersection__csg_road[_shadow]`).
+/// - Other standalone `SINGLE_PRIM` compounds — including P37 W1 sweep primitives (`SWEEP_SEG = 13`
+///   and `SWEEP_TILE = 14`) — route directly to [`CompoundGasPlan::SinglePrim`] ->
+///   `CSG_SBT_PRIM_OFFSET` (10) -> `__intersection__csg_prim` -> `csg_intersect_prim_idx`.
 /// - Standalone `FINITE_REPEAT` compounds (`op_count == 1`, e.g. `city_bldg_win_8x4_*` and louver
 ///   arrays) whose child lies strictly inside its cell (`2..=256` cells) promote to
 ///   [`CompoundGasPlan::StandaloneRepeatCells`] (per-cell tight AABB hardware BVH on SBT 12),
 ///   skipping empty air between cells in RT Cores with zero 3D DDA loop.
 /// - Eligible union compounds (`PURE_UNION` or `FIRST_HIT_UNION`, finite, non-smooth):
 ///   - Pure-prim unions (`M >= 2` contiguous `PUSH_PRIM`s, 0 repeats) build an `M`-AABB GAS on
-///     SBT 10 (`MultiAabbUnion`) or SBT 12 (`FirstHitUnion`).
+///     lean SBT 10 (`MultiAabbUnion`) when `PURE_UNION` **or** every primitive's material in
+///     `materials` is strictly opaque (zero transmission/water/glass, so no ray ever refracts
+///     into the union interior and hardware `min t` across prims is exact), else SBT 12
+///     (`FirstHitUnion`) for exact interior glass/water span cancellation.
 ///   - Unions containing `>= 1` `FINITE_REPEAT` (e.g. `mcc_crescent_tower` `PodiumColonnade` /
 ///     `WingFloors16`, `mcc_waterfront_promenade`, `mcc_fenced_tennis_court`) promote to
 ///     [`CompoundGasPlan::PureUnionWithRepeats`] (2-input GAS keeping bare prims on lean SBT 10
 ///     and repeat/cell leaves on SBT 12) or [`CompoundGasPlan::FirstHitUnionWithRepeats`] (1-input
 ///     GAS on SBT 12 with exact overlap handling), with 0 bytes added to `LaunchParams`.
-fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPlan {
+fn compound_gas_plan_with_materials(
+    lib: &CompiledLibrary,
+    comp: &GpuCompound,
+    materials: Option<&[GpuMaterial]>,
+) -> CompoundGasPlan {
     if (comp.flags & compound_flags::HAS_SMOOTH_BOOL) != 0 {
         return CompoundGasPlan::SmoothSdf;
     }
@@ -387,11 +563,23 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
     if (comp.flags & compound_flags::SINGLE_PRIM) != 0
         && ops.len() == 1
         && ops[0].opcode == opcode::PUSH_PRIM
-        && (ops[0].arg0 as usize) < lib.prims.len()
+        && let Some(prim) = lib.prims.get(ops[0].arg0 as usize)
     {
-        return CompoundGasPlan::SinglePrim {
-            prim_idx: ops[0].arg0,
-        };
+        let prim_idx = ops[0].arg0;
+        if prim.kind == prim_kind::ROAD_TERRAIN_TILE {
+            if let Some(info) = road_tile_sub_patch_info(lib, prim_idx) {
+                return CompoundGasPlan::RoadTileSubPatches {
+                    prim_idx,
+                    grid_nx: info.layout.grid_nx as u32,
+                    grid_nz: info.layout.grid_nz as u32,
+                    patch_cols: info.patch_cols,
+                    patch_rows: info.patch_rows,
+                };
+            }
+            // Malformed road tile falls back to GeneralRpn (SBT 8), never SBT 10 (`CSG_SKIP_ROAD_TILE_IN_PRIM_IDX`).
+            return CompoundGasPlan::GeneralRpn;
+        }
+        return CompoundGasPlan::SinglePrim { prim_idx };
     }
 
     if (comp.flags & compound_flags::UNBOUNDED) == 0
@@ -417,6 +605,7 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
         let mut repeat_count: usize = 0;
         let mut repeats_contiguous = true;
         let mut all_cells_disjoint = true;
+        let mut all_prims_opaque = materials.is_some();
         let mut total_repeat_cells: usize = 0;
         let mut eligible = true;
         for op in ops {
@@ -441,6 +630,13 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
                         eligible = false;
                         break;
                     };
+                    // `raytracer.cu` defines `CSG_SKIP_ROAD_TILE_IN_PRIM_IDX` so SBT 10/11 and
+                    // SBT 12 never link road-tile code; any multi-prim union containing a
+                    // `ROAD_TERRAIN_TILE` falls back safely to GeneralRpn (SBT 8).
+                    if prim.kind == prim_kind::ROAD_TERRAIN_TILE {
+                        eligible = false;
+                        break;
+                    }
                     let finite_aabb = (0..3).all(|j| {
                         prim.aabb_min[j].is_finite()
                             && prim.aabb_max[j].is_finite()
@@ -449,6 +645,12 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
                     if !finite_aabb {
                         eligible = false;
                         break;
+                    }
+                    if all_prims_opaque {
+                        let mat_id = (prim.mat_sem & 0xFFFF) as usize;
+                        all_prims_opaque = materials
+                            .and_then(|mats| mats.get(mat_id))
+                            .is_some_and(material_is_strictly_opaque);
                     }
                     prim_count += 1;
                 }
@@ -491,7 +693,7 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
                     && prim_count >= 2
                     && base.saturating_add(prim_count as u32) < CSG_LEAF_PER_CELL_BIT
                 {
-                    return if is_pure {
+                    return if is_pure || all_prims_opaque {
                         CompoundGasPlan::MultiAabbUnion {
                             first_prim: base,
                             count: prim_count,
@@ -573,6 +775,7 @@ fn evaluation_path_counts(
                     .is_some_and(|c| (c.flags & compound_flags::SINGLE_PRIM) != 0);
                 usize::from(!single)
             }
+            Some(&CSG_SBT_ROAD_OFFSET) => 0,
             Some(&CSG_SBT_UNION_OFFSET) => 2,
             _ => 3,
         };
@@ -1600,11 +1803,30 @@ fn compound_has_prim_track(
 /// Any compound (or repeat child) referenced by `scene_anim`'s [`csg_scene::CompoundPrimTrack`]s
 /// stays on a single conservative compound-AABB GAS (`SmoothSdf` when `HAS_SMOOTH_BOOL`, else
 /// `GeneralRpn`) so live animated operands never clip against static per-primitive/per-cell AABBs.
+#[cfg(test)]
 fn pack_compound_batch_aabbs(
     lib: &CompiledLibrary,
     compounds: &[GpuCompound],
     compound_base: u32,
     scene_anim: Option<&csg_scene::SceneAnim>,
+    out_aabbs: &mut Vec<Aabb>,
+) -> Vec<BatchedGasEntry> {
+    pack_compound_batch_aabbs_with_materials(
+        lib,
+        compounds,
+        compound_base,
+        scene_anim,
+        None,
+        out_aabbs,
+    )
+}
+
+fn pack_compound_batch_aabbs_with_materials(
+    lib: &CompiledLibrary,
+    compounds: &[GpuCompound],
+    compound_base: u32,
+    scene_anim: Option<&csg_scene::SceneAnim>,
+    materials: Option<&[GpuMaterial]>,
     out_aabbs: &mut Vec<Aabb>,
 ) -> Vec<BatchedGasEntry> {
     out_aabbs.clear();
@@ -1618,7 +1840,7 @@ fn pack_compound_batch_aabbs(
                 CompoundGasPlan::GeneralRpn
             }
         } else {
-            compound_gas_plan(lib, comp)
+            compound_gas_plan_with_materials(lib, comp, materials)
         };
         let sbt_offset = plan.sbt_offset();
         let aabb_offset = out_aabbs.len();
@@ -1750,6 +1972,28 @@ fn pack_compound_batch_aabbs(
                 out_aabbs.push(sanitized_compound_aabb(comp));
                 (1, prim_idx, None)
             }
+            CompoundGasPlan::RoadTileSubPatches {
+                prim_idx,
+                grid_nx,
+                grid_nz,
+                patch_cols,
+                patch_rows,
+            } => {
+                if let Some(info) = road_tile_sub_patch_info(lib, prim_idx)
+                    && info.layout.grid_nx as u32 == grid_nx
+                    && info.layout.grid_nz as u32 == grid_nz
+                    && info.patch_cols == patch_cols
+                    && info.patch_rows == patch_rows
+                {
+                    info.push_patch_aabbs(&lib.aux_planes, out_aabbs);
+                    let emitted = out_aabbs.len() - aabb_offset;
+                    debug_assert_eq!(emitted, (patch_cols as usize) * (patch_rows as usize));
+                    (emitted, 0, None)
+                } else {
+                    out_aabbs.push(sanitized_compound_aabb(comp));
+                    (1, 0, None)
+                }
+            }
             CompoundGasPlan::SmoothSdf | CompoundGasPlan::GeneralRpn => {
                 out_aabbs.push(sanitized_compound_aabb(comp));
                 (1, 0, None)
@@ -1773,6 +2017,7 @@ struct CompoundGasBatch<'a> {
     compounds: &'a [GpuCompound],
     compound_base: u32,
     scene_anim: Option<&'a csg_scene::SceneAnim>,
+    materials: Option<&'a [GpuMaterial]>,
 }
 
 /// Builds non-compacted (`compact: false`, `GeometryFlags::DISABLE_ANYHIT`) OptiX custom-primitive
@@ -1793,11 +2038,12 @@ fn build_compound_gases_batched(
         return Ok((gases, sbt_offsets));
     }
 
-    let entries = pack_compound_batch_aabbs(
+    let entries = pack_compound_batch_aabbs_with_materials(
         batch.lib,
         batch.compounds,
         batch.compound_base,
         batch.scene_anim,
+        batch.materials,
         &mut staging.host,
     );
     let total_aabbs = staging.host.len();
@@ -2981,6 +3227,7 @@ impl CsgGpuHost {
                     compounds: &lib.compounds[old_compound_count..new_compound_count],
                     compound_base: old_compound_count as u32,
                     scene_anim: Some(&scene.world.scene_anim),
+                    materials: Some(scene.world.materials.as_slice()),
                 },
                 &mut |_, _| {},
             )?;
@@ -4523,6 +4770,7 @@ impl CsgGpuHost {
                     compounds: &lib.compounds,
                     compound_base: 0,
                     scene_anim: Some(&built.world.scene_anim),
+                    materials: Some(built.world.materials.as_slice()),
                 },
                 &mut |done, total| {
                     if done == total || done.is_multiple_of(stride) {
@@ -4977,6 +5225,18 @@ mod tests {
         );
         assert_eq!(CompoundGasPlan::SmoothSdf.sbt_offset(), CSG_SBT_SDF_OFFSET);
         assert_eq!(CSG_SBT_SDF_OFFSET, 14);
+        assert_eq!(
+            CompoundGasPlan::RoadTileSubPatches {
+                prim_idx: 0,
+                grid_nx: 16,
+                grid_nz: 16,
+                patch_cols: 2,
+                patch_rows: 2,
+            }
+            .sbt_offset(),
+            CSG_SBT_ROAD_OFFSET
+        );
+        assert_eq!(CSG_SBT_ROAD_OFFSET, 16);
         assert_eq!(CompoundGasPlan::GeneralRpn.sbt_offset(), CSG_SBT_OFFSET);
     }
 
@@ -7062,6 +7322,216 @@ mod tests {
             assert_eq!(anim_entries[0].sbt_offset, CSG_SBT_OFFSET);
             assert_eq!(anim_entries[0].aabb_count, 1);
             assert!(anim_entries[0].extra_input.is_none());
+        }
+    }
+
+    #[test]
+    fn road_terrain_tile_promotes_to_sub_patch_multi_aabb_bvh() {
+        use csg_core::road_tile::{RoadTerrainTileData, RoadTileCurve};
+        use csg_core::{CsgNode, HeightGrid, MaterialId, OptimizeConfig, semantic};
+
+        let grid_nx: u32 = 20;
+        let grid_nz: u32 = 13;
+        let cell_m: f32 = 4.0;
+        let origin = [-40.0_f32, -26.0_f32];
+        let vnx = grid_nx + 1;
+        let vnz = grid_nz + 1;
+        // Flat low valley on the west half (y = 1.0) rising to a hill on the east half (y = 12.0)
+        // so sub-patches receive distinct tight vertical upper bounds strictly below `y_max_eff`.
+        let mut heights = vec![1.0_f32; (vnx * vnz) as usize];
+        for iz in 0..vnz {
+            for ix in 0..vnx {
+                if ix >= 14 {
+                    heights[(iz * vnx + ix) as usize] = 12.0;
+                }
+            }
+        }
+        let dem = HeightGrid::new(origin, [cell_m, cell_m], vnx, vnz, heights);
+        let road = RoadTileCurve::line([-30.0, 0.0], [10.0, 0.0], 1.2, 1.2, 3.5);
+        let tile = RoadTerrainTileData::from_dem_and_curves(dem, -2.0, vec![road]);
+        let y_floor = tile.y_floor;
+        let y_max_eff = tile.y_max_eff;
+
+        let mut lib = CompiledLibrary::new();
+        let node = CsgNode::road_terrain_tile(tile, MaterialId(37), semantic::GROUND);
+        let cid = lib
+            .compile_single(&node, OptimizeConfig::default(), 0)
+            .expect("road terrain tile compiles");
+        let comp = &lib.compounds[cid.0 as usize];
+
+        let expected_cols = grid_nx.div_ceil(ROAD_PATCH_CELLS);
+        let expected_rows = grid_nz.div_ceil(ROAD_PATCH_CELLS);
+        assert_eq!((expected_cols, expected_rows), (3, 2));
+        let expected_patches = (expected_cols * expected_rows) as usize;
+
+        let plan = compound_gas_plan(&lib, comp);
+        assert_eq!(
+            plan,
+            CompoundGasPlan::RoadTileSubPatches {
+                prim_idx: 0,
+                grid_nx,
+                grid_nz,
+                patch_cols: expected_cols,
+                patch_rows: expected_rows,
+            }
+        );
+        assert_eq!(plan.sbt_offset(), CSG_SBT_ROAD_OFFSET);
+        assert_eq!(CSG_SBT_ROAD_OFFSET, 16);
+
+        let sbt = vec![plan.sbt_offset()];
+        let road_inst = GpuInstance {
+            xform: Mat3x4::IDENTITY.0,
+            compound_id: cid.0,
+            user_id: 0,
+            mat_override: MAT_OVERRIDE_NONE,
+            flags: inst_flags::VISIBLE,
+        };
+        assert_eq!(
+            evaluation_path_counts(&[road_inst], &sbt, &lib.compounds),
+            [1, 0, 0, 0],
+            "SBT 16 road tiles must count in the single-prim/road path bucket"
+        );
+
+        let mut aabbs = Vec::new();
+        let entries = pack_compound_batch_aabbs(
+            &lib,
+            std::slice::from_ref(comp),
+            cid.0,
+            None,
+            &mut aabbs,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sbt_offset, CSG_SBT_ROAD_OFFSET);
+        assert_eq!(entries[0].primitive_offset, 0);
+        assert_eq!(entries[0].aabb_count, expected_patches);
+        assert!(entries[0].extra_input.is_none());
+        assert_eq!(aabbs.len(), expected_patches);
+
+        let mut union_min = [f32::INFINITY; 3];
+        let mut union_max = [f32::NEG_INFINITY; 3];
+        let mut saw_tight_valley_patch = false;
+        for aabb in &aabbs {
+            for axis in 0..3 {
+                assert!(aabb.min[axis].is_finite() && aabb.max[axis].is_finite());
+                assert!(aabb.min[axis] < aabb.max[axis]);
+                union_min[axis] = union_min[axis].min(aabb.min[axis]);
+                union_max[axis] = union_max[axis].max(aabb.max[axis]);
+            }
+            assert!(
+                aabb.min[1] <= y_floor + 1.0e-3 && aabb.min[1] >= y_floor - 1.0e-3,
+                "patch bottom {} must match y_floor {}",
+                aabb.min[1],
+                y_floor
+            );
+            assert!(
+                aabb.max[1] <= y_max_eff + 2.0e-4,
+                "patch ymax {} must stay <= tile.y_max_eff {}",
+                aabb.max[1],
+                y_max_eff
+            );
+            if aabb.max[1] < y_max_eff - 5.0 {
+                saw_tight_valley_patch = true;
+            }
+        }
+        assert!(
+            saw_tight_valley_patch,
+            "west valley sub-patches must have tight patch_ymax strictly below east hill y_max_eff ({y_max_eff})"
+        );
+        let tile_max_x = origin[0] + (grid_nx as f32) * cell_m;
+        let tile_max_z = origin[1] + (grid_nz as f32) * cell_m;
+        assert!(union_min[0] <= origin[0] && union_max[0] >= tile_max_x);
+        assert!(union_min[2] <= origin[1] && union_max[2] >= tile_max_z);
+
+        // Multi-prim PURE_UNION containing a RoadTerrainTile must never route to SBT 10/12
+        // (because raytracer.cu compiles SBT 10/11 & 12 with CSG_SKIP_ROAD_TILE_IN_PRIM_IDX).
+        let mut lib_union = CompiledLibrary::new();
+        let small_dem = HeightGrid::new([0.0, 0.0], [4.0, 4.0], 3, 3, vec![0.0; 9]);
+        let small_tile = RoadTerrainTileData::from_dem_and_curves(small_dem, -1.0, Vec::new());
+        let union_with_road = CsgNode::road_terrain_tile(small_tile, MaterialId(37), semantic::GROUND)
+            .union(
+                CsgNode::box3([1.0, 1.0, 1.0], MaterialId(1), semantic::BUILDING)
+                    .translated(40.0, 0.0, 0.0),
+            );
+        let ucid = lib_union
+            .compile_single(&union_with_road, OptimizeConfig::default(), 0)
+            .expect("union with road tile compiles");
+        assert_eq!(
+            compound_gas_plan(&lib_union, &lib_union.compounds[ucid.0 as usize]),
+            CompoundGasPlan::GeneralRpn
+        );
+    }
+
+    #[test]
+    fn opaque_first_hit_union_promotes_to_sbt_10_while_transmissive_stays_sbt_12() {
+        use csg_core::{CsgNode, MaterialId, OptimizeConfig, semantic};
+
+        let mats = vec![
+            GpuMaterial::default(),
+            GpuMaterial::matte([0.7, 0.7, 0.7], 0.8),
+            GpuMaterial::metal([0.8, 0.8, 0.85], 0.25),
+            GpuMaterial::dielectric([0.9, 0.96, 1.0], 1.52, 0.02, [0.08, 0.04, 0.02]),
+            GpuMaterial::matte([0.1, 0.3, 0.4], 0.05).with_procedural(csg_scene::proc_kind::WATER),
+        ];
+        let opt = OptimizeConfig::default();
+
+        // Overlapping 3-part strictly opaque union (`FIRST_HIT_UNION`).
+        let mut lib_opaque = CompiledLibrary::new();
+        let opaque_node = CsgNode::box3([1.0, 1.0, 1.0], MaterialId(1), semantic::BUILDING)
+            .union(
+                CsgNode::sphere(0.8, MaterialId(2), semantic::BUILDING).translated(0.5, 0.0, 0.0),
+            )
+            .union(
+                CsgNode::cylinder(0.4, 1.2, MaterialId(1), semantic::BUILDING)
+                    .translated(-0.5, 0.2, 0.0),
+            );
+        let ocid = lib_opaque
+            .compile_single(&opaque_node, opt, 0)
+            .expect("opaque overlap compiles");
+        let ocomp = &lib_opaque.compounds[ocid.0 as usize];
+        assert_ne!(ocomp.flags & compound_flags::FIRST_HIT_UNION, 0);
+        assert_eq!(ocomp.flags & compound_flags::PURE_UNION, 0);
+
+        // Without material table: conservatively stays FirstHitUnion (SBT 12).
+        assert_eq!(
+            compound_gas_plan_with_materials(&lib_opaque, ocomp, None).sbt_offset(),
+            CSG_SBT_UNION_OFFSET
+        );
+        // With material table confirming every prim is strictly opaque: promotes to MultiAabbUnion (SBT 10).
+        let plan_opaque = compound_gas_plan_with_materials(&lib_opaque, ocomp, Some(&mats));
+        assert!(
+            matches!(plan_opaque, CompoundGasPlan::MultiAabbUnion { count: 3, .. }),
+            "expected opaque FIRST_HIT_UNION -> MultiAabbUnion(3), got {plan_opaque:?}"
+        );
+        assert_eq!(plan_opaque.sbt_offset(), CSG_SBT_PRIM_OFFSET);
+
+        let mut aabbs = Vec::new();
+        let entries = pack_compound_batch_aabbs_with_materials(
+            &lib_opaque,
+            std::slice::from_ref(ocomp),
+            ocid.0,
+            None,
+            Some(&mats),
+            &mut aabbs,
+        );
+        assert_eq!(entries[0].sbt_offset, CSG_SBT_PRIM_OFFSET);
+        assert_eq!(entries[0].aabb_count, 3);
+
+        // Overlapping union containing ANY transmissive glass or water prim MUST stay on SBT 12.
+        for bad_mat in [MaterialId(3), MaterialId(4)] {
+            let mut lib_tx = CompiledLibrary::new();
+            let tx_node = CsgNode::box3([1.0, 1.0, 1.0], MaterialId(1), semantic::BUILDING).union(
+                CsgNode::box3([0.8, 0.8, 0.8], bad_mat, semantic::WINDOW).translated(0.4, 0.0, 0.0),
+            );
+            let tcid = lib_tx
+                .compile_single(&tx_node, opt, 0)
+                .expect("transmissive overlap compiles");
+            let tcomp = &lib_tx.compounds[tcid.0 as usize];
+            let tplan = compound_gas_plan_with_materials(&lib_tx, tcomp, Some(&mats));
+            assert!(
+                matches!(tplan, CompoundGasPlan::FirstHitUnion { count: 2, .. }),
+                "mat {bad_mat:?} overlap must stay FirstHitUnion (SBT 12), got {tplan:?}"
+            );
+            assert_eq!(tplan.sbt_offset(), CSG_SBT_UNION_OFFSET);
         }
     }
 }

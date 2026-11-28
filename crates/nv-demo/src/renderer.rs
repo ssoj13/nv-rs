@@ -5729,6 +5729,7 @@ pub fn spawn_render_thread(
             let mut spin_angle: f32 = 0.0;
             let mut sat_angle: f32 = 0.0;
             let mut traffic_time: f32 = 0.0;
+            let mut scene_anim_time: f32 = 0.0;
             let mut fast_preview_reduced = false;
             let mut last_ias_state = compute_ias_classic_state(&settings, spin_angle, sat_angle);
             let mut last_tick = Instant::now();
@@ -6667,6 +6668,40 @@ pub fn spawn_render_thread(
                         accum_count = 0;
                     }
                 }
+                let scene_anim_dt = if settings.csg_mode != 0
+                    && !settings.csg_freeze_pose
+                    && rig.csg_host.has_scene_anim()
+                    && settings.auto_rotate
+                    && settings.spin_speed > 0.001
+                {
+                    if let Some(ref burst) = active_burst {
+                        if !burst.stepped_current_frame {
+                            (1.0 / 30.0) * settings.spin_speed
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        dt * settings.spin_speed
+                    }
+                } else {
+                    0.0
+                };
+                if scene_anim_dt > 0.0 {
+                    scene_anim_time += scene_anim_dt;
+                    match rig.csg_host.step_scene_anim(&rig.stream, scene_anim_time) {
+                        Ok(true) => {
+                            if !preserve_shutter_accum {
+                                accum_count = 0;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                "CSG scene animation upload failed: {e}"
+                            )));
+                        }
+                    }
+                }
                 let (step_traffic_now, crowd_step_dt, freeze_now, burst_step_frame) =
                     if let Some(ref mut burst) = active_burst {
                         if !burst.stepped_current_frame {
@@ -6988,6 +7023,7 @@ pub fn spawn_render_thread(
                 let building_scene = csg_key != rig.csg_host.scene_key();
                 temporal_history_cut |= building_scene;
                 if building_scene {
+                    scene_anim_time = 0.0;
                     // Selection keys and queued clicks belong to the old scene.
                     pick.reset();
                     if selection.clear() {

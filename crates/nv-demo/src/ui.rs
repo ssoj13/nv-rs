@@ -1179,7 +1179,7 @@ impl UiContext<'_> {
             }
 
             ui.checkbox(&mut self.settings.auto_rotate, "Spin")
-                .on_hover_text("Rotate fractal");
+                .on_hover_text("Rotate fractal / animate CSG showcase & live Booleans");
             ui.add_enabled(
                 self.settings.sat_on,
                 egui::Checkbox::new(&mut self.settings.sat_orbit, "Orbit"),

@@ -1262,15 +1262,30 @@ struct BatchedGasEntry {
 /// Packs every compound in `compounds` into one contiguous `out_aabbs` array and returns the
 /// parallel per-compound slice descriptors (`aabb_offset`, `aabb_count`, `primitive_offset`,
 /// `sbt_offset`) so the entire scene uploads in one `cuMemcpyHtoDAsync_v2` transfer.
+///
+/// Any compound referenced by `scene_anim`'s [`csg_scene::CompoundPrimTrack`]s stays on a single
+/// conservative compound-AABB GAS (`SmoothSdf` when `HAS_SMOOTH_BOOL`, else `GeneralRpn`) so live
+/// animated operands inside pure-union compounds never clip against static per-primitive AABBs.
 fn pack_compound_batch_aabbs(
     lib: &CompiledLibrary,
     compounds: &[GpuCompound],
+    compound_base: u32,
+    scene_anim: Option<&csg_scene::SceneAnim>,
     out_aabbs: &mut Vec<Aabb>,
 ) -> Vec<BatchedGasEntry> {
     out_aabbs.clear();
     let mut entries = Vec::with_capacity(compounds.len());
-    for comp in compounds {
-        let plan = compound_gas_plan(lib, comp);
+    for (local_idx, comp) in compounds.iter().enumerate() {
+        let cid = compound_base.saturating_add(local_idx as u32);
+        let plan = if scene_anim.is_some_and(|a| a.has_prim_track(cid)) {
+            if (comp.flags & compound_flags::HAS_SMOOTH_BOOL) != 0 {
+                CompoundGasPlan::SmoothSdf
+            } else {
+                CompoundGasPlan::GeneralRpn
+            }
+        } else {
+            compound_gas_plan(lib, comp)
+        };
         let sbt_offset = plan.sbt_offset();
         let aabb_offset = out_aabbs.len();
         let (aabb_count, primitive_offset) = match plan {
@@ -1302,25 +1317,40 @@ fn pack_compound_batch_aabbs(
     entries
 }
 
+/// Slice of compiled compounds and optional animation metadata submitted to
+/// [`build_compound_gases_batched`].
+struct CompoundGasBatch<'a> {
+    lib: &'a CompiledLibrary,
+    compounds: &'a [GpuCompound],
+    compound_base: u32,
+    scene_anim: Option<&'a csg_scene::SceneAnim>,
+}
+
 /// Builds non-compacted (`compact: false`, `GeometryFlags::DISABLE_ANYHIT`) OptiX custom-primitive
-/// GASes for `compounds`, packing all AABBs into one grow-only `batch_device` buffer uploaded with
-/// a single `cuMemcpyHtoDAsync_v2` transfer instead of per-compound pageable HtoD copies.
+/// GASes for `batch.compounds`, packing all AABBs into one grow-only `batch_device` buffer
+/// uploaded with a single `cuMemcpyHtoDAsync_v2` transfer instead of per-compound pageable HtoD
+/// copies.
 fn build_compound_gases_batched(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Arc<Stream>,
     scratch: &mut Scratch,
     staging: &mut BatchedGasAabbStaging,
-    lib: &CompiledLibrary,
-    compounds: &[GpuCompound],
+    batch: CompoundGasBatch<'_>,
     on_built: &mut dyn FnMut(u32, u32),
 ) -> Result<(Vec<Arc<Accel>>, Vec<u32>), String> {
-    let mut gases = Vec::with_capacity(compounds.len());
-    let mut sbt_offsets = Vec::with_capacity(compounds.len());
-    if compounds.is_empty() {
+    let mut gases = Vec::with_capacity(batch.compounds.len());
+    let mut sbt_offsets = Vec::with_capacity(batch.compounds.len());
+    if batch.compounds.is_empty() {
         return Ok((gases, sbt_offsets));
     }
 
-    let entries = pack_compound_batch_aabbs(lib, compounds, &mut staging.host);
+    let entries = pack_compound_batch_aabbs(
+        batch.lib,
+        batch.compounds,
+        batch.compound_base,
+        batch.scene_anim,
+        &mut staging.host,
+    );
     let total_aabbs = staging.host.len();
     if total_aabbs == 0 {
         return Ok((gases, sbt_offsets));
@@ -1775,6 +1805,36 @@ impl CsgGpuHost {
         self.scene
             .as_ref()
             .is_some_and(|s| s.crowd.actor_count() > 0)
+    }
+
+    /// Returns `true` when the active scene declares real-time turntable or CSG Boolean operand
+    /// animations (`WorldScene::scene_anim`).
+    pub fn has_scene_anim(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.world.has_scene_anim())
+    }
+
+    /// Evaluates the active scene's declarative [`csg_scene::SceneAnim`] tracks at `time_s`,
+    /// marking dynamic instances dirty for TLAS `UPDATE` and streaming updated `GpuPrim`
+    /// transforms asynchronously into `prims_buf` with zero GAS rebuilds.
+    pub fn step_scene_anim(
+        &mut self,
+        stream: &Arc<Stream>,
+        time_s: f32,
+    ) -> Result<bool, String> {
+        let Some(ref mut scene) = self.scene else {
+            return Ok(false);
+        };
+        if !scene.world.has_scene_anim() {
+            return Ok(false);
+        }
+        let dirty = scene.world.eval_scene_anim(time_s);
+        if dirty.instances_dirty {
+            self.traffic_dirty = true;
+        }
+        if dirty.prims_dirty {
+            self.prims_buf.upload(stream, &scene.world.library.prims)?;
+        }
+        Ok(dirty.any())
     }
 
     /// Returns the latest CSG telemetry for the UI.
@@ -2434,8 +2494,12 @@ impl CsgGpuHost {
                 stream,
                 scratch,
                 &mut self.gas_aabb_staging,
-                lib,
-                &lib.compounds[old_compound_count..new_compound_count],
+                CompoundGasBatch {
+                    lib,
+                    compounds: &lib.compounds[old_compound_count..new_compound_count],
+                    compound_base: old_compound_count as u32,
+                    scene_anim: Some(&scene.world.scene_anim),
+                },
                 &mut |_, _| {},
             )?;
             stream
@@ -3972,8 +4036,12 @@ impl CsgGpuHost {
                 stream,
                 scratch,
                 &mut self.gas_aabb_staging,
-                lib,
-                &lib.compounds,
+                CompoundGasBatch {
+                    lib,
+                    compounds: &lib.compounds,
+                    compound_base: 0,
+                    scene_anim: Some(&built.world.scene_anim),
+                },
                 &mut |done, total| {
                     if done == total || done.is_multiple_of(stride) {
                         reporter.emit(3, "Building OptiX GAS", done, total);
@@ -5051,7 +5119,7 @@ mod tests {
             .expect("rpn difference");
 
         let mut aabbs = Vec::new();
-        let entries = pack_compound_batch_aabbs(&lib, &lib.compounds, &mut aabbs);
+        let entries = pack_compound_batch_aabbs(&lib, &lib.compounds, 0, None, &mut aabbs);
         assert_eq!(entries.len(), 3);
         // Entry 0: SinglePrim -> 1 box at offset 0, SBT 10.
         assert_eq!(entries[0].aabb_offset, 0);
@@ -5186,7 +5254,8 @@ mod tests {
         assert_eq!(smooth_plan, CompoundGasPlan::SmoothSdf);
         assert_eq!(smooth_plan.sbt_offset(), CSG_SBT_SDF_OFFSET);
         let mut smooth_aabbs = Vec::new();
-        let smooth_entries = pack_compound_batch_aabbs(&lib, &[*smooth_comp], &mut smooth_aabbs);
+        let smooth_entries =
+            pack_compound_batch_aabbs(&lib, &[*smooth_comp], 0, None, &mut smooth_aabbs);
         assert_eq!(smooth_entries.len(), 1);
         assert_eq!(smooth_entries[0].aabb_count, 1);
         assert_eq!(smooth_entries[0].primitive_offset, 0);

@@ -2199,18 +2199,24 @@ static __noinline__ __device__ CsgProcResult eval_csg_procedural(
             float gutter_dark = 0.0f;
             if (has_road_uv) {
                 // Curve-aligned dual wheel-track darkening (+/-0.78 m from 3.6 m lane centers)
-                // and subtle gutter grime/moisture darkening along curb edges.
+                // and subtle C1-continuous symmetric gutter grime along lane/curb seams.
+                // RoadTerrainTile attenuates road_lat smoothly to 0 across junction overlaps
+                // (second_margin in [0, 2 m]); center_fade + symmetric dist_edge remove both
+                // Voronoi bisector seams and the old discontinuous 3.6 m fmodf gutter cliff.
                 float abs_lat = fabsf(road_lat);
-                float lane_off = fabsf(fmodf(abs_lat, 3.6f) - 1.8f);
+                float center_fade = sky_smoothstep(0.0f, 0.65f, abs_lat);
+                float mod_lat = fmodf(abs_lat, 3.6f);
+                float lane_off = fabsf(mod_lat - 1.8f);
                 float track_d = fabsf(lane_off - 0.78f);
                 float track_band = 1.0f - sky_smoothstep(0.14f, 0.48f, track_d);
                 // road_s wraps every 64 m (csg_pack_road_part_id): 4 periods per wrap
                 // (2*pi*4/64) keep the wear modulation continuous across the wrap seam.
                 float s_var = 0.85f + 0.15f * sinf(road_s * 0.39269908f + coarse * 3.0f);
-                tire_wear = track_band * s_var;
-                float edge_band = sky_smoothstep(0.0f, 0.55f, fmodf(abs_lat, 3.6f));
-                float curb_gutter = (1.0f - edge_band) * sky_smoothstep(2.2f, 3.6f, abs_lat);
-                gutter_dark = 0.22f * curb_gutter;
+                tire_wear = track_band * s_var * center_fade;
+                float dist_edge = fminf(mod_lat, 3.6f - mod_lat);
+                float curb_gutter = (1.0f - sky_smoothstep(0.0f, 0.50f, dist_edge))
+                    * sky_smoothstep(2.6f, 3.6f, abs_lat);
+                gutter_dark = 0.14f * curb_gutter;
             } else {
                 // Fallback world-aligned dual-wheel tire-track wear darkening for mesh/prism roads.
                 float wheel_pair = 0.5f + 0.5f * cosf(hit_pos.x * 3.4f);
@@ -4658,12 +4664,497 @@ extern "C" __global__ void __intersection__csg_prim_shadow() {
     }
 }
 
-// FIRST_HIT_UNION multi-AABB GAS (SBT offset 12, `CSG_SBT_UNION_OFFSET`): one AABB per union part
-// (`primitive_offset = first_prim`, so optixGetPrimitiveIndex() is the global prim_idx). Unlike
-// `__intersection__csg_prim`, overlapping / touching parts must hide their internal faces:
-// `csg_union_part_hit` reports a part's first boundary that no other part covers (csg-rs
-// `6e84ff6`). Kept out of `__intersection__csg_prim` because its register footprint would tax
-// every single-primitive instance.
+// High-bit tags packed into OptiX `CustomPrimitives::primitive_offset` for Multi-AABB
+// `FINITE_REPEAT` leaves on SBT 12 (`CSG_SBT_UNION_OFFSET`), matching `CSG_LEAF_EXT_BIT` /
+// `CSG_LEAF_PER_CELL_BIT` in `csg_scene_host.rs` with zero bytes added to 752 B `Params`.
+#define NV_CSG_LEAF_EXT_BIT      0x80000000u
+#define NV_CSG_LEAF_PER_CELL_BIT 0x40000000u
+#define NV_CSG_LEAF_INDEX_MASK   0x3FFFFFFFu
+
+// Visible-semantic retrace helper parameterized by `skip_comp_aabb` (used by both per-cell
+// `FINITE_REPEAT` child traces with `skip_comp_aabb = false` and exact compound fallback).
+static __forceinline__ __device__ CsgHit nv_csg_trace_visible_aabb(
+    CsgSceneView view,
+    unsigned int compound_id,
+    unsigned int flags,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax,
+    bool skip_comp_aabb
+) {
+    CsgHit hit = csg_trace_compound_val(view, compound_id, orig, dir, tmin, tmax, skip_comp_aabb);
+    for (int k = 0; k < NV_HIDDEN_RETRACE_MAX && hit.t >= 0.0f
+         && nv_sem_hidden(csg_instance_semantic(flags, hit.sem_id)); ++k) {
+        const float t_next = hit.t + fmaxf(1e-4f, hit.t * 1e-5f);
+        if (t_next >= tmax) {
+            hit.t = -1.0f;
+            break;
+        }
+        hit = csg_trace_compound_val(view, compound_id, orig, dir, t_next, tmax, skip_comp_aabb);
+    }
+    if (hit.t >= 0.0f && nv_sem_hidden(csg_instance_semantic(flags, hit.sem_id))) hit.t = -1.0f;
+    return hit;
+}
+
+// Whether compound-space `pt` lies inside the padded local OBB of `FINITE_REPEAT` `rep`
+// (NaN-conservative: any NaN counts as inside and forces exact RPN fallback).
+static __forceinline__ __device__ bool nv_point_in_repeat_box(
+    const CsgGpuCompound* __restrict__ compounds,
+    const CsgGpuRepeat* __restrict__ rep,
+    float3 pt
+) {
+    const float4* rep_f4 = reinterpret_cast<const float4*>(rep);
+    const float4 rep_cs_ch = __ldg(rep_f4 + 3);
+    const uint4  rep_cnt   = __ldg(reinterpret_cast<const uint4*>(rep) + 4);
+    if (rep_cnt.x == 0u || rep_cnt.y == 0u || rep_cnt.z == 0u) return false;
+    const unsigned int child_cid = __float_as_uint(rep_cs_ch.w);
+    float3 cmin, cmax;
+    csg_ldg_compound_aabb(compounds + child_cid, &cmin, &cmax);
+    const float sx = fmaxf(fabsf(rep_cs_ch.x), 1e-5f);
+    const float sy = fmaxf(fabsf(rep_cs_ch.y), 1e-5f);
+    const float sz = fmaxf(fabsf(rep_cs_ch.z), 1e-5f);
+    const float hx = 0.5f * sx * static_cast<float>(rep_cnt.x);
+    const float hy = 0.5f * sy * static_cast<float>(rep_cnt.y);
+    const float hz = 0.5f * sz * static_cast<float>(rep_cnt.z);
+    const float3 rmin = make_float3(
+        -hx + 0.5f * sx + cmin.x,
+        -hy + 0.5f * sy + cmin.y,
+        -hz + 0.5f * sz + cmin.z
+    );
+    const float3 rmax = make_float3(
+        hx - 0.5f * sx + cmax.x,
+        hy - 0.5f * sy + cmax.y,
+        hz - 0.5f * sz + cmax.z
+    );
+    float3 lpt, zero_d;
+    csg_ldg_xform_ray(rep->inv_xform, pt, make_float3(0.0f, 0.0f, 0.0f), &lpt, &zero_d);
+    (void)zero_d;
+    const float px = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.x));
+    const float py = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.y));
+    const float pz = CSG_UNION_CLEAR_PAD_REL * fmaxf(1.0f, fabsf(lpt.z));
+    return !(lpt.x < rmin.x - px || lpt.x > rmax.x + px
+          || lpt.y < rmin.y - py || lpt.y > rmax.y + py
+          || lpt.z < rmin.z - pz || lpt.z > rmax.z + pz);
+}
+
+// Whether `pt` lies outside every OTHER `PUSH_PRIM` and `FINITE_REPEAT` sibling in a
+// `FIRST_HIT_UNION` compound (`self_op_rel` is the relative op index of the reporting leaf).
+static __forceinline__ __device__ bool nv_union_repeat_point_clear(
+    CsgSceneView view,
+    unsigned int op_offset,
+    unsigned int op_count,
+    unsigned int self_op_rel,
+    float3 pt
+) {
+    for (unsigned int ip = 0u; ip < op_count; ++ip) {
+        if (ip == self_op_rel) continue;
+        const CsgGpuOp op = csg_ldg_op(view.ops + op_offset + ip);
+        if (op.opcode == CSG_OP_PUSH_PRIM) {
+            if (csg_union_point_in_prim_box(view.prims + op.arg0, pt)) return false;
+        } else if (op.opcode == CSG_OP_FINITE_REPEAT && view.repeats != nullptr) {
+            if (nv_point_in_repeat_box(view.compounds, view.repeats + op.arg0, pt)) return false;
+        }
+    }
+    return true;
+}
+
+// Traces one cell `cell_idx` (`(iz * ny + iy) * nx + ix`) of `view.repeats[repeat_idx]` directly,
+// matching `RepeatGeomInfo::push_cell_aabbs` in `csg_scene_host.rs` without a 3D DDA loop.
+static __noinline__ __device__ CsgHit nv_csg_trace_repeat_cell(
+    CsgSceneView view,
+    unsigned int repeat_idx,
+    unsigned int cell_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax,
+    bool filt,
+    unsigned int inst_flags
+) {
+    if (view.repeats == nullptr) return csg_hit_miss();
+    const CsgGpuRepeat& rep = view.repeats[repeat_idx];
+    const float4* rep_f4 = reinterpret_cast<const float4*>(&rep);
+    const float4 rep_cs_ch = __ldg(rep_f4 + 3);
+    const uint4  rep_cnt   = __ldg(reinterpret_cast<const uint4*>(&rep) + 4);
+    const unsigned int nx = rep_cnt.x;
+    const unsigned int ny = rep_cnt.y;
+    const unsigned int nz = rep_cnt.z;
+    if (nx == 0u || ny == 0u || nz == 0u) return csg_hit_miss();
+    const unsigned int nxy = nx * ny;
+    if (cell_idx >= nxy * nz) return csg_hit_miss();
+
+    const unsigned int ix = cell_idx % nx;
+    const unsigned int iy = (cell_idx / nx) % ny;
+    const unsigned int iz = cell_idx / nxy;
+
+    const float sx = fmaxf(fabsf(rep_cs_ch.x), 1e-5f);
+    const float sy = fmaxf(fabsf(rep_cs_ch.y), 1e-5f);
+    const float sz = fmaxf(fabsf(rep_cs_ch.z), 1e-5f);
+    const unsigned int child_cid = __float_as_uint(rep_cs_ch.w);
+
+    float3 lro, lrd;
+    csg_ldg_xform_ray(rep.inv_xform, orig, dir, &lro, &lrd);
+
+    const float3 half_ext = make_float3(
+        0.5f * sx * static_cast<float>(nx),
+        0.5f * sy * static_cast<float>(ny),
+        0.5f * sz * static_cast<float>(nz)
+    );
+    const float3 cell_center = make_float3(
+        -half_ext.x + (static_cast<float>(ix) + 0.5f) * sx,
+        -half_ext.y + (static_cast<float>(iy) + 0.5f) * sy,
+        -half_ext.z + (static_cast<float>(iz) + 0.5f) * sz
+    );
+    const float3 cell_ro = csg_sub(lro, cell_center);
+
+    // `skip_comp_aabb = false` keeps rotated/multi-prim cells tightly culled in local space.
+    CsgHit h = filt
+        ? nv_csg_trace_visible_aabb(view, child_cid, inst_flags, cell_ro, lrd, tmin, tmax, false)
+        : csg_trace_compound_val(view, child_cid, cell_ro, lrd, tmin, tmax, false);
+    if (csg_hit_valid(h)) {
+        h.normal = csg_ldg_xform_normal_from_inv(rep.inv_xform, h.normal);
+    }
+    return h;
+}
+
+static __noinline__ __device__ bool nv_csg_trace_repeat_cell_shadow(
+    CsgSceneView view,
+    unsigned int repeat_idx,
+    unsigned int cell_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax
+) {
+    if (view.repeats == nullptr) return false;
+    const CsgGpuRepeat& rep = view.repeats[repeat_idx];
+    const float4* rep_f4 = reinterpret_cast<const float4*>(&rep);
+    const float4 rep_cs_ch = __ldg(rep_f4 + 3);
+    const uint4  rep_cnt   = __ldg(reinterpret_cast<const uint4*>(&rep) + 4);
+    const unsigned int nx = rep_cnt.x;
+    const unsigned int ny = rep_cnt.y;
+    const unsigned int nz = rep_cnt.z;
+    if (nx == 0u || ny == 0u || nz == 0u) return false;
+    const unsigned int nxy = nx * ny;
+    if (cell_idx >= nxy * nz) return false;
+
+    const unsigned int ix = cell_idx % nx;
+    const unsigned int iy = (cell_idx / nx) % ny;
+    const unsigned int iz = cell_idx / nxy;
+
+    const float sx = fmaxf(fabsf(rep_cs_ch.x), 1e-5f);
+    const float sy = fmaxf(fabsf(rep_cs_ch.y), 1e-5f);
+    const float sz = fmaxf(fabsf(rep_cs_ch.z), 1e-5f);
+    const unsigned int child_cid = __float_as_uint(rep_cs_ch.w);
+
+    float3 lro, lrd;
+    csg_ldg_xform_ray(rep.inv_xform, orig, dir, &lro, &lrd);
+
+    const float3 half_ext = make_float3(
+        0.5f * sx * static_cast<float>(nx),
+        0.5f * sy * static_cast<float>(ny),
+        0.5f * sz * static_cast<float>(nz)
+    );
+    const float3 cell_center = make_float3(
+        -half_ext.x + (static_cast<float>(ix) + 0.5f) * sx,
+        -half_ext.y + (static_cast<float>(iy) + 0.5f) * sy,
+        -half_ext.z + (static_cast<float>(iz) + 0.5f) * sz
+    );
+    return csg_trace_shadow(view, child_cid, csg_sub(lro, cell_center), lrd, tmin, tmax, false);
+}
+
+// Traces one whole `FINITE_REPEAT` op (`PerRepeat` mode: > 256 cells or touching cells) via
+// `CsgPureUnionRepeat` with optional hidden-semantic retrace.
+static __noinline__ __device__ CsgHit nv_csg_trace_pure_repeat(
+    CsgSceneView view,
+    unsigned int repeat_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax,
+    bool filt,
+    unsigned int inst_flags
+) {
+    if (view.repeats == nullptr) return csg_hit_miss();
+    const CsgEvalPtrs ptrs = csg_eval_ptrs(view);
+    float cur_tmin = tmin;
+    const int max_iters = filt ? (NV_HIDDEN_RETRACE_MAX + 1) : 1;
+    for (int k = 0; k < max_iters; ++k) {
+        float best_t = tmax;
+        bool overflow = false;
+        CsgHit h = csg_hit_miss();
+        const bool found = CsgPureUnionRepeat<CSG_MAX_REPEAT_DEPTH>::trace_repeat(
+            ptrs, view.repeats[repeat_idx], orig, dir, cur_tmin, best_t, false, &h, overflow
+        );
+        if (!found || overflow || !csg_hit_valid(h)) return csg_hit_miss();
+        if (!filt || !nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id))) {
+            return h;
+        }
+        cur_tmin = h.t + fmaxf(1e-4f, h.t * 1e-5f);
+        if (cur_tmin >= tmax) return csg_hit_miss();
+    }
+    return csg_hit_miss();
+}
+
+static __noinline__ __device__ bool nv_csg_trace_pure_repeat_shadow(
+    CsgSceneView view,
+    unsigned int repeat_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax
+) {
+    if (view.repeats == nullptr) return false;
+    float best_t = tmax;
+    bool overflow = false;
+    const bool found = CsgPureUnionRepeat<CSG_MAX_REPEAT_DEPTH>::trace_repeat(
+        csg_eval_ptrs(view), view.repeats[repeat_idx], orig, dir, tmin, best_t, true, nullptr, overflow
+    );
+    return found && !overflow;
+}
+
+// Extended Multi-AABB leaf evaluator for `StandaloneRepeatCells`, `PureUnionWithRepeats`, and
+// `FirstHitUnionWithRepeats` (invoked only when `raw_prim_idx & NV_CSG_LEAF_EXT_BIT != 0`).
+// Out-of-line so pure-prim `FIRST_HIT_UNION` keeps its original register footprint.
+static __noinline__ __device__ CsgHit nv_csg_ext_union_hit(
+    CsgSceneView view,
+    unsigned int compound_id,
+    unsigned int raw_prim_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax,
+    bool filt,
+    unsigned int inst_flags
+) {
+    if (view.compounds == nullptr || view.ops == nullptr || view.prims == nullptr) {
+        return csg_hit_miss();
+    }
+    if (view.compound_count > 0u && compound_id >= view.compound_count) return csg_hit_miss();
+    const uint4 hdr = csg_ldg_compound_hdr(view.compounds + compound_id);
+    const unsigned int op_offset  = hdr.x;
+    const unsigned int op_count   = hdr.y;
+    const unsigned int comp_flags = hdr.w;
+    if ((comp_flags & CSG_COMPOUND_FLAG_HAS_SMOOTH_BOOL) != 0u || op_count == 0u) {
+        return csg_hit_miss();
+    }
+
+    const bool per_cell = (raw_prim_idx & NV_CSG_LEAF_PER_CELL_BIT) != 0u;
+    const unsigned int leaf_idx = raw_prim_idx & NV_CSG_LEAF_INDEX_MASK;
+
+    // 1) Standalone `FINITE_REPEAT` (`op_count == 1`): direct per-cell trace.
+    if (op_count == 1u) {
+        const CsgGpuOp op0 = csg_ldg_op(view.ops + op_offset);
+        if (op0.opcode == CSG_OP_FINITE_REPEAT && per_cell) {
+            return nv_csg_trace_repeat_cell(
+                view, op0.arg0, leaf_idx, orig, dir, tmin, tmax, filt, inst_flags
+            );
+        }
+        return csg_hit_miss();
+    }
+
+    // 2) `PURE_UNION` repeat input (disjoint parts: bare prims stay on SBT 10, repeats on SBT 12).
+    if ((comp_flags & CSG_COMPOUND_FLAG_PURE_UNION) != 0u) {
+        if (!per_cell) {
+            return nv_csg_trace_pure_repeat(
+                view, leaf_idx, orig, dir, tmin, tmax, filt, inst_flags
+            );
+        }
+        if (view.repeats == nullptr) return csg_hit_miss();
+        unsigned int rem = leaf_idx;
+        for (unsigned int ip = 0u; ip < op_count; ++ip) {
+            const CsgGpuOp op = csg_ldg_op(view.ops + op_offset + ip);
+            if (op.opcode != CSG_OP_FINITE_REPEAT) continue;
+            const uint4 cnt = __ldg(reinterpret_cast<const uint4*>(view.repeats + op.arg0) + 4);
+            const unsigned int n_cells = cnt.x * cnt.y * cnt.z;
+            if (rem < n_cells) {
+                return nv_csg_trace_repeat_cell(
+                    view, op.arg0, rem, orig, dir, tmin, tmax, filt, inst_flags
+                );
+            }
+            rem -= n_cells;
+        }
+        return csg_hit_miss();
+    }
+
+    // 3) `FIRST_HIT_UNION` with `FINITE_REPEAT`: decode leaf in `ops` order, take fast path when
+    // outside compound AABB or hit point is clear of all siblings, else exact compound evaluation.
+    if ((comp_flags & CSG_COMPOUND_FLAG_FIRST_HIT_UNION) == 0u) {
+        return csg_hit_miss();
+    }
+
+    bool found_leaf = false;
+    bool is_repeat = false;
+    unsigned int target_id = 0u;
+    unsigned int cell_idx = 0u;
+    unsigned int self_op_rel = 0u;
+    unsigned int rem = leaf_idx;
+    for (unsigned int ip = 0u; ip < op_count; ++ip) {
+        const CsgGpuOp op = csg_ldg_op(view.ops + op_offset + ip);
+        if (op.opcode == CSG_OP_PUSH_PRIM) {
+            if (rem == 0u) {
+                found_leaf = true;
+                is_repeat = false;
+                target_id = op.arg0;
+                self_op_rel = ip;
+                break;
+            }
+            rem -= 1u;
+        } else if (op.opcode == CSG_OP_FINITE_REPEAT && view.repeats != nullptr) {
+            unsigned int span = 1u;
+            if (per_cell) {
+                const uint4 cnt = __ldg(reinterpret_cast<const uint4*>(view.repeats + op.arg0) + 4);
+                span = cnt.x * cnt.y * cnt.z;
+            }
+            if (rem < span) {
+                found_leaf = true;
+                is_repeat = true;
+                target_id = op.arg0;
+                cell_idx = rem;
+                self_op_rel = ip;
+                break;
+            }
+            rem -= span;
+        }
+    }
+    if (!found_leaf) return csg_hit_miss();
+
+    const bool outside_compound = csg_union_first_hit_applies(
+        view.compounds + compound_id, comp_flags, orig, dir, tmin
+    );
+
+    if (!outside_compound && is_repeat && !per_cell) {
+        const float3 ray_start = csg_add(orig, csg_mul(dir, tmin));
+        if (nv_point_in_repeat_box(view.compounds, view.repeats + target_id, ray_start)) {
+            return filt
+                ? nv_csg_trace_visible_aabb(view, compound_id, inst_flags, orig, dir, tmin, tmax, true)
+                : csg_trace_compound_val(view, compound_id, orig, dir, tmin, tmax, true);
+        }
+    }
+
+    CsgHit h;
+    if (!is_repeat) {
+        h = csg_intersect_prim_idx(view.prims, view.aux_planes, target_id, orig, dir, tmin, tmax);
+    } else if (per_cell) {
+        h = nv_csg_trace_repeat_cell(
+            view, target_id, cell_idx, orig, dir, tmin, tmax, filt, inst_flags
+        );
+    } else {
+        h = nv_csg_trace_pure_repeat(view, target_id, orig, dir, tmin, tmax, filt, inst_flags);
+    }
+    if (!csg_hit_valid(h)) return h;
+    if (outside_compound) return h;
+
+    const float3 hit_pt = csg_add(orig, csg_mul(dir, h.t));
+    if (nv_union_repeat_point_clear(view, op_offset, op_count, self_op_rel, hit_pt)) {
+        return h;
+    }
+    return filt
+        ? nv_csg_trace_visible_aabb(view, compound_id, inst_flags, orig, dir, tmin, tmax, true)
+        : csg_trace_compound_val(view, compound_id, orig, dir, tmin, tmax, true);
+}
+
+static __noinline__ __device__ bool nv_csg_ext_union_shadow(
+    CsgSceneView view,
+    unsigned int compound_id,
+    unsigned int raw_prim_idx,
+    float3 orig,
+    float3 dir,
+    float tmin,
+    float tmax,
+    bool filt,
+    unsigned int inst_flags
+) {
+    if (filt) {
+        CsgHit h = nv_csg_ext_union_hit(
+            view, compound_id, raw_prim_idx, orig, dir, tmin, tmax, true, inst_flags
+        );
+        return csg_hit_valid(h) && !nv_sem_hidden(csg_instance_semantic(inst_flags, h.sem_id));
+    }
+    if (view.compounds == nullptr || view.ops == nullptr || view.prims == nullptr) return false;
+    if (view.compound_count > 0u && compound_id >= view.compound_count) return false;
+    const uint4 hdr = csg_ldg_compound_hdr(view.compounds + compound_id);
+    const unsigned int op_offset  = hdr.x;
+    const unsigned int op_count   = hdr.y;
+    const unsigned int comp_flags = hdr.w;
+    if ((comp_flags & CSG_COMPOUND_FLAG_HAS_SMOOTH_BOOL) != 0u || op_count == 0u) return false;
+
+    const bool per_cell = (raw_prim_idx & NV_CSG_LEAF_PER_CELL_BIT) != 0u;
+    const unsigned int leaf_idx = raw_prim_idx & NV_CSG_LEAF_INDEX_MASK;
+
+    if (op_count == 1u) {
+        const CsgGpuOp op0 = csg_ldg_op(view.ops + op_offset);
+        if (op0.opcode == CSG_OP_FINITE_REPEAT && per_cell) {
+            return nv_csg_trace_repeat_cell_shadow(view, op0.arg0, leaf_idx, orig, dir, tmin, tmax);
+        }
+        return false;
+    }
+
+    if ((comp_flags & CSG_COMPOUND_FLAG_PURE_UNION) != 0u) {
+        if (!per_cell) {
+            return nv_csg_trace_pure_repeat_shadow(view, leaf_idx, orig, dir, tmin, tmax);
+        }
+        if (view.repeats == nullptr) return false;
+        unsigned int rem = leaf_idx;
+        for (unsigned int ip = 0u; ip < op_count; ++ip) {
+            const CsgGpuOp op = csg_ldg_op(view.ops + op_offset + ip);
+            if (op.opcode != CSG_OP_FINITE_REPEAT) continue;
+            const uint4 cnt = __ldg(reinterpret_cast<const uint4*>(view.repeats + op.arg0) + 4);
+            const unsigned int n_cells = cnt.x * cnt.y * cnt.z;
+            if (rem < n_cells) {
+                return nv_csg_trace_repeat_cell_shadow(view, op.arg0, rem, orig, dir, tmin, tmax);
+            }
+            rem -= n_cells;
+        }
+        return false;
+    }
+
+    if ((comp_flags & CSG_COMPOUND_FLAG_FIRST_HIT_UNION) == 0u) return false;
+
+    const bool outside_compound = csg_union_first_hit_applies(
+        view.compounds + compound_id, comp_flags, orig, dir, tmin
+    );
+    if (!outside_compound) {
+        return csg_hit_valid(nv_csg_ext_union_hit(
+            view, compound_id, raw_prim_idx, orig, dir, tmin, tmax, false, inst_flags
+        ));
+    }
+
+    unsigned int rem = leaf_idx;
+    for (unsigned int ip = 0u; ip < op_count; ++ip) {
+        const CsgGpuOp op = csg_ldg_op(view.ops + op_offset + ip);
+        if (op.opcode == CSG_OP_PUSH_PRIM) {
+            if (rem == 0u) {
+                return csg_intersect_prim_idx_shadow(
+                    view.prims, view.aux_planes, op.arg0, orig, dir, tmin, tmax
+                );
+            }
+            rem -= 1u;
+        } else if (op.opcode == CSG_OP_FINITE_REPEAT && view.repeats != nullptr) {
+            unsigned int span = 1u;
+            if (per_cell) {
+                const uint4 cnt = __ldg(reinterpret_cast<const uint4*>(view.repeats + op.arg0) + 4);
+                span = cnt.x * cnt.y * cnt.z;
+            }
+            if (rem < span) {
+                return per_cell
+                    ? nv_csg_trace_repeat_cell_shadow(view, op.arg0, rem, orig, dir, tmin, tmax)
+                    : nv_csg_trace_pure_repeat_shadow(view, op.arg0, orig, dir, tmin, tmax);
+            }
+            rem -= span;
+        }
+    }
+    return false;
+}
+
+// FIRST_HIT_UNION & Multi-AABB `FINITE_REPEAT` GAS (SBT offset 12, `CSG_SBT_UNION_OFFSET`):
+// - Bit 31 clear (`raw_prim_idx & NV_CSG_LEAF_EXT_BIT == 0`): pure-prim `FIRST_HIT_UNION` where
+//   `optixGetPrimitiveIndex()` is the global `prim_idx` (`csg_union_part_hit`, hiding internal
+//   faces of overlapping parts).
+// - Bit 31 set (`NV_CSG_LEAF_EXT_BIT`): `StandaloneRepeatCells`, `PureUnionWithRepeats` (Input 1),
+//   or `FirstHitUnionWithRepeats` (`nv_csg_ext_union_hit`), keeping `__intersection__csg_prim`
+//   (SBT 10) completely untouched at its lean register footprint.
 extern "C" __global__ void __intersection__csg_union_part() {
     nv_is_count(NV_IS_UNION_PART);
     if (params.csg_instances == 0ull || params.csg_prims == 0ull) return;
@@ -4682,15 +5173,19 @@ extern "C" __global__ void __intersection__csg_union_part() {
     float tmin  = optixGetRayTmin();
     float tmax  = optixGetRayTmax();
 
-    CsgHit hit = csg_union_part_hit(
-        make_csg_view(), compound_id, optixGetPrimitiveIndex(), orig, dir, tmin, tmax
-    );
+    const unsigned int raw_prim_idx = optixGetPrimitiveIndex();
+    const bool filt = nv_filter_partial(inst_idx);
+    CsgHit hit = ((raw_prim_idx & NV_CSG_LEAF_EXT_BIT) != 0u)
+        ? nv_csg_ext_union_hit(
+            make_csg_view(), compound_id, raw_prim_idx, orig, dir, tmin, tmax, filt, flags
+        )
+        : csg_union_part_hit(make_csg_view(), compound_id, raw_prim_idx, orig, dir, tmin, tmax);
     if (hit.t >= 0.0f) {
         unsigned int mat_id = (mat_override != CSG_MAT_OVERRIDE_NONE)
             ? (mat_override & 0xFFFFu)
             : (hit.mat_id & 0xFFFFu);
         unsigned int sem_id = csg_instance_semantic(flags, hit.sem_id);
-        if (nv_filter_partial(inst_idx) && nv_sem_hidden(sem_id)) return;
+        if (filt && nv_sem_hidden(sem_id)) return;
         unsigned int mat_sem = (mat_id & 0xFFFFu) | ((sem_id & 0xFFFFu) << 16u);
         optixReportIntersection(
             hit.t,
@@ -4724,15 +5219,24 @@ extern "C" __global__ void __intersection__csg_union_part_shadow() {
     float tmin  = optixGetRayTmin();
     float tmax  = optixGetRayTmax();
 
-    if (nv_filter_partial(inst_idx)) {
-        CsgHit h = csg_union_part_hit(make_csg_view(), compound_id, optixGetPrimitiveIndex(), orig, dir, tmin, tmax);
+    const unsigned int raw_prim_idx = optixGetPrimitiveIndex();
+    const bool filt = nv_filter_partial(inst_idx);
+    if ((raw_prim_idx & NV_CSG_LEAF_EXT_BIT) != 0u) {
+        if (nv_csg_ext_union_shadow(
+                make_csg_view(), compound_id, raw_prim_idx, orig, dir, tmin, tmax, filt, flags)) {
+            optixReportIntersection(tmin, 0u);
+        }
+        return;
+    }
+    if (filt) {
+        CsgHit h = csg_union_part_hit(make_csg_view(), compound_id, raw_prim_idx, orig, dir, tmin, tmax);
         if (h.t >= 0.0f && !nv_sem_hidden(csg_instance_semantic(flags, h.sem_id))) {
             optixReportIntersection(tmin, 0u);
         }
         return;
     }
     if (csg_union_part_shadow(
-            make_csg_view(), compound_id, optixGetPrimitiveIndex(), orig, dir, tmin, tmax)) {
+            make_csg_view(), compound_id, raw_prim_idx, orig, dir, tmin, tmax)) {
         optixReportIntersection(tmin, 0u);
     }
 }

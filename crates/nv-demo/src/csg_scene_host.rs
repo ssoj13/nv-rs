@@ -88,6 +88,20 @@ pub const CSG_SBT_UNION_OFFSET: u32 = 12;
 /// with shadow hit group `CSG_SBT_SDF_OFFSET + 1` (15) under `SBT_STRIDE = 2`.
 pub const CSG_SBT_SDF_OFFSET: u32 = 14;
 
+/// High-bit tag packed into `CustomPrimitives::primitive_offset` for Multi-AABB `FINITE_REPEAT`
+/// leaves on `CSG_SBT_UNION_OFFSET` (SBT 12), leaving bit 31 clear for pure-prim `FirstHitUnion`
+/// (`optixGetPrimitiveIndex() == global prim_idx`) with zero extra instructions on its fast path.
+/// Mirrors `NV_CSG_LEAF_EXT_BIT` in `shaders/raytracer.cu`.
+const CSG_LEAF_EXT_BIT: u32 = 1u32 << 31;
+
+/// Bit 30 tag paired with [`CSG_LEAF_EXT_BIT`] indicating per-cell expanded repeat AABBs; clear
+/// indicates 1 tight AABB per `FINITE_REPEAT` op. Mirrors `NV_CSG_LEAF_PER_CELL_BIT`.
+const CSG_LEAF_PER_CELL_BIT: u32 = 1u32 << 30;
+
+/// Maximum expanded per-cell repeat AABBs per compound GAS; larger or non-disjoint repeat grids
+/// use 1 AABB per `FINITE_REPEAT` (`RepeatAabbMode::PerRepeat`) so GAS build memory stays bounded.
+const MAX_REPEAT_CELL_AABBS: usize = 256;
+
 /// OptiX instance flag disabling any-hit programs on opaque CSG instances.
 const OPTIX_INST_DISABLE_ANYHIT: u32 = optix::INSTANCE_FLAG_DISABLE_ANYHIT;
 
@@ -138,6 +152,148 @@ fn registry_index_for_scene(scene_idx: u32, reg_count: usize) -> Result<usize, S
     Ok(idx)
 }
 
+/// How `FINITE_REPEAT` ops of a multi-AABB union or standalone repeat compound are represented
+/// as OptiX custom-primitive AABBs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepeatAabbMode {
+    /// Every repeat's child fits strictly inside `(-half_cell, +half_cell)` and total cells across
+    /// all repeats in the compound are `<= MAX_REPEAT_CELL_AABBS`: one tight AABB per cell.
+    PerCell,
+    /// One tight compound-local AABB per `FINITE_REPEAT` op (for large `> 256`-cell grids or
+    /// touching/overlapping repeat cells). `first_repeat` is the base index for contiguous
+    /// `PURE_UNION` repeat inputs.
+    PerRepeat { first_repeat: u32 },
+}
+
+/// Validated compound-local geometry metadata for one `GpuRepeat` entry.
+#[derive(Clone, Copy, Debug)]
+struct RepeatGeomInfo {
+    fwd_xform: Mat3x4,
+    cell_size: [f32; 3],
+    count: [u32; 3],
+    child_min: Vec3,
+    child_max: Vec3,
+    cells_disjoint: bool,
+    cell_count: usize,
+}
+
+impl RepeatGeomInfo {
+    /// Exact tight compound-local AABB enclosing all `nx * ny * nz` copies of `child`.
+    fn overall_aabb(&self) -> Aabb {
+        let half_cell = Vec3::new(
+            0.5 * self.cell_size[0],
+            0.5 * self.cell_size[1],
+            0.5 * self.cell_size[2],
+        );
+        let half_grid = Vec3::new(
+            half_cell.x * self.count[0] as f32,
+            half_cell.y * self.count[1] as f32,
+            half_cell.z * self.count[2] as f32,
+        );
+        let inst_min = -half_grid + half_cell + self.child_min;
+        let inst_max = half_grid - half_cell + self.child_max;
+        sanitized_csg_aabb(self.fwd_xform.xform_aabb(CsgAabb::new(inst_min, inst_max)))
+    }
+
+    /// Appends one tight compound-local AABB per cell in `(iz * ny + iy) * nx + ix` order,
+    /// matching `nv_csg_trace_repeat_cell` in `shaders/raytracer.cu`.
+    fn push_cell_aabbs(&self, out: &mut Vec<Aabb>) {
+        let [sx, sy, sz] = self.cell_size;
+        let [nx, ny, nz] = self.count;
+        let half_grid = Vec3::new(
+            0.5 * sx * nx as f32,
+            0.5 * sy * ny as f32,
+            0.5 * sz * nz as f32,
+        );
+        out.reserve(self.cell_count);
+        for iz in 0..nz {
+            let cz = -half_grid.z + (iz as f32 + 0.5) * sz;
+            for iy in 0..ny {
+                let cy = -half_grid.y + (iy as f32 + 0.5) * sy;
+                for ix in 0..nx {
+                    let cx = -half_grid.x + (ix as f32 + 0.5) * sx;
+                    let center = Vec3::new(cx, cy, cz);
+                    let local = CsgAabb::new(center + self.child_min, center + self.child_max);
+                    out.push(sanitized_csg_aabb(self.fwd_xform.xform_aabb(local)));
+                }
+            }
+        }
+    }
+}
+
+/// Extracts finite compound-local bounds and cell-disjointness for `lib.repeats[rep_idx]`.
+fn repeat_geom_info(lib: &CompiledLibrary, rep_idx: u32) -> Option<RepeatGeomInfo> {
+    let rep = lib.repeats.get(rep_idx as usize)?;
+    let child = lib.compounds.get(rep.child_compound as usize)?;
+    if (child.flags & (compound_flags::UNBOUNDED | compound_flags::HAS_SMOOTH_BOOL)) != 0 {
+        return None;
+    }
+    let [nx, ny, nz] = rep.count;
+    if nx == 0 || ny == 0 || nz == 0 {
+        return None;
+    }
+    let cell_count = (nx as usize)
+        .checked_mul(ny as usize)?
+        .checked_mul(nz as usize)?;
+    if cell_count == 0 {
+        return None;
+    }
+    let sx = rep.cell_size[0].abs();
+    let sy = rep.cell_size[1].abs();
+    let sz = rep.cell_size[2].abs();
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !sz.is_finite()
+        || sx < 1.0e-5
+        || sy < 1.0e-5
+        || sz < 1.0e-5
+    {
+        return None;
+    }
+    let child_finite = (0..3).all(|j| {
+        child.aabb_min[j].is_finite()
+            && child.aabb_max[j].is_finite()
+            && child.aabb_min[j] <= child.aabb_max[j]
+    });
+    if !child_finite {
+        return None;
+    }
+    let fwd_xform = Mat3x4(rep.inv_xform).invert()?;
+    if !fwd_xform.0.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let child_min = Vec3::from_arr(child.aabb_min);
+    let child_max = Vec3::from_arr(child.aabb_max);
+    let half_cell = Vec3::new(0.5 * sx, 0.5 * sy, 0.5 * sz);
+    let half_grid = Vec3::new(
+        half_cell.x * nx as f32,
+        half_cell.y * ny as f32,
+        half_cell.z * nz as f32,
+    );
+    let overall = fwd_xform.xform_aabb(CsgAabb::new(
+        -half_grid + half_cell + child_min,
+        half_grid - half_cell + child_max,
+    ));
+    if !overall.is_finite() || overall.is_empty() {
+        return None;
+    }
+    let cells_disjoint = child_min.x > -half_cell.x
+        && child_max.x < half_cell.x
+        && child_min.y > -half_cell.y
+        && child_max.y < half_cell.y
+        && child_min.z > -half_cell.z
+        && child_max.z < half_cell.z;
+    Some(RepeatGeomInfo {
+        fwd_xform,
+        cell_size: [sx, sy, sz],
+        count: [nx, ny, nz],
+        child_min,
+        child_max,
+        cells_disjoint,
+        cell_count,
+    })
+}
+
 /// OptiX GAS build strategy chosen for a compiled CSG compound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompoundGasPlan {
@@ -146,13 +302,32 @@ enum CompoundGasPlan {
     /// Pure union of `count >= 2` contiguous finite primitives (no `FINITE_REPEAT`) -> `count`-AABB
     /// hardware BVH GAS with `primitive_offset = first_prim`, SBT 10.
     MultiAabbUnion { first_prim: u32, count: usize },
-    /// Same GAS for a `FIRST_HIT_UNION` (overlapping / touching parts), SBT 12: the per-part
-    /// program hides internal faces (`csg_union_part_hit`).
+    /// Same GAS for a `FIRST_HIT_UNION` (overlapping / touching parts, no `FINITE_REPEAT`), SBT 12:
+    /// the per-part program hides internal faces (`csg_union_part_hit`).
     FirstHitUnion { first_prim: u32, count: usize },
+    /// Standalone `FINITE_REPEAT` (`op_count == 1`) with strictly disjoint cells (`2..=256`):
+    /// per-cell tight AABB hardware BVH on SBT 12 (`primitive_offset = CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT`).
+    StandaloneRepeatCells { repeat_idx: u32, cell_count: usize },
+    /// `PURE_UNION` containing `>= 1` `FINITE_REPEAT` (and `prim_count >= 0` contiguous `PUSH_PRIM`s).
+    /// When `prim_count > 0`, builds ONE GAS with 2 build inputs (`sbt_offset = 10`: Input 0 = bare
+    /// prims on ultra-lean SBT 10, Input 1 = repeat/cell leaves on SBT 12); when `prim_count == 0`,
+    /// builds 1 input directly on SBT 12.
+    PureUnionWithRepeats {
+        first_prim: u32,
+        prim_count: usize,
+        repeat_mode: RepeatAabbMode,
+        repeat_aabb_count: usize,
+    },
+    /// `FIRST_HIT_UNION` containing `>= 1` `FINITE_REPEAT` (and `>= 0` `PUSH_PRIM`s):
+    /// single build input on SBT 12 packing all `PUSH_PRIM` and repeat/cell AABBs in `ops` order.
+    FirstHitUnionWithRepeats {
+        repeat_mode: RepeatAabbMode,
+        total_aabb_count: usize,
+    },
     /// Smooth-Boolean compound (`HAS_SMOOTH_BOOL`) -> 1-AABB GAS with `primitive_offset = 0`, SBT 14
     /// (`__intersection__csg_sdf` in strict-FP32 `csg_sdf.cu`).
     SmoothSdf,
-    /// General RPN / `SUBTRACT` / `INTERSECT` / `FINITE_REPEAT` -> 1-AABB GAS with `primitive_offset = 0`, SBT 8.
+    /// General RPN / `SUBTRACT` / `INTERSECT` -> 1-AABB GAS with `primitive_offset = 0`, SBT 8.
     GeneralRpn,
 }
 
@@ -161,7 +336,16 @@ impl CompoundGasPlan {
     const fn sbt_offset(self) -> u32 {
         match self {
             Self::SinglePrim { .. } | Self::MultiAabbUnion { .. } => CSG_SBT_PRIM_OFFSET,
-            Self::FirstHitUnion { .. } => CSG_SBT_UNION_OFFSET,
+            Self::PureUnionWithRepeats { prim_count, .. } => {
+                if prim_count > 0 {
+                    CSG_SBT_PRIM_OFFSET
+                } else {
+                    CSG_SBT_UNION_OFFSET
+                }
+            }
+            Self::FirstHitUnion { .. }
+            | Self::StandaloneRepeatCells { .. }
+            | Self::FirstHitUnionWithRepeats { .. } => CSG_SBT_UNION_OFFSET,
             Self::SmoothSdf => CSG_SBT_SDF_OFFSET,
             Self::GeneralRpn => CSG_SBT_OFFSET,
         }
@@ -178,15 +362,18 @@ impl CompoundGasPlan {
 ///   `SWEEP_TILE = 14`, the latter flagged `SINGLE_PRIM | DISJOINT_PARTS`) — route directly to
 ///   [`CompoundGasPlan::SinglePrim`] -> `CSG_SBT_PRIM_OFFSET` (10) -> `__intersection__csg_prim`
 ///   -> `csg_intersect_prim_idx`.
-/// - Eligible union compounds (`PURE_UNION` = separated parts, or `FIRST_HIT_UNION` = overlapping /
-///   touching parts) with `M >= 2` contiguous `PUSH_PRIM`s (no `FINITE_REPEAT`, bounded finite
-///   primitive AABBs) build an `M`-AABB custom-primitive GAS with `primitive_offset = first_prim`
-///   so hardware RT Cores traverse the compound's internal BVH with
-///   `optixGetPrimitiveIndex() == prim_idx`. `PURE_UNION` parts are disjoint, so the per-part hit is
-///   the union's (`__intersection__csg_prim`, SBT 10); `FIRST_HIT_UNION` parts go to SBT 12
-///   (`__intersection__csg_union_part`), whose `csg_union_part_hit` / `_shadow` (csg-rs `6e84ff6`)
-///   report a part's hit only where no other part covers it, so internal faces of overlapping parts
-///   never surface, also for rays starting inside a part.
+/// - Standalone `FINITE_REPEAT` compounds (`op_count == 1`, e.g. `city_bldg_win_8x4_*` and louver
+///   arrays) whose child lies strictly inside its cell (`2..=256` cells) promote to
+///   [`CompoundGasPlan::StandaloneRepeatCells`] (per-cell tight AABB hardware BVH on SBT 12),
+///   skipping empty air between cells in RT Cores with zero 3D DDA loop.
+/// - Eligible union compounds (`PURE_UNION` or `FIRST_HIT_UNION`, finite, non-smooth):
+///   - Pure-prim unions (`M >= 2` contiguous `PUSH_PRIM`s, 0 repeats) build an `M`-AABB GAS on
+///     SBT 10 (`MultiAabbUnion`) or SBT 12 (`FirstHitUnion`).
+///   - Unions containing `>= 1` `FINITE_REPEAT` (e.g. `mcc_crescent_tower` `PodiumColonnade` /
+///     `WingFloors16`, `mcc_waterfront_promenade`, `mcc_fenced_tennis_court`) promote to
+///     [`CompoundGasPlan::PureUnionWithRepeats`] (2-input GAS keeping bare prims on lean SBT 10
+///     and repeat/cell leaves on SBT 12) or [`CompoundGasPlan::FirstHitUnionWithRepeats`] (1-input
+///     GAS on SBT 12 with exact overlap handling), with 0 bytes added to `LaunchParams`.
 fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPlan {
     if (comp.flags & compound_flags::HAS_SMOOTH_BOOL) != 0 {
         return CompoundGasPlan::SmoothSdf;
@@ -207,26 +394,48 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
         };
     }
 
+    if (comp.flags & compound_flags::UNBOUNDED) == 0
+        && ops.len() == 1
+        && ops[0].opcode == opcode::FINITE_REPEAT
+        && let Some(info) = repeat_geom_info(lib, ops[0].arg0)
+        && info.cells_disjoint
+        && (2..=MAX_REPEAT_CELL_AABBS).contains(&info.cell_count)
+    {
+        return CompoundGasPlan::StandaloneRepeatCells {
+            repeat_idx: ops[0].arg0,
+            cell_count: info.cell_count,
+        };
+    }
+
     if (comp.flags & (compound_flags::PURE_UNION | compound_flags::FIRST_HIT_UNION)) != 0
         && (comp.flags & compound_flags::UNBOUNDED) == 0
     {
         let mut first_prim: Option<u32> = None;
-        let mut count: usize = 0;
+        let mut prim_count: usize = 0;
+        let mut prims_contiguous = true;
+        let mut first_repeat: Option<u32> = None;
+        let mut repeat_count: usize = 0;
+        let mut repeats_contiguous = true;
+        let mut all_cells_disjoint = true;
+        let mut total_repeat_cells: usize = 0;
         let mut eligible = true;
         for op in ops {
             match op.opcode {
                 opcode::PUSH_PRIM => {
                     let pid = op.arg0;
+                    if pid >= CSG_LEAF_PER_CELL_BIT {
+                        eligible = false;
+                        break;
+                    }
                     let expected = match first_prim {
                         None => {
                             first_prim = Some(pid);
                             pid
                         }
-                        Some(base) => base.wrapping_add(count as u32),
+                        Some(base) => base.wrapping_add(prim_count as u32),
                     };
                     if pid != expected {
-                        eligible = false;
-                        break;
+                        prims_contiguous = false;
                     }
                     let Some(prim) = lib.prims.get(pid as usize) else {
                         eligible = false;
@@ -241,28 +450,104 @@ fn compound_gas_plan(lib: &CompiledLibrary, comp: &GpuCompound) -> CompoundGasPl
                         eligible = false;
                         break;
                     }
-                    count += 1;
+                    prim_count += 1;
+                }
+                opcode::FINITE_REPEAT => {
+                    let rid = op.arg0;
+                    if rid >= CSG_LEAF_PER_CELL_BIT {
+                        eligible = false;
+                        break;
+                    }
+                    let Some(info) = repeat_geom_info(lib, rid) else {
+                        eligible = false;
+                        break;
+                    };
+                    let expected = match first_repeat {
+                        None => {
+                            first_repeat = Some(rid);
+                            rid
+                        }
+                        Some(base) => base.wrapping_add(repeat_count as u32),
+                    };
+                    if rid != expected {
+                        repeats_contiguous = false;
+                    }
+                    all_cells_disjoint &= info.cells_disjoint;
+                    total_repeat_cells = total_repeat_cells.saturating_add(info.cell_count);
+                    repeat_count += 1;
                 }
                 opcode::UNION | opcode::GUARD_AABB | opcode::PUSH_EMPTY => {}
-                // `FINITE_REPEAT` or any non-union op stays on general RPN (`hit_csg`).
                 _ => {
                     eligible = false;
                     break;
                 }
             }
         }
-        if eligible && let Some(base) = first_prim && count >= 2 {
-            return if (comp.flags & compound_flags::PURE_UNION) != 0 {
-                CompoundGasPlan::MultiAabbUnion {
-                    first_prim: base,
-                    count,
+        if eligible {
+            let is_pure = (comp.flags & compound_flags::PURE_UNION) != 0;
+            if repeat_count == 0 {
+                if prims_contiguous
+                    && let Some(base) = first_prim
+                    && prim_count >= 2
+                    && base.saturating_add(prim_count as u32) < CSG_LEAF_PER_CELL_BIT
+                {
+                    return if is_pure {
+                        CompoundGasPlan::MultiAabbUnion {
+                            first_prim: base,
+                            count: prim_count,
+                        }
+                    } else {
+                        CompoundGasPlan::FirstHitUnion {
+                            first_prim: base,
+                            count: prim_count,
+                        }
+                    };
                 }
             } else {
-                CompoundGasPlan::FirstHitUnion {
-                    first_prim: base,
-                    count,
+                let repeat_choice = if all_cells_disjoint
+                    && (1..=MAX_REPEAT_CELL_AABBS).contains(&total_repeat_cells)
+                {
+                    Some((RepeatAabbMode::PerCell, total_repeat_cells))
+                } else if let Some(rep_base) = first_repeat
+                    && (!is_pure || repeats_contiguous)
+                    && rep_base.saturating_add(repeat_count as u32) < CSG_LEAF_PER_CELL_BIT
+                {
+                    Some((
+                        RepeatAabbMode::PerRepeat {
+                            first_repeat: rep_base,
+                        },
+                        repeat_count,
+                    ))
+                } else {
+                    None
+                };
+
+                if let Some((repeat_mode, repeat_aabb_count)) = repeat_choice {
+                    let total_aabb_count = prim_count.saturating_add(repeat_aabb_count);
+                    if (2..CSG_LEAF_PER_CELL_BIT as usize).contains(&total_aabb_count) {
+                        if is_pure {
+                            if prim_count == 0
+                                || (prims_contiguous
+                                    && first_prim.is_some_and(|b| {
+                                        b.saturating_add(prim_count as u32) < CSG_LEAF_PER_CELL_BIT
+                                    }))
+                            {
+                                return CompoundGasPlan::PureUnionWithRepeats {
+                                    first_prim: first_prim.unwrap_or(0),
+                                    prim_count,
+                                    repeat_mode,
+                                    repeat_aabb_count,
+                                };
+                            }
+                        } else {
+                            return CompoundGasPlan::FirstHitUnionWithRepeats {
+                                repeat_mode,
+                                total_aabb_count,
+                            };
+                        }
+                    }
                 }
-            };
+            }
         }
     }
 
@@ -307,11 +592,11 @@ fn csg_gas_build_opts() -> BuildOptions {
     }
 }
 
-/// Builds a non-degenerate, slightly padded OptiX custom-primitive AABB for a single `GpuPrim`.
+/// Builds a non-degenerate, slightly padded OptiX custom-primitive AABB from a [`CsgAabb`].
 #[inline]
-fn sanitized_prim_aabb(prim: &GpuPrim) -> Aabb {
-    let mut bmin = prim.aabb_min;
-    let mut bmax = prim.aabb_max;
+fn sanitized_csg_aabb(aabb: CsgAabb) -> Aabb {
+    let mut bmin = aabb.min.to_arr();
+    let mut bmax = aabb.max.to_arr();
     for i in 0..3 {
         if !bmin[i].is_finite() || !bmax[i].is_finite() || bmin[i] > bmax[i] {
             bmin[i] = -0.01;
@@ -325,6 +610,15 @@ fn sanitized_prim_aabb(prim: &GpuPrim) -> Aabb {
         min: bmin,
         max: bmax,
     }
+}
+
+/// Builds a non-degenerate, slightly padded OptiX custom-primitive AABB for a single `GpuPrim`.
+#[inline]
+fn sanitized_prim_aabb(prim: &GpuPrim) -> Aabb {
+    sanitized_csg_aabb(CsgAabb::new(
+        Vec3::from_arr(prim.aabb_min),
+        Vec3::from_arr(prim.aabb_max),
+    ))
 }
 
 /// Sanitized, NaN-free equality key for [`LodConfig`] so any change to any distance, tier,
@@ -691,14 +985,15 @@ impl Drop for PinnedStagingBuffer {
 /// - `host` packs every compound's AABBs for a scene/stress batch into one contiguous slice,
 /// - `batch_device` receives the entire batch in a single `cuMemcpyHtoDAsync_v2` upload (zero
 ///   per-compound PCIe HtoD staging stalls),
-/// - `pool` holds one reusable exact-length `DeviceBuffer<Aabb>` per primitive count (`1` for
-///   `SinglePrim`/`GeneralRpn`, `M` for `MultiAabbUnion`/`FirstHitUnion`), populated via fast
-///   on-device `cuMemcpyDtoDAsync_v2` from `batch_device`.
+/// - `pool` holds one reusable exact-length `DeviceBuffer<Aabb>` per primitive count for Input 0,
+/// - `repeat_pool` holds a disjoint reusable `DeviceBuffer<Aabb>` pool for Input 1 of 2-input
+///   `PureUnionWithRepeats` GASes, populated via fast on-device `cuMemcpyDtoDAsync_v2`.
 #[derive(Default)]
 struct BatchedGasAabbStaging {
     host: Vec<Aabb>,
     batch_device: Option<DeviceBuffer<Aabb>>,
     pool: HashMap<usize, DeviceBuffer<Aabb>>,
+    repeat_pool: HashMap<usize, DeviceBuffer<Aabb>>,
 }
 
 /// Grow-only typed GPU buffer backed by 256-byte-aligned `DeviceBuffer<u8>`, avoiding
@@ -1250,22 +1545,61 @@ fn record_packed_dynamic_lods(
     }
 }
 
-/// One compound's slice inside a contiguous [`BatchedGasAabbStaging::host`] / `batch_device` buffer.
+/// Secondary OptiX custom-primitive build input (`sbtGASIndex = 1`, SBT +2) inside a 2-input GAS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchedGasInput {
+    aabb_offset: usize,
+    aabb_count: usize,
+    primitive_offset: u32,
+}
+
+/// One compound's slice(s) inside a contiguous [`BatchedGasAabbStaging::host`] / `batch_device` buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BatchedGasEntry {
     aabb_offset: usize,
     aabb_count: usize,
     primitive_offset: u32,
+    extra_input: Option<BatchedGasInput>,
     sbt_offset: u32,
+}
+
+/// Returns `true` if `cid` itself or any `FINITE_REPEAT` child compound it references carries a
+/// live [`csg_scene::CompoundPrimTrack`].
+fn compound_has_prim_track(
+    lib: &CompiledLibrary,
+    comp: &GpuCompound,
+    cid: u32,
+    scene_anim: Option<&csg_scene::SceneAnim>,
+) -> bool {
+    let Some(anim) = scene_anim else {
+        return false;
+    };
+    if anim.has_prim_track(cid) {
+        return true;
+    }
+    let op_start = comp.op_offset as usize;
+    let op_end = op_start.saturating_add(comp.op_count as usize);
+    let Some(ops) = lib.ops.get(op_start..op_end) else {
+        return false;
+    };
+    for op in ops {
+        if op.opcode == opcode::FINITE_REPEAT
+            && let Some(rep) = lib.repeats.get(op.arg0 as usize)
+            && anim.has_prim_track(rep.child_compound)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Packs every compound in `compounds` into one contiguous `out_aabbs` array and returns the
 /// parallel per-compound slice descriptors (`aabb_offset`, `aabb_count`, `primitive_offset`,
-/// `sbt_offset`) so the entire scene uploads in one `cuMemcpyHtoDAsync_v2` transfer.
+/// `extra_input`, `sbt_offset`) so the entire scene uploads in one `cuMemcpyHtoDAsync_v2` transfer.
 ///
-/// Any compound referenced by `scene_anim`'s [`csg_scene::CompoundPrimTrack`]s stays on a single
-/// conservative compound-AABB GAS (`SmoothSdf` when `HAS_SMOOTH_BOOL`, else `GeneralRpn`) so live
-/// animated operands inside pure-union compounds never clip against static per-primitive AABBs.
+/// Any compound (or repeat child) referenced by `scene_anim`'s [`csg_scene::CompoundPrimTrack`]s
+/// stays on a single conservative compound-AABB GAS (`SmoothSdf` when `HAS_SMOOTH_BOOL`, else
+/// `GeneralRpn`) so live animated operands never clip against static per-primitive/per-cell AABBs.
 fn pack_compound_batch_aabbs(
     lib: &CompiledLibrary,
     compounds: &[GpuCompound],
@@ -1277,7 +1611,7 @@ fn pack_compound_batch_aabbs(
     let mut entries = Vec::with_capacity(compounds.len());
     for (local_idx, comp) in compounds.iter().enumerate() {
         let cid = compound_base.saturating_add(local_idx as u32);
-        let plan = if scene_anim.is_some_and(|a| a.has_prim_track(cid)) {
+        let plan = if compound_has_prim_track(lib, comp, cid, scene_anim) {
             if (comp.flags & compound_flags::HAS_SMOOTH_BOOL) != 0 {
                 CompoundGasPlan::SmoothSdf
             } else {
@@ -1288,7 +1622,7 @@ fn pack_compound_batch_aabbs(
         };
         let sbt_offset = plan.sbt_offset();
         let aabb_offset = out_aabbs.len();
-        let (aabb_count, primitive_offset) = match plan {
+        let (aabb_count, primitive_offset, extra_input) = match plan {
             CompoundGasPlan::MultiAabbUnion { first_prim, count }
             | CompoundGasPlan::FirstHitUnion { first_prim, count } => {
                 let p0 = first_prim as usize;
@@ -1296,21 +1630,136 @@ fn pack_compound_batch_aabbs(
                 for prim in &lib.prims[p0..p0 + count] {
                     out_aabbs.push(sanitized_prim_aabb(prim));
                 }
-                (count, first_prim)
+                (count, first_prim, None)
+            }
+            CompoundGasPlan::StandaloneRepeatCells {
+                repeat_idx,
+                cell_count,
+            } => {
+                if let Some(info) = repeat_geom_info(lib, repeat_idx) {
+                    info.push_cell_aabbs(out_aabbs);
+                } else {
+                    out_aabbs.push(sanitized_compound_aabb(comp));
+                }
+                (
+                    cell_count,
+                    CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT,
+                    None,
+                )
+            }
+            CompoundGasPlan::PureUnionWithRepeats {
+                first_prim,
+                prim_count,
+                repeat_mode,
+                repeat_aabb_count,
+            } => {
+                let op_start = comp.op_offset as usize;
+                let op_end = op_start.saturating_add(comp.op_count as usize);
+                let ops = lib.ops.get(op_start..op_end).unwrap_or(&[]);
+                let rep_prim_offset = match repeat_mode {
+                    RepeatAabbMode::PerCell => CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT,
+                    RepeatAabbMode::PerRepeat { first_repeat } => {
+                        CSG_LEAF_EXT_BIT | first_repeat
+                    }
+                };
+                if prim_count > 0 {
+                    let p0 = first_prim as usize;
+                    out_aabbs.reserve(prim_count + repeat_aabb_count);
+                    for prim in &lib.prims[p0..p0 + prim_count] {
+                        out_aabbs.push(sanitized_prim_aabb(prim));
+                    }
+                    let rep_aabb_offset = out_aabbs.len();
+                    for op in ops {
+                        if op.opcode == opcode::FINITE_REPEAT
+                            && let Some(info) = repeat_geom_info(lib, op.arg0)
+                        {
+                            match repeat_mode {
+                                RepeatAabbMode::PerCell => info.push_cell_aabbs(out_aabbs),
+                                RepeatAabbMode::PerRepeat { .. } => {
+                                    out_aabbs.push(info.overall_aabb())
+                                }
+                            }
+                        }
+                    }
+                    let emitted_rep = out_aabbs.len() - rep_aabb_offset;
+                    (
+                        prim_count,
+                        first_prim,
+                        Some(BatchedGasInput {
+                            aabb_offset: rep_aabb_offset,
+                            aabb_count: emitted_rep,
+                            primitive_offset: rep_prim_offset,
+                        }),
+                    )
+                } else {
+                    out_aabbs.reserve(repeat_aabb_count);
+                    for op in ops {
+                        if op.opcode == opcode::FINITE_REPEAT
+                            && let Some(info) = repeat_geom_info(lib, op.arg0)
+                        {
+                            match repeat_mode {
+                                RepeatAabbMode::PerCell => info.push_cell_aabbs(out_aabbs),
+                                RepeatAabbMode::PerRepeat { .. } => {
+                                    out_aabbs.push(info.overall_aabb())
+                                }
+                            }
+                        }
+                    }
+                    let emitted = out_aabbs.len() - aabb_offset;
+                    (emitted, rep_prim_offset, None)
+                }
+            }
+            CompoundGasPlan::FirstHitUnionWithRepeats {
+                repeat_mode,
+                total_aabb_count,
+            } => {
+                let op_start = comp.op_offset as usize;
+                let op_end = op_start.saturating_add(comp.op_count as usize);
+                let ops = lib.ops.get(op_start..op_end).unwrap_or(&[]);
+                out_aabbs.reserve(total_aabb_count);
+                for op in ops {
+                    match op.opcode {
+                        opcode::PUSH_PRIM => {
+                            if let Some(prim) = lib.prims.get(op.arg0 as usize) {
+                                out_aabbs.push(sanitized_prim_aabb(prim));
+                            }
+                        }
+                        opcode::FINITE_REPEAT => {
+                            if let Some(info) = repeat_geom_info(lib, op.arg0) {
+                                match repeat_mode {
+                                    RepeatAabbMode::PerCell => {
+                                        info.push_cell_aabbs(out_aabbs)
+                                    }
+                                    RepeatAabbMode::PerRepeat { .. } => {
+                                        out_aabbs.push(info.overall_aabb())
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let emitted = out_aabbs.len() - aabb_offset;
+                let prim_off = match repeat_mode {
+                    RepeatAabbMode::PerCell => CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT,
+                    RepeatAabbMode::PerRepeat { .. } => CSG_LEAF_EXT_BIT,
+                };
+                (emitted, prim_off, None)
             }
             CompoundGasPlan::SinglePrim { prim_idx } => {
                 out_aabbs.push(sanitized_compound_aabb(comp));
-                (1, prim_idx)
+                (1, prim_idx, None)
             }
             CompoundGasPlan::SmoothSdf | CompoundGasPlan::GeneralRpn => {
                 out_aabbs.push(sanitized_compound_aabb(comp));
-                (1, 0)
+                (1, 0, None)
             }
         };
         entries.push(BatchedGasEntry {
             aabb_offset,
             aabb_count,
             primitive_offset,
+            extra_input,
             sbt_offset,
         });
     }
@@ -1396,10 +1845,15 @@ fn build_compound_gases_batched(
 
     let build_opts = csg_gas_build_opts();
     let total_gases = entries.len() as u32;
-    let aabb_stride = std::mem::size_of::<Aabb>();
-    for (idx, entry) in entries.iter().enumerate() {
-        let count = entry.aabb_count;
-        let dst_buf: &DeviceBuffer<Aabb> = match staging.pool.entry(count) {
+    fn copy_slice<'a>(
+        pool: &'a mut HashMap<usize, DeviceBuffer<Aabb>>,
+        stream: &Stream,
+        batch_ptr: u64,
+        aabb_offset: usize,
+        count: usize,
+    ) -> Result<&'a DeviceBuffer<Aabb>, String> {
+        let aabb_stride = std::mem::size_of::<Aabb>();
+        let dst_buf: &'a DeviceBuffer<Aabb> = match pool.entry(count) {
             std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(DeviceBuffer::<Aabb>::zeroed(stream, count).map_err(|e| {
@@ -1407,8 +1861,7 @@ fn build_compound_gases_batched(
                 })?)
             }
         };
-        let byte_off = entry
-            .aabb_offset
+        let byte_off = aabb_offset
             .checked_mul(aabb_stride)
             .ok_or_else(|| "CSG batched AABB byte offset overflow".to_string())?;
         let copy_bytes = count
@@ -1433,15 +1886,43 @@ fn build_compound_gases_batched(
                 "CSG batched AABB D2D slice copy ({count} prims) failed ({d2d:?})"
             ));
         }
-
-        let input = CustomPrimitives {
+        Ok(dst_buf)
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        let count = entry.aabb_count;
+        let dst_buf = copy_slice(&mut staging.pool, stream, batch_ptr, entry.aabb_offset, count)?;
+        let input0 = CustomPrimitives {
             aabbs: Keys::One(dst_buf),
             flags: &[GeometryFlags::DISABLE_ANYHIT],
             sbt_offsets: None,
             primitive_offset: entry.primitive_offset,
         };
-        let gas = Accel::custom(optix_ctx, stream, scratch, &[input], build_opts)
-            .map_err(|e| format!("CSG compound GAS build (#{idx}, {count} prims) failed: {e}"))?;
+        let gas = if let Some(extra) = entry.extra_input {
+            let extra_buf = copy_slice(
+                &mut staging.repeat_pool,
+                stream,
+                batch_ptr,
+                extra.aabb_offset,
+                extra.aabb_count,
+            )?;
+            let input1 = CustomPrimitives {
+                aabbs: Keys::One(extra_buf),
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                sbt_offsets: None,
+                primitive_offset: extra.primitive_offset,
+            };
+            Accel::custom(optix_ctx, stream, scratch, &[input0, input1], build_opts).map_err(
+                |e| {
+                    format!(
+                        "CSG compound GAS build (#{idx}, {count}+{} prims) failed: {e}",
+                        extra.aabb_count
+                    )
+                },
+            )?
+        } else {
+            Accel::custom(optix_ctx, stream, scratch, &[input0], build_opts)
+                .map_err(|e| format!("CSG compound GAS build (#{idx}, {count} prims) failed: {e}"))?
+        };
         gases.push(gas);
         sbt_offsets.push(entry.sbt_offset);
         on_built((idx + 1) as u32, total_gases);
@@ -1701,6 +2182,7 @@ impl CsgGpuHost {
                 host: Vec::with_capacity(512),
                 batch_device: None,
                 pool: HashMap::new(),
+                repeat_pool: HashMap::new(),
             },
             materials_buf: GrowDeviceBuffer::default(),
             instances_buf: GrowDeviceBuffer::default(),
@@ -6384,5 +6866,202 @@ mod tests {
         assert_eq!(cleared.last_source, SceneLoadSource::None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finite_repeat_union_and_standalone_compounds_promote_to_multi_aabb_bvh() {
+        use csg_core::{CsgNode, MaterialId, OptimizeConfig, semantic};
+        use csg_scene::scene_anim::{CompoundPrimTrack, PrimMotionKind, SceneAnim};
+
+        let mat = MaterialId(1);
+        let sem = semantic::BUILDING;
+        let opt = OptimizeConfig::default();
+
+        // A) PURE_UNION with 2 disjoint bare prims + 1x4x1 disjoint FINITE_REPEAT (4 cells).
+        let mut lib_pure = CompiledLibrary::new();
+        let pure_node = CsgNode::box3([0.5, 0.5, 0.5], mat, sem)
+            .translated(-8.0, 0.0, 0.0)
+            .union(CsgNode::box3([0.5, 0.5, 0.5], mat, sem).translated(8.0, 0.0, 0.0))
+            .union(
+                CsgNode::box3([0.4, 0.4, 0.4], mat, sem)
+                    .repeat([2.0, 2.0, 2.0], [1, 4, 1]),
+            );
+        let pure_cid = lib_pure
+            .compile_single(&pure_node, opt, 0)
+            .expect("pure union with repeat compiles");
+        let pure_comp = &lib_pure.compounds[pure_cid.0 as usize];
+        assert_ne!(pure_comp.flags & compound_flags::PURE_UNION, 0);
+        let pure_plan = compound_gas_plan(&lib_pure, pure_comp);
+        assert!(
+            matches!(
+                pure_plan,
+                CompoundGasPlan::PureUnionWithRepeats {
+                    prim_count: 2,
+                    repeat_mode: RepeatAabbMode::PerCell,
+                    repeat_aabb_count: 4,
+                    ..
+                }
+            ),
+            "expected PureUnionWithRepeats(PerCell, 2 prims + 4 cells), got {pure_plan:?}"
+        );
+        assert_eq!(pure_plan.sbt_offset(), CSG_SBT_PRIM_OFFSET);
+
+        let mut aabbs = Vec::new();
+        let pure_entries = pack_compound_batch_aabbs(
+            &lib_pure,
+            std::slice::from_ref(pure_comp),
+            pure_cid.0,
+            None,
+            &mut aabbs,
+        );
+        assert_eq!(pure_entries.len(), 1);
+        assert_eq!(pure_entries[0].sbt_offset, CSG_SBT_PRIM_OFFSET);
+        assert_eq!(pure_entries[0].aabb_count, 2);
+        let extra = pure_entries[0]
+            .extra_input
+            .expect("2-input GAS must emit repeat input on SBT 12");
+        assert_eq!(extra.aabb_count, 4);
+        assert_eq!(extra.primitive_offset, CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT);
+        assert_eq!(aabbs.len(), 6);
+
+        // B) FIRST_HIT_UNION with overlapping prim + 1x4x1 FINITE_REPEAT -> 1-input SBT 12 GAS.
+        let mut lib_fhu = CompiledLibrary::new();
+        let fhu_node = CsgNode::box3([1.0, 4.0, 1.0], mat, sem).union(
+            CsgNode::box3([0.4, 0.4, 0.4], mat, sem).repeat([2.0, 2.0, 2.0], [1, 4, 1]),
+        );
+        let fhu_cid = lib_fhu
+            .compile_single(&fhu_node, opt, 0)
+            .expect("first-hit union with repeat compiles");
+        let fhu_comp = &lib_fhu.compounds[fhu_cid.0 as usize];
+        assert_ne!(fhu_comp.flags & compound_flags::FIRST_HIT_UNION, 0);
+        let fhu_plan = compound_gas_plan(&lib_fhu, fhu_comp);
+        assert_eq!(
+            fhu_plan,
+            CompoundGasPlan::FirstHitUnionWithRepeats {
+                repeat_mode: RepeatAabbMode::PerCell,
+                total_aabb_count: 5,
+            }
+        );
+        assert_eq!(fhu_plan.sbt_offset(), CSG_SBT_UNION_OFFSET);
+        let fhu_entries = pack_compound_batch_aabbs(
+            &lib_fhu,
+            std::slice::from_ref(fhu_comp),
+            fhu_cid.0,
+            None,
+            &mut aabbs,
+        );
+        assert_eq!(fhu_entries[0].aabb_count, 5);
+        assert_eq!(
+            fhu_entries[0].primitive_offset,
+            CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT
+        );
+        assert!(fhu_entries[0].extra_input.is_none());
+        assert_eq!(aabbs.len(), 5);
+
+        // C) Standalone 1x4x8 = 32-cell FINITE_REPEAT (city_bldg_win_8x4 pattern) -> SBT 12.
+        let mut lib_standalone = CompiledLibrary::new();
+        let win_cell = CsgNode::box3([0.1, 0.6, 0.5], mat, semantic::WINDOW)
+            .union(CsgNode::box3([0.12, 0.05, 0.55], mat, sem).translated(0.0, 0.62, 0.0));
+        let standalone_node = win_cell.repeat([1.0, 3.0, 2.5], [1, 4, 8]);
+        let standalone_cid = lib_standalone
+            .compile_single(&standalone_node, opt, 0)
+            .expect("standalone repeat compiles");
+        let standalone_comp = &lib_standalone.compounds[standalone_cid.0 as usize];
+        let standalone_plan = compound_gas_plan(&lib_standalone, standalone_comp);
+        assert!(
+            matches!(
+                standalone_plan,
+                CompoundGasPlan::StandaloneRepeatCells { cell_count: 32, .. }
+            ),
+            "expected StandaloneRepeatCells(32), got {standalone_plan:?}"
+        );
+        assert_eq!(standalone_plan.sbt_offset(), CSG_SBT_UNION_OFFSET);
+        let standalone_entries = pack_compound_batch_aabbs(
+            &lib_standalone,
+            std::slice::from_ref(standalone_comp),
+            standalone_cid.0,
+            None,
+            &mut aabbs,
+        );
+        assert_eq!(standalone_entries[0].aabb_count, 32);
+        assert_eq!(
+            standalone_entries[0].primitive_offset,
+            CSG_LEAF_EXT_BIT | CSG_LEAF_PER_CELL_BIT
+        );
+        assert_eq!(aabbs.len(), 32);
+
+        // D) > 256-cell FINITE_REPEAT inside PURE_UNION falls back to PerRepeat (still off RPN).
+        let mut lib_big = CompiledLibrary::new();
+        let big_node = CsgNode::box3([0.5, 0.5, 0.5], mat, sem)
+            .translated(0.0, 0.0, 20.0)
+            .union(CsgNode::box3([0.2, 0.2, 0.2], mat, sem).repeat([1.0, 1.0, 1.0], [20, 15, 1]));
+        let big_cid = lib_big
+            .compile_single(&big_node, opt, 0)
+            .expect("large repeat union compiles");
+        let big_comp = &lib_big.compounds[big_cid.0 as usize];
+        let big_plan = compound_gas_plan(&lib_big, big_comp);
+        assert!(
+            matches!(
+                big_plan,
+                CompoundGasPlan::PureUnionWithRepeats {
+                    prim_count: 1,
+                    repeat_mode: RepeatAabbMode::PerRepeat { .. },
+                    repeat_aabb_count: 1,
+                    ..
+                }
+            ),
+            "expected PerRepeat fallback for 300-cell repeat, got {big_plan:?}"
+        );
+        let big_entries = pack_compound_batch_aabbs(
+            &lib_big,
+            std::slice::from_ref(big_comp),
+            big_cid.0,
+            None,
+            &mut aabbs,
+        );
+        let big_extra = big_entries[0].extra_input.expect("extra repeat input");
+        assert_eq!(big_extra.aabb_count, 1);
+        assert_ne!(big_extra.primitive_offset & CSG_LEAF_EXT_BIT, 0);
+        assert_eq!(big_extra.primitive_offset & CSG_LEAF_PER_CELL_BIT, 0);
+
+        // E) SUBTRACT with FINITE_REPEAT (r2_finite_repeat pattern) stays GeneralRpn (SBT 8).
+        let mut lib_sub = CompiledLibrary::new();
+        let sub_node = CsgNode::box3([5.0, 5.0, 5.0], mat, sem)
+            .subtract(CsgNode::box3([0.4, 0.4, 0.4], mat, sem).repeat([2.0, 2.0, 2.0], [3, 3, 1]));
+        let sub_cid = lib_sub
+            .compile_single(&sub_node, opt, 0)
+            .expect("subtract repeat compiles");
+        let sub_comp = &lib_sub.compounds[sub_cid.0 as usize];
+        assert_eq!(compound_gas_plan(&lib_sub, sub_comp), CompoundGasPlan::GeneralRpn);
+        assert_eq!(CompoundGasPlan::GeneralRpn.sbt_offset(), CSG_SBT_OFFSET);
+
+        // F) SceneAnim prim track on either union compound or repeat child forces GeneralRpn.
+        let rep_child_cid = lib_pure.repeats[0].child_compound;
+        for animated_cid in [pure_cid.0, rep_child_cid] {
+            let anim = SceneAnim {
+                instance_spins: Vec::new(),
+                prim_tracks: vec![CompoundPrimTrack {
+                    compound_id: animated_cid,
+                    prim_indices: vec![0],
+                    rest_inv_xforms: vec![Mat3x4::IDENTITY.0],
+                    pivot_local: [0.0; 3],
+                    motion: PrimMotionKind::Oscillate {
+                        delta_local: [0.0, 1.0, 0.0],
+                        speed_rad_s: 1.0,
+                        phase_rad: 0.0,
+                    },
+                }],
+            };
+            let anim_entries = pack_compound_batch_aabbs(
+                &lib_pure,
+                std::slice::from_ref(pure_comp),
+                pure_cid.0,
+                Some(&anim),
+                &mut aabbs,
+            );
+            assert_eq!(anim_entries[0].sbt_offset, CSG_SBT_OFFSET);
+            assert_eq!(anim_entries[0].aabb_count, 1);
+            assert!(anim_entries[0].extra_input.is_none());
+        }
     }
 }

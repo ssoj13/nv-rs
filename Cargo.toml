@@ -28,8 +28,8 @@ exr-core = { git = "ssh://git@github.com/ssoj13/exr-rs.git", branch = "main" }
 exv-format = { git = "ssh://git@github.com/ssoj13/exr-rs.git", branch = "main" }
 exv-codec = { git = "ssh://git@github.com/ssoj13/exr-rs.git", branch = "main" }
 exv-video = { git = "ssh://git@github.com/ssoj13/exr-rs.git", branch = "main" }
-flight-navigator = { git = "ssh://git@github.com/ssoj13/flight-navigator-rs.git", branch = "main" }
-fnav-csg = { git = "ssh://git@github.com/ssoj13/flight-navigator-rs.git", branch = "main" }
+flight-navigator = { git = "ssh://git@github.com/ssoj13/fnav-rs.git", branch = "main" }
+fnav-csg = { git = "ssh://git@github.com/ssoj13/fnav-rs.git", branch = "main" }
 imath-rs = { git = "ssh://git@github.com/ssoj13/exr-rs.git", branch = "main" }
 vcv-rs = { version = "0.1.2", default-features = false, features = ["cuda", "optix", "nvsdk"] }
 bindgen = "0.72"

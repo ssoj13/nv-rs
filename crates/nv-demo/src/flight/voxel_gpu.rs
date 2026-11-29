@@ -43,6 +43,98 @@ const BLOCK_SIZE: u32 = 128;
 /// Target NVRTC virtual architecture shared across `nv-demo` compute kernels.
 const NVRTC_ARCH: &str = "compute_75";
 
+/// Upper bound (128 MiB) on per-strip GPU scratch memory (`raw_spans + raw_counts + coord_buf +
+/// out_spans + out_counts`) during Z-strip voxel baking so large city worlds never spike VRAM.
+const MAX_STRIP_SCRATCH_BYTES: usize = 128 * 1024 * 1024;
+/// Minimum strip scratch budget (8 MiB) used when free VRAM is tight so at least one row runs.
+const MIN_STRIP_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Granularity (1 MiB) for large buffer growth so multi-megabyte buffers never double in size.
+const LARGE_GROW_ALIGN_BYTES: usize = 1024 * 1024;
+
+/// Computes a bounded allocation size for `GrowVoxelBuf`: powers of two below 1 MiB, then 1 MiB
+/// alignment so multi-megabyte allocations never double (preventing 4.1 GiB -> 8 GiB OOM spikes).
+#[inline]
+fn grow_alloc_bytes(bytes: usize) -> usize {
+    if bytes < LARGE_GROW_ALIGN_BYTES {
+        bytes.max(256).next_power_of_two()
+    } else {
+        bytes
+            .checked_add(LARGE_GROW_ALIGN_BYTES - 1)
+            .map_or(bytes, |n| n & !(LARGE_GROW_ALIGN_BYTES - 1))
+    }
+}
+
+/// Computes the per-column VRAM footprint of all five strip scratch buffers
+/// (`raw_spans`, `raw_counts`, `coord_buf`, `out_spans`, `out_counts`).
+fn strip_scratch_bytes_per_col(raw_cap: usize, out_cap: usize) -> Result<usize, String> {
+    let raw_span_b = checked_bytes::<ColumnSpanPod>(raw_cap, "raw_spans/col")?;
+    let coord_elems = raw_cap
+        .checked_mul(2)
+        .ok_or_else(|| "GPU voxel bake coord_buf/col overflow".to_string())?;
+    let coord_b = checked_bytes::<f32>(coord_elems, "coord_buf/col")?;
+    let out_span_b = checked_bytes::<ColumnSpanPod>(out_cap, "out_spans/col")?;
+    let counts_b = checked_bytes::<u32>(2, "counts/col")?;
+    raw_span_b
+        .checked_add(coord_b)
+        .and_then(|v| v.checked_add(out_span_b))
+        .and_then(|v| v.checked_add(counts_b))
+        .ok_or_else(|| "GPU voxel bake per-column scratch byte size overflow".to_string())
+}
+
+/// Chooses the number of Z-rows (`1..=nz`) baked per GPU strip so the five per-column scratch
+/// buffers fit inside `budget_bytes` (`<= min(free_vram / 8, 128 MiB)`).
+#[inline]
+fn compute_strip_nz(nx: usize, nz: usize, bytes_per_col: usize, budget_bytes: usize) -> usize {
+    if nx == 0 || nz == 0 || bytes_per_col == 0 {
+        return 1;
+    }
+    let max_cols = (budget_bytes / bytes_per_col).max(nx);
+    (max_cols / nx).clamp(1, nz)
+}
+
+/// Queries live free CUDA device memory on the currently bound context and derives a safe scratch
+/// budget (`min(free / 8, 128 MiB)`, floored at `8 MiB`).
+fn query_strip_scratch_budget_bytes() -> Result<usize, String> {
+    let mut free: usize = 0;
+    let mut total: usize = 0;
+    // SAFETY: caller bound `self.cuda` to the current thread; `free` and `total` are valid out-ptrs.
+    let rc = unsafe { cu::cuMemGetInfo_v2(&raw mut free, &raw mut total) };
+    if rc != cu::cudaError_enum_CUDA_SUCCESS {
+        return Err(format!("cuMemGetInfo_v2 failed ({rc:?})"));
+    }
+    Ok((free / 8).clamp(MIN_STRIP_SCRATCH_BYTES, MAX_STRIP_SCRATCH_BYTES))
+}
+
+/// Appends one unpacked Z-strip's `(strip_offsets, strip_spans)` into the full-volume CSR buffers
+/// `(all_offsets, all_spans)`, rebasing offsets by the current total span count.
+fn append_unpacked_strip(
+    all_offsets: &mut Vec<u32>,
+    all_spans: &mut Vec<csg_scene::voxel_volume::ColumnSpan>,
+    strip_offsets: &[u32],
+    strip_spans: Vec<csg_scene::voxel_volume::ColumnSpan>,
+) -> Result<(), String> {
+    if strip_offsets.is_empty() {
+        return Ok(());
+    }
+    let base = u32::try_from(all_spans.len()).map_err(|_| {
+        format!(
+            "GPU voxel bake total span count {} overflows u32",
+            all_spans.len()
+        )
+    })?;
+    if all_offsets.is_empty() {
+        all_offsets.push(0);
+    }
+    for &off in &strip_offsets[1..] {
+        let rebased = base.checked_add(off).ok_or_else(|| {
+            format!("GPU voxel bake column offset overflow (base={base}, strip_off={off})")
+        })?;
+        all_offsets.push(rebased);
+    }
+    all_spans.extend(strip_spans);
+    Ok(())
+}
+
 /// Persistent grow-only VRAM buffer for [`GpuVoxelBaker`], eliminating per-bake `cuMemAllocAsync`
 /// / `cuMemFreeAsync` churn across repeated Flight Lab voxel bakes.
 #[derive(Default)]
@@ -52,8 +144,8 @@ struct GrowVoxelBuf {
 }
 
 impl GrowVoxelBuf {
-    /// Ensures at least `bytes` (`>= 1`) of device memory are allocated (growing in power-of-two
-    /// steps) and returns the non-null device pointer.
+    /// Ensures at least `bytes` (`>= 1`) of device memory are allocated (dropping the prior buffer
+    /// first on growth so peak VRAM never doubles) and returns the non-null device pointer.
     fn ensure_uninit(
         &mut self,
         stream: &Arc<Stream>,
@@ -66,7 +158,11 @@ impl GrowVoxelBuf {
             ));
         }
         if bytes > self.cap_bytes || self.buf.is_none() {
-            let alloc_bytes = bytes.max(256).next_power_of_two();
+            let alloc_bytes = grow_alloc_bytes(bytes);
+            // Release old allocation first so reallocation does not transiently double VRAM use;
+            // callers synchronize `stream` at the end of every bake/strip before growing.
+            self.buf = None;
+            self.cap_bytes = 0;
             // SAFETY: every byte read by kernels or host readbacks from this buffer is written
             // first on `stream` via `cuMemcpyHtoDAsync_v2`, `cuMemsetD8Async`, or kernel outputs,
             // and `bake_voxel_volume` / `Drop` synchronize `stream` before reallocation or drop.
@@ -315,6 +411,21 @@ impl GpuVoxelBaker {
         self.cuda
             .bind_to_thread()
             .map_err(|e| format!("CUDA bind_to_thread failed before voxel bake: {e}"))?;
+        let budget = query_strip_scratch_budget_bytes()?;
+        self.bake_voxel_volume_with_budget(world, cfg, budget)
+    }
+
+    /// Internal entry point for [`Self::bake_voxel_volume`] parameterized by `scratch_budget_bytes`
+    /// so tests can force multi-strip baking on small synthetic scenes and verify bit-identity.
+    fn bake_voxel_volume_with_budget(
+        &mut self,
+        world: &WorldScene,
+        cfg: &VoxelVolumeConfig,
+        scratch_budget_bytes: usize,
+    ) -> Result<VoxelVolume, String> {
+        self.cuda
+            .bind_to_thread()
+            .map_err(|e| format!("CUDA bind_to_thread failed before voxel bake: {e}"))?;
 
         let input = VoxelBakeInput::from_world(world, cfg);
         let nx = input.grid.col_nx as usize;
@@ -325,8 +436,6 @@ impl GpuVoxelBaker {
         if total_cols == 0 || !input.bounds.is_finite() || input.bounds.is_empty() {
             return Err("GPU voxel bake received empty world bounds or zero columns".to_string());
         }
-        let total_cols_u32 = u32::try_from(total_cols)
-            .map_err(|_| format!("GPU voxel bake column count {total_cols} overflows u32"))?;
 
         let raw_cap = input.grid.raw_cap as usize;
         let out_cap = input.grid.out_cap as usize;
@@ -344,11 +453,7 @@ impl GpuVoxelBaker {
             )
         })?;
 
-        let grid_slice = [input.grid];
-        let mut p_grid = self
-            .buffers
-            .grid
-            .upload_or_dummy(&self.stream, "grid", &grid_slice)?;
+        // Upload static world tables once; only the 64 B `VoxelBakeGridPod` updates per Z-strip.
         let mut p_items = self
             .buffers
             .items
@@ -385,52 +490,61 @@ impl GpuVoxelBaker {
             .buffers
             .aux
             .upload_or_dummy(&self.stream, "aux_planes", &lib.aux_planes)?;
-        let mut p_guards =
-            self.buffers
-                .guards
-                .upload_or_dummy(&self.stream, "guard_aabbs", &lib.guard_aabbs)?;
-        let mut p_repeats =
-            self.buffers
-                .repeats
-                .upload_or_dummy(&self.stream, "repeats", &lib.repeats)?;
+        let mut p_guards = self
+            .buffers
+            .guards
+            .upload_or_dummy(&self.stream, "guard_aabbs", &lib.guard_aabbs)?;
+        let mut p_repeats = self
+            .buffers
+            .repeats
+            .upload_or_dummy(&self.stream, "repeats", &lib.repeats)?;
 
-        let raw_spans_elems = total_cols
+        // Partition `0..nz` into Z-strips sized to fit `scratch_budget_bytes` so large city scenes
+        // (e.g. Marina del Rey) stay well within GPU VRAM instead of allocating multi-GiB scratch.
+        let bytes_per_col = strip_scratch_bytes_per_col(raw_cap, out_cap)?;
+        let strip_nz = compute_strip_nz(nx, nz, bytes_per_col, scratch_budget_bytes);
+        let max_strip_cols = nx.checked_mul(strip_nz).ok_or_else(|| {
+            format!("GPU voxel bake strip column count overflow ({nx} x {strip_nz})")
+        })?;
+        let max_raw_spans_elems = max_strip_cols
             .checked_mul(raw_cap)
             .ok_or_else(|| "GPU voxel bake raw_spans element count overflow".to_string())?;
-        let coord_elems = raw_spans_elems
+        let max_coord_elems = max_raw_spans_elems
             .checked_mul(2)
             .ok_or_else(|| "GPU voxel bake coord_buf element count overflow".to_string())?;
-        let out_spans_elems = total_cols
+        let max_out_spans_elems = max_strip_cols
             .checked_mul(out_cap)
             .ok_or_else(|| "GPU voxel bake out_spans element count overflow".to_string())?;
 
-        let raw_spans_bytes = checked_bytes::<ColumnSpanPod>(raw_spans_elems, "raw_spans")?;
-        let raw_counts_bytes = checked_bytes::<u32>(total_cols, "raw_counts")?;
-        let coord_bytes = checked_bytes::<f32>(coord_elems, "coord_buf")?;
-        let out_spans_bytes = checked_bytes::<ColumnSpanPod>(out_spans_elems, "out_spans")?;
-        let out_counts_bytes = checked_bytes::<u32>(total_cols, "out_counts")?;
+        let max_raw_spans_bytes =
+            checked_bytes::<ColumnSpanPod>(max_raw_spans_elems, "raw_spans")?;
+        let max_raw_counts_bytes = checked_bytes::<u32>(max_strip_cols, "raw_counts")?;
+        let max_coord_bytes = checked_bytes::<f32>(max_coord_elems, "coord_buf")?;
+        let max_out_spans_bytes =
+            checked_bytes::<ColumnSpanPod>(max_out_spans_elems, "out_spans")?;
+        let max_out_counts_bytes = checked_bytes::<u32>(max_strip_cols, "out_counts")?;
         let u32_bytes = std::mem::size_of::<u32>();
 
         let mut p_raw_spans =
             self.buffers
                 .raw_spans
-                .ensure_uninit(&self.stream, "raw_spans", raw_spans_bytes)?;
+                .ensure_uninit(&self.stream, "raw_spans", max_raw_spans_bytes)?;
         let mut p_raw_counts =
             self.buffers
                 .raw_counts
-                .ensure_uninit(&self.stream, "raw_counts", raw_counts_bytes)?;
+                .ensure_uninit(&self.stream, "raw_counts", max_raw_counts_bytes)?;
         let mut p_coords =
             self.buffers
                 .coords
-                .ensure_uninit(&self.stream, "coord_buf", coord_bytes)?;
+                .ensure_uninit(&self.stream, "coord_buf", max_coord_bytes)?;
         let mut p_out_spans =
             self.buffers
                 .out_spans
-                .ensure_uninit(&self.stream, "out_spans", out_spans_bytes)?;
+                .ensure_uninit(&self.stream, "out_spans", max_out_spans_bytes)?;
         let mut p_out_counts =
             self.buffers
                 .out_counts
-                .ensure_uninit(&self.stream, "out_counts", out_counts_bytes)?;
+                .ensure_uninit(&self.stream, "out_counts", max_out_counts_bytes)?;
         let mut p_raw_overflow = self.buffers.raw_overflow.ensure_uninit(
             &self.stream,
             "overflow_count",
@@ -442,140 +556,177 @@ impl GpuVoxelBaker {
             u32_bytes,
         )?;
 
-        self.buffers
-            .raw_counts
-            .memset_zero_async(&self.stream, "raw_counts", raw_counts_bytes)?;
-        self.buffers
-            .out_counts
-            .memset_zero_async(&self.stream, "out_counts", out_counts_bytes)?;
-        self.buffers
-            .raw_overflow
-            .memset_zero_async(&self.stream, "overflow_count", u32_bytes)?;
-        self.buffers.out_overflow.memset_zero_async(
-            &self.stream,
-            "out_overflow_count",
-            u32_bytes,
-        )?;
+        let mut all_col_offsets = Vec::with_capacity(total_cols + 1);
+        all_col_offsets.push(0u32);
+        let mut all_spans = Vec::new();
 
-        let blocks = total_cols_u32.div_ceil(BLOCK_SIZE);
+        for z0 in (0..nz).step_by(strip_nz) {
+            let cur_nz = (nz - z0).min(strip_nz);
+            let cur_cols = nx * cur_nz;
+            let cur_cols_u32 = u32::try_from(cur_cols).map_err(|_| {
+                format!("GPU voxel bake strip column count {cur_cols} overflows u32")
+            })?;
+            let cur_counts_bytes = checked_bytes::<u32>(cur_cols, "strip_counts")?;
+            let cur_out_spans_elems = cur_cols * out_cap;
 
-        let mut trace_args: [*mut c_void; 15] = [
-            (&raw mut p_grid).cast(),
-            (&raw mut p_items).cast(),
-            (&raw mut p_unbounded).cast(),
-            (&raw mut p_tile_starts).cast(),
-            (&raw mut p_tile_items).cast(),
-            (&raw mut p_compounds).cast(),
-            (&raw mut p_ops).cast(),
-            (&raw mut p_prims).cast(),
-            (&raw mut p_aux).cast(),
-            (&raw mut p_guards).cast(),
-            (&raw mut p_repeats).cast(),
-            (&raw mut compound_count).cast(),
-            (&raw mut p_raw_spans).cast(),
-            (&raw mut p_raw_counts).cast(),
-            (&raw mut p_raw_overflow).cast(),
-        ];
+            // Shift only `col_origin_z` and `col_nz`; `tile_origin_z` stays at the full-world tile
+            // grid origin so every column looks up the exact same spatial tile as a single launch.
+            let mut strip_grid = input.grid;
+            strip_grid.col_origin_z =
+                input.grid.col_origin_z + (z0 as f32) * input.grid.col_step_m;
+            strip_grid.col_nz = cur_nz as u32;
+            let grid_slice = [strip_grid];
+            let mut p_grid = self
+                .buffers
+                .grid
+                .upload_or_dummy(&self.stream, "grid", &grid_slice)?;
 
-        // SAFETY: `self.trace_fn` is `voxel_bake_trace_columns` from `voxel_bake.cuh`, which
-        // accepts these exact 15 parameters (11 read-only device pointers, `uint32_t
-        // compound_count`, and 3 writable device pointers). Every pointer targets a live,
-        // non-null, appropriately sized device allocation on `self.stream`, `trace_args` points
-        // into live stack variables for the call duration, and `self.stream` is synchronized
-        // before any buffer drops.
-        let rc_trace = unsafe {
-            cu::cuLaunchKernel(
-                self.trace_fn,
-                blocks,
-                1,
-                1,
-                BLOCK_SIZE,
-                1,
-                1,
-                0,
-                self.stream.cu_stream(),
-                trace_args.as_mut_ptr(),
-                std::ptr::null_mut(),
+            self.buffers
+                .raw_counts
+                .memset_zero_async(&self.stream, "raw_counts", cur_counts_bytes)?;
+            self.buffers
+                .out_counts
+                .memset_zero_async(&self.stream, "out_counts", cur_counts_bytes)?;
+            self.buffers
+                .raw_overflow
+                .memset_zero_async(&self.stream, "overflow_count", u32_bytes)?;
+            self.buffers.out_overflow.memset_zero_async(
+                &self.stream,
+                "out_overflow_count",
+                u32_bytes,
+            )?;
+
+            let blocks = cur_cols_u32.div_ceil(BLOCK_SIZE);
+
+            let mut trace_args: [*mut c_void; 15] = [
+                (&raw mut p_grid).cast(),
+                (&raw mut p_items).cast(),
+                (&raw mut p_unbounded).cast(),
+                (&raw mut p_tile_starts).cast(),
+                (&raw mut p_tile_items).cast(),
+                (&raw mut p_compounds).cast(),
+                (&raw mut p_ops).cast(),
+                (&raw mut p_prims).cast(),
+                (&raw mut p_aux).cast(),
+                (&raw mut p_guards).cast(),
+                (&raw mut p_repeats).cast(),
+                (&raw mut compound_count).cast(),
+                (&raw mut p_raw_spans).cast(),
+                (&raw mut p_raw_counts).cast(),
+                (&raw mut p_raw_overflow).cast(),
+            ];
+
+            // SAFETY: `self.trace_fn` is `voxel_bake_trace_columns` from `voxel_bake.cuh`, which
+            // accepts these exact 15 parameters. Every pointer targets a live, non-null device
+            // buffer sized for `cur_cols <= max_strip_cols`, `trace_args` points into live stack
+            // variables for the call duration, and `self.stream` is synchronized before readback.
+            let rc_trace = unsafe {
+                cu::cuLaunchKernel(
+                    self.trace_fn,
+                    blocks,
+                    1,
+                    1,
+                    BLOCK_SIZE,
+                    1,
+                    1,
+                    0,
+                    self.stream.cu_stream(),
+                    trace_args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc_trace != cu::cudaError_enum_CUDA_SUCCESS {
+                sync_stream_on_error(&self.stream, "voxel_bake_trace_columns launch error");
+                return Err(format!(
+                    "cuLaunchKernel(voxel_bake_trace_columns) failed ({rc_trace:?})"
+                ));
+            }
+
+            let mut merge_args: [*mut c_void; 7] = [
+                (&raw mut p_grid).cast(),
+                (&raw mut p_raw_spans).cast(),
+                (&raw mut p_raw_counts).cast(),
+                (&raw mut p_coords).cast(),
+                (&raw mut p_out_spans).cast(),
+                (&raw mut p_out_counts).cast(),
+                (&raw mut p_out_overflow).cast(),
+            ];
+
+            // SAFETY: `self.merge_fn` is `voxel_bake_merge_columns` from `voxel_bake.cuh`, ordered
+            // strictly after `voxel_bake_trace_columns` on `self.stream`. Every buffer is live and
+            // sized for `cur_cols <= max_strip_cols`, and `self.stream` is synchronized below.
+            let rc_merge = unsafe {
+                cu::cuLaunchKernel(
+                    self.merge_fn,
+                    blocks,
+                    1,
+                    1,
+                    BLOCK_SIZE,
+                    1,
+                    1,
+                    0,
+                    self.stream.cu_stream(),
+                    merge_args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc_merge != cu::cudaError_enum_CUDA_SUCCESS {
+                sync_stream_on_error(&self.stream, "voxel_bake_merge_columns launch error");
+                return Err(format!(
+                    "cuLaunchKernel(voxel_bake_merge_columns) failed ({rc_merge:?})"
+                ));
+            }
+
+            self.stream
+                .synchronize()
+                .map_err(|e| format!("CUDA voxel bake stream synchronize failed: {e}"))?;
+
+            let raw_ovf = self.buffers.raw_overflow.download_u32("overflow_count")?;
+            let out_ovf = self
+                .buffers
+                .out_overflow
+                .download_u32("out_overflow_count")?;
+            if raw_ovf > 0 || out_ovf > 0 {
+                return Err(format!(
+                    "GPU voxel bake overflow (raw={raw_ovf}, merged={out_ovf})"
+                ));
+            }
+
+            self.buffers.out_spans.download_into(
+                "out_spans",
+                cur_out_spans_elems,
+                &mut self.buffers.host_out_spans,
+            )?;
+            self.buffers.out_counts.download_into(
+                "out_counts",
+                cur_cols,
+                &mut self.buffers.host_out_counts,
+            )?;
+
+            let (strip_offsets, strip_spans) = VoxelVolume::unpack_gpu_baked_columns(
+                &self.buffers.host_out_spans,
+                &self.buffers.host_out_counts,
+                out_cap,
             )
-        };
-        if rc_trace != cu::cudaError_enum_CUDA_SUCCESS {
-            sync_stream_on_error(&self.stream, "voxel_bake_trace_columns launch error");
-            return Err(format!(
-                "cuLaunchKernel(voxel_bake_trace_columns) failed ({rc_trace:?})"
-            ));
+            .map_err(|e| format!("GPU voxel bake column unpack failed: {e}"))?;
+            append_unpacked_strip(
+                &mut all_col_offsets,
+                &mut all_spans,
+                &strip_offsets,
+                strip_spans,
+            )?;
         }
 
-        let mut merge_args: [*mut c_void; 7] = [
-            (&raw mut p_grid).cast(),
-            (&raw mut p_raw_spans).cast(),
-            (&raw mut p_raw_counts).cast(),
-            (&raw mut p_coords).cast(),
-            (&raw mut p_out_spans).cast(),
-            (&raw mut p_out_counts).cast(),
-            (&raw mut p_out_overflow).cast(),
-        ];
-
-        // SAFETY: `self.merge_fn` is `voxel_bake_merge_columns` from `voxel_bake.cuh`, which
-        // accepts these exact 7 device-pointer parameters ordered strictly after
-        // `voxel_bake_trace_columns` on `self.stream`. Every buffer is live and sized to the
-        // capacities encoded in `input.grid`, and `self.stream` is synchronized before any buffer
-        // is read or dropped.
-        let rc_merge = unsafe {
-            cu::cuLaunchKernel(
-                self.merge_fn,
-                blocks,
-                1,
-                1,
-                BLOCK_SIZE,
-                1,
-                1,
-                0,
-                self.stream.cu_stream(),
-                merge_args.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc_merge != cu::cudaError_enum_CUDA_SUCCESS {
-            sync_stream_on_error(&self.stream, "voxel_bake_merge_columns launch error");
-            return Err(format!(
-                "cuLaunchKernel(voxel_bake_merge_columns) failed ({rc_merge:?})"
-            ));
-        }
-
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("CUDA voxel bake stream synchronize failed: {e}"))?;
-
-        let raw_ovf = self.buffers.raw_overflow.download_u32("overflow_count")?;
-        let out_ovf = self
-            .buffers
-            .out_overflow
-            .download_u32("out_overflow_count")?;
-        if raw_ovf > 0 || out_ovf > 0 {
-            return Err(format!(
-                "GPU voxel bake overflow (raw={raw_ovf}, merged={out_ovf})"
-            ));
-        }
-
-        self.buffers.out_spans.download_into(
-            "out_spans",
-            out_spans_elems,
-            &mut self.buffers.host_out_spans,
-        )?;
-        self.buffers.out_counts.download_into(
-            "out_counts",
-            total_cols,
-            &mut self.buffers.host_out_counts,
-        )?;
-
-        let (col_offsets, spans) = VoxelVolume::unpack_gpu_baked_columns(
-            &self.buffers.host_out_spans,
-            &self.buffers.host_out_counts,
-            out_cap,
+        VoxelVolume::from_baked_columns(
+            input.bounds,
+            None,
+            nx,
+            nz,
+            all_col_offsets,
+            all_spans,
+            *cfg,
         )
-        .map_err(|e| format!("GPU voxel bake column unpack failed: {e}"))?;
-        VoxelVolume::from_baked_columns(input.bounds, None, nx, nz, col_offsets, spans, *cfg)
-            .map_err(|e| format!("GPU voxel volume construction failed: {e}"))
+        .map_err(|e| format!("GPU voxel volume construction failed: {e}"))
     }
 }
 
@@ -783,5 +934,64 @@ mod tests {
                 }
             }
         }
+
+        // 3. Forced multi-strip baking (tiny budget => multiple Z-strips) must stay bit-identical
+        //    to both single-strip GPU and CPU `VoxelVolume::build`.
+        let gpu_striped = baker
+            .bake_voxel_volume_with_budget(&world, &default_cfg, 64 * 1024)
+            .expect("multi-strip GPU voxel bake must succeed");
+        assert_eq!(gpu_striped.bounds(), cpu_def.bounds());
+        for iz in 0..nz {
+            let z = cpu_def.bounds().min.z + (iz as f32 + 0.5) * COARSE_VOXEL_M;
+            for ix in 0..nx {
+                let x = cpu_def.bounds().min.x + (ix as f32 + 0.5) * COARSE_VOXEL_M;
+                assert_eq!(
+                    gpu_striped.column_spans(x, z),
+                    cpu_def.column_spans(x, z),
+                    "multi-strip column_spans mismatch at ({ix}, {iz})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_budget_caps_large_city_scratch_and_avoids_pow2_doubling() {
+        use super::{
+            LARGE_GROW_ALIGN_BYTES, MAX_STRIP_SCRATCH_BYTES, append_unpacked_strip,
+            compute_strip_nz, grow_alloc_bytes, strip_scratch_bytes_per_col,
+        };
+        use csg_scene::voxel_volume::{ColumnSpan, VoxelClass};
+
+        // Large allocations align to 1 MiB instead of doubling (4.1 GiB must NOT become 8 GiB).
+        let four_point_one_gib = 4 * 1024 * 1024 * 1024 + 100 * 1024 * 1024;
+        assert_eq!(grow_alloc_bytes(four_point_one_gib), four_point_one_gib);
+        assert_eq!(
+            grow_alloc_bytes(LARGE_GROW_ALIGN_BYTES + 1),
+            2 * LARGE_GROW_ALIGN_BYTES
+        );
+        assert_eq!(grow_alloc_bytes(300), 512);
+
+        // Marina-del-Rey-scale grid (~1600x1600 cols, raw_cap=256, out_cap=64) stays <= 128 MiB.
+        let bpc = strip_scratch_bytes_per_col(256, 64).expect("per-col bytes");
+        let strip_nz = compute_strip_nz(1600, 1600, bpc, MAX_STRIP_SCRATCH_BYTES);
+        assert!(
+            (1..1600).contains(&strip_nz),
+            "expected chunked strips, got {strip_nz}"
+        );
+        assert!(
+            1600 * strip_nz * bpc <= MAX_STRIP_SCRATCH_BYTES,
+            "strip scratch exceeded 128 MiB budget"
+        );
+
+        // Verify multi-strip CSR offset rebasing.
+        let s0 = ColumnSpan { y0: 0.0, y1: 1.0, class: VoxelClass::Ground };
+        let s1 = ColumnSpan { y0: 1.0, y1: 5.0, class: VoxelClass::Building };
+        let s2 = ColumnSpan { y0: 0.0, y1: 2.0, class: VoxelClass::Road };
+        let mut offsets = vec![0u32];
+        let mut spans = Vec::new();
+        append_unpacked_strip(&mut offsets, &mut spans, &[0, 1, 2], vec![s0, s1]).unwrap();
+        append_unpacked_strip(&mut offsets, &mut spans, &[0, 0, 1], vec![s2]).unwrap();
+        assert_eq!(offsets, vec![0, 1, 2, 2, 3]);
+        assert_eq!(spans, vec![s0, s1, s2]);
     }
 }

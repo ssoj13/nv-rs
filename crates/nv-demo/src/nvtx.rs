@@ -23,6 +23,7 @@ pub const COLOR_BLOOM: u32 = 0xFFFF_B703;
 /// ARGB color for the CUDA tonemap pass (violet).
 pub const COLOR_TONEMAP: u32 = 0xFF9B_5DE5;
 /// ARGB color for the NGX DLSS / DLSS-RR pass (magenta).
+#[cfg(feature = "ngx")]
 pub const COLOR_DLSS: u32 = 0xFFF1_5BB5;
 
 #[cfg(has_nvtx3)]

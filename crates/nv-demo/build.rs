@@ -1,10 +1,14 @@
-//! Build-time PTX precompilation for `nv-demo` shaders (`raytracer.cu`, `csg_sdf.cu`, and `tonemap.cu`).
+//! Build-time PTX precompilation, NVTX v3 shim compilation, and NGX DLL staging for `nv-demo`.
 //!
-//! Compiles all three `.cu` sources to `$OUT_DIR/*.ptx` via `nvcc` when CUDA + OptiX headers are
-//! available so `nv-demo` binaries start without runtime NVRTC or `<optix.h>` on target machines.
-//! `csg_sdf.cu` is always compiled with strict IEEE-754 FP32 (`strict_f32 = true`, no
-//! `--use_fast_math`) to preserve subnormal and root-finding precision in smooth-Boolean SDF rays.
-//! The OptiX SDK is chosen by `src/optix_sdk.rs`, the same module the runtime NVRTC path uses.
+//! **What.** Compiles `shaders/raytracer.cu` and `shaders/tonemap.cu` to `$OUT_DIR/*.ptx` via
+//! `nvcc` when CUDA + OptiX headers are available, compiles the optional header-only NVTX v3 shim
+//! (`nvtx_shim.c`), and stages `nvngx_dlss.dll` / `nvngx_dlssd.dll` alongside the binary when
+//! present in `NGX_SDK_ROOT` or `../../.sdk/ngx`.
+//! **Why.** Allows `nv-demo` binaries to start cleanly without runtime `<optix.h>` or NVRTC while
+//! still supporting live NVRTC shader hot-reload (`F5`) when headers are available.
+//! **How.** Reuses `src/optix_sdk.rs` (via `#[path]`) for OptiX header discovery so build-time
+//! `nvcc` and runtime NVRTC always target the same SDK version.
+//! **Used by** Cargo build script for `nv-demo`.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -40,8 +44,6 @@ fn compile_ptx(
     let mut cmd = Command::new(nvcc);
     cmd.arg("--ptx").arg("-arch=compute_75").arg("-std=c++17");
     if strict_f32 {
-        // Strict IEEE-754 single-precision math for certified hard-Boolean verification and
-        // grazing-angle quartic/cubic root-finding (preserves subnormals and exact div/sqrt).
         cmd.arg("--ftz=false")
             .arg("--prec-div=true")
             .arg("--prec-sqrt=true")
@@ -158,8 +160,7 @@ fn stage_dlss_runtime(out_dir: &Path) {
     }
 }
 
-/// Copies `src` over `dst` when `dst` is missing or differs in size or is older (an SDK update),
-/// reporting a failed copy as a cargo warning.
+/// Copies `src` over `dst` when `dst` is missing, differs in size, or is older.
 fn stage_if_changed(src: &Path, dst: &Path) {
     let up_to_date = match (std::fs::metadata(src), std::fs::metadata(dst)) {
         (Ok(s), Ok(d)) => {
@@ -182,25 +183,14 @@ fn stage_if_changed(src: &Path, dst: &Path) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_ptx)");
-    println!("cargo:rerun-if-changed=shaders/launch_params.cuh");
-    println!("cargo:rerun-if-changed=shaders/cache_desc.cuh");
-    println!("cargo:rerun-if-changed=shaders/cache_kernels.cu");
     println!("cargo:rerun-if-changed=shaders/raytracer.cu");
-    println!("cargo:rerun-if-changed=shaders/csg_sdf.cu");
     println!("cargo:rerun-if-changed=shaders/tonemap.cu");
-    println!("cargo:rerun-if-changed=shaders/overlay_segment.cuh");
     println!("cargo:rerun-if-changed=src/optix_sdk.rs");
     println!("cargo:rerun-if-env-changed=OPTIX_ROOT");
     println!("cargo:rerun-if-env-changed=ProgramData");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=NV_DEMO_STRICT_F32");
     let strict_f32 = env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1");
-
-    // `csg_eval.cuh` is an umbrella over its parts; an edit inside a part must rebuild the PTX.
-    let csg_inc = PathBuf::from(csg_device::csg_eval_cuh_dir());
-    for file in csg_device::CUDA_SOURCE_FILES {
-        println!("cargo:rerun-if-changed={}", csg_inc.join(file).display());
-    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     stage_dlss_runtime(&out_dir);
@@ -219,31 +209,19 @@ fn main() {
         }
     };
 
-    // An in-place SDK update (same folder, new headers) must rebuild the embedded PTX.
     println!(
         "cargo:rerun-if-changed={}",
         optix_inc.join("optix.h").display()
     );
 
     let rt_out = out_dir.join("raytracer.ptx");
-    let sdf_out = out_dir.join("csg_sdf.ptx");
     let tm_out = out_dir.join("tonemap.ptx");
     if let Err(err) = compile_ptx(
         &nvcc,
         Path::new("shaders/raytracer.cu"),
         &rt_out,
-        &[optix_inc.as_path(), csg_inc.as_path()],
+        &[optix_inc.as_path()],
         strict_f32,
-    ) {
-        println!("cargo:warning={err}");
-        return;
-    }
-    if let Err(err) = compile_ptx(
-        &nvcc,
-        Path::new("shaders/csg_sdf.cu"),
-        &sdf_out,
-        &[optix_inc.as_path(), csg_inc.as_path()],
-        true,
     ) {
         println!("cargo:warning={err}");
         return;

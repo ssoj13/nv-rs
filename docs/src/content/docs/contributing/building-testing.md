@@ -97,7 +97,7 @@ Run `cargo deny check` before opening a pull request. `deny.toml` enforces:
 - **Advisories** (`version = 2`): `ignore = []` (no ignored advisories).
 - **Licenses** (`version = 2`, `confidence-threshold = 0.8`): allows `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, and `Unicode-3.0`.
 - **Bans**: `multiple-versions = "warn"`, `wildcards = "allow"`, `highlight = "all"`.
-- **Sources**: `unknown-registry = "warn"`, `unknown-git = "warn"`, allowing `https://github.com/rust-lang/crates.io-index` and the explicit SSH git dependencies `vcv-rs.git`, `cuda-rust_b.git`, and `gpu-info-rs.git` under `ssh://git@github.com/ssoj13/`.
+- **Sources**: `unknown-registry = "warn"`, `unknown-git = "deny"`, allowing ONLY `https://github.com/rust-lang/crates.io-index` and public `https://github.com/NVIDIA/cuda-rust.git` (zero private git dependencies).
 
 ## Contributing & Security
 

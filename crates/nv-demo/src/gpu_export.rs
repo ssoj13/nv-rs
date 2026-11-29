@@ -676,7 +676,7 @@ struct PtxCacheEntry {
 /// Builds the NVRTC options for `unit_name` and the cache entry they key: the key covers
 /// `unit_name`, `arch`, the CUDA driver version, the NVRTC version, the full NVRTC option list
 /// (including include directories), `src`, and `extra_hash_blobs` (included header bytes such as
-/// `csg_eval.cuh`, or OptiX SDK version tags).
+/// `shaders/raytracer.cu`, or OptiX SDK version tags).
 fn ptx_cache_entry(
     src: &str,
     unit_name: &str,
@@ -1245,10 +1245,66 @@ pub fn save_jpeg_from_pitched(
         .synchronize()
         .map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
 
-    // Same-directory temp file + flush + sync + rename (creates the parent directory), like the
-    // SDG sidecar written next to it: a crash never leaves a truncated `.jpg`.
-    crate::sdg_export::write_bytes_atomic(path, &cached.bitstream, "jpg.tmp")
+    // Same-directory temp file + flush + sync + rename (creates the parent directory): a crash
+    // never leaves a truncated `.jpg`.
+    write_bytes_atomic(path, &cached.bitstream, "jpg.tmp")
         .map_err(|e| format!("failed to write JPEG '{}': {e}", path.display()))
+}
+
+/// Writes `bytes` to `path` atomically via a same-directory temp file, `flush`, `sync_all`, and
+/// `rename`, creating parent directories when needed.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {} failed: {e}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("output path '{}' has no file name", path.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}-{seq}.{tmp_ext}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("create {} failed: {e}", tmp_path.display()))?;
+    let written = file
+        .write_all(bytes)
+        .map_err(|e| format!("write {} failed: {e}", tmp_path.display()))
+        .and_then(|()| {
+            file.flush()
+                .map_err(|e| format!("flush {} failed: {e}", tmp_path.display()))
+        })
+        .and_then(|()| {
+            file.sync_all()
+                .map_err(|e| format!("sync_all {} failed: {e}", tmp_path.display()))
+        });
+    drop(file);
+    let result = written.and_then(|()| {
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("atomic rename to {} failed: {e}", path.display()))
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => match std::fs::remove_file(&tmp_path) {
+            Ok(()) => Err(err),
+            Err(rm_err) => Err(format!(
+                "{err}; removing temp {} also failed: {rm_err}",
+                tmp_path.display()
+            )),
+        },
+    }
 }
 
 /// Hardware MP4 video recorder using `nvenc` and zero-copy GPU color conversion kernels.
@@ -1784,140 +1840,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs CUDA + NVENC hardware"]
-    fn hybrid_exv_nvenc_roundtrip_on_gpu() {
-        use crate::exv_export::{
-            ExvClipMetadata, ExvProfile, ExvRecorder, build_exv_meta, hybrid_temp_mp4_path,
-        };
-
-        let cuda = Arc::new(CudaContext::new(0).expect("CUDA context 0"));
-        cuda.bind_to_thread().expect("bind CUDA");
-        let stream = cuda.new_stream().expect("CUDA stream");
-
-        let (w, h) = (256u32, 256u32);
-        let n = (w * h) as usize;
-        let mut host_rgba = vec![[0.0f32; 4]; n];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = (y * w + x) as usize;
-                host_rgba[idx] = [
-                    0.2 + (x as f32 / w as f32) * 2.0,
-                    0.15 + (y as f32 / h as f32) * 1.5,
-                    0.8,
-                    1.0,
-                ];
-            }
-        }
-        let d_rgba = DeviceBuffer::<[f32; 4]>::from_host(&stream, &host_rgba).expect("upload");
-        stream.synchronize().expect("sync upload");
-
-        let dir = std::env::temp_dir().join(format!("nv_demo_hybrid_gpu_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let exv_path = dir.join("clip_hybrid.exv");
-        let tmp_mp4 = hybrid_temp_mp4_path(&exv_path);
-
-        let clip_meta = ExvClipMetadata {
-            fps: (60, 1),
-            scene_id: "gpu_test".to_string(),
-            projection: "Pinhole".to_string(),
-            profile: ExvProfile::Hybrid,
-            routing: crate::exv_export::ExvRouting::default(),
-            beauty_denoised: false,
-            instance_manifest: vec![("hero#42".to_string(), 42)],
-        };
-        let meta = build_exv_meta(w, h, &clip_meta).expect("build meta");
-        let mut video = VideoRecorder::start_with_format(
-            &cuda,
-            w,
-            h,
-            60,
-            VideoProfile::Hdr10Pq,
-            SourcePixelFormat::LinearRgbaF32,
-            &tmp_mp4,
-        )
-        .expect("start NVENC PQ10 HEVC");
-        let exv =
-            ExvRecorder::start(exv_path.clone(), w, h, ExvProfile::Hybrid, meta).expect("start");
-
-        for frame_i in 0..4u32 {
-            let mut slot = exv.acquire_slot().expect("acquire slot");
-            slot.bufs.color_rgba.copy_from_slice(&host_rgba);
-            slot.bufs.albedo_rgba.fill([0.5, 0.4, 0.3, 1.0]);
-            slot.bufs.normal_rough.fill([0.0, 1.0, 0.0, 0.25]);
-            slot.bufs.depth.fill(10.0 + frame_i as f32);
-            slot.bufs.motion.fill([0.5, -0.25]);
-            slot.bufs.semantic_id.fill(10);
-            slot.bufs.instance_id.fill(42 + frame_i);
-            slot.bufs.sdg_frame = Some(crate::csg_scene_host::SdgExportFrame {
-                scene_id: "gpu_test".to_string(),
-                scene_idx: 1,
-                variant_idx: 0,
-                frame_index: 100 + frame_i,
-                time_s: frame_i as f32 / 60.0,
-                camera: csg_actors::SdgCamera {
-                    projection: csg_actors::SdgProjection::Pinhole,
-                    eye: csg_actors::Vec3::new(frame_i as f32 * 1.5, 2.0, -5.0),
-                    forward: csg_actors::Vec3::new(0.0, 0.0, 1.0),
-                    up: csg_actors::Vec3::new(0.0, 1.0, 0.0),
-                    vfov_rad: 0.8,
-                    width: w,
-                    height: h,
-                },
-                actors: Vec::new(),
-            });
-            slot.bufs.sdg_occluder = Some(crate::sdg_export::ActiveSdgOccluder::Cpu);
-            video
-                .push_frame(d_rgba.cu_deviceptr(), w, 1.0 / 60.0)
-                .expect("push NVENC frame");
-            exv.submit_slot(slot).expect("submit AOV slot");
-        }
-
-        let vid_frames = video.finish().expect("finish NVENC mp4");
-        assert_eq!(vid_frames, 4);
-        assert!(tmp_mp4.is_file());
-
-        let report = exv.finish_hybrid(tmp_mp4.clone()).expect("finish hybrid exv");
-        assert_eq!(report.frames_encoded, 4);
-        assert_eq!(report.meta_frames_embedded, 4);
-        assert!(exv_path.is_file());
-        assert!(!tmp_mp4.exists(), "temp mp4 must be removed on finalize");
-        assert!(
-            !exv_path.with_extension("sdg.json").exists(),
-            "metadata must be embedded in .exv (no sibling .sdg.json sidecar)"
-        );
-
-        let bytes = std::fs::read(&exv_path).expect("read hybrid exv");
-        let idx = exv_video::VideoIndex::parse_with_verify(&bytes, exv_format::Verify::On)
-            .expect("parse + verify hybrid exv");
-        let loc = idx.hybrid_locator().expect("HYBV locator present");
-        assert!(loc.video_len > 0);
-        loc.verify_crc(&bytes).expect("HYBV CRC-32C valid");
-        assert!(idx.meta_footer().is_some(), "FMET MetaFooter present");
-        let clip_box = idx
-            .clip_box(&bytes)
-            .expect("decode clip_box")
-            .expect("clip_box present");
-        assert_eq!(clip_box.get_str("schema"), Some("nv_demo.exv_meta.v1"));
-        assert_eq!(clip_box.get_i64("meta_frames_embedded"), Some(4));
-
-        // O(1) per-frame metadata lookup with zero pixel decode.
-        for k in 0..4usize {
-            let fmeta = idx
-                .frame_meta(&bytes, k)
-                .expect("decode frame_meta")
-                .expect("frame_meta present");
-            assert_eq!(fmeta.get_i64("exv_frame_index"), Some(k as i64));
-            assert_eq!(fmeta.get_str("scene_id"), Some("gpu_test"));
-            assert_eq!(fmeta.get_i64("sim_frame_index"), Some(100 + k as i64));
-            assert_eq!(
-                fmeta.get_path("camera.eye"),
-                Some(&exv_video::BoxValue::Vec3([k as f64 * 1.5, 2.0, -5.0]))
-            );
-        }
-
-        let bad = exv_video::verify_checksums(&bytes, &idx, 4).expect("verify checksums");
-        assert!(bad.is_empty(), "checksum errors: {bad:?}");
-
-        std::fs::remove_dir_all(&dir).expect("cleanup hybrid gpu test dir");
+    fn write_bytes_atomic_creates_and_replaces_target_cleanly() {
+        let dir = std::env::temp_dir().join(format!("nv_demo_atomic_{}", std::process::id()));
+        let path = dir.join("nested").join("sample.bin");
+        write_bytes_atomic(&path, b"first-pass", "tmp").expect("initial atomic write");
+        assert_eq!(std::fs::read(&path).expect("read first"), b"first-pass");
+        write_bytes_atomic(&path, b"second-pass", "tmp").expect("replace atomic write");
+        assert_eq!(std::fs::read(&path).expect("read second"), b"second-pass");
+        std::fs::remove_dir_all(&dir).expect("cleanup atomic test dir");
     }
 }

@@ -7,7 +7,25 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
-### Added
+### 2026-11-29 — Open-Source Split (`csg-render-rs`), Zero Private Dependencies & Core/Python Hardening
+
+#### Added
+- **Core, Python & `xtask` Hardening (`HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `W7.1`, `DPY:P17`)**:
+  - `cuda-core-ext`: marked `ManagedBuffer::{as_slice, as_mut_slice}` `unsafe`, implemented `ManagedBuffer::zeroed` via `cuMemsetD8_v2` + stream sync, and added `HostRegistration::unregister(self) -> Result`.
+  - `cupti`: added `Subscriber::close` and `ActivityProfiler::close` returning typed `Result`.
+  - `optix`: updated `optix.rs` and `accel.rs` module documentation (`W7.1`).
+  - `python/nv-py` & `xtask`: unified dtype inference on `dlpack::find_dtype_entry` (`BK:PY-DTYPE`), enabled `ErrorKind::General` on Windows so NVAPI errors stop mapping to `NvCudaError`, and upgraded `cargo xtask py-stubs` to generate **26 real PEP 561 `.pyi` stub files** (`__init__.pyi` + 25 submodule stubs, verified by `test_stub_sync.py` 8/8 OK, closing `DPY:P17`).
+- **Pre-Split Studio Features (now in `csg-render-rs@528d204`)**: EXV Media Router (`ExvLayerMask`/`ExvBeautySource`/`ExvChannelPlan` with bloom-safe denoised Beauty under DLSS RR/SR/Off and dynamic D2H/SDG skip), `OverlayKind::Frustum` (`1 << 6`, zero steady-state allocations), `APP:F21` (`#[serde(remote)]` config serialization + legacy `FlightLab`/`FlightPlayer` dock migration), `SceneCategory` SSOT (`csg-rs@78a3dc9`), and unified `DockTab::Flight` panel.
+
+#### Changed
+- **Extracted Pure-CSG OptiX Renderer into `csg-render-rs` (`528d204`)**: moved the analytical CSG path tracer, 3-cascade `cuFFT` ocean, GPU Traffic/Crowd/Camera `FramePlan` runner, 11 SDG AOVs, 16-channel `.exv` Media Router, Maya `Q/W/E/R` 3D gizmo, Flight Lab/Player, and `csg-studio` desktop app into the dedicated `csg-render-rs` repository (`csg-render-optix` headless zero-UI library + `csg-studio` binary).
+- **Zero Private Git Dependencies (`Cargo.toml`, `crates/cuda-core-ext/Cargo.toml`, `deny.toml`)**:
+  - Removed all 14 private `ssoj13/*` workspace dependencies (`appbus`, `camera`, `csg-*`, `exr-core`, `exv-*`, `flight-navigator`, `fnav-csg`, `imath-rs`) from root `Cargo.toml`.
+  - Switched `crates/cuda-core-ext/Cargo.toml` `[dev-dependencies]` `gpu-info-rs` from the private git URL to `gpu-info-rs.workspace = true` (crates.io `0.1.1`).
+  - Shrunk `deny.toml` `allow-git` from 20 entries to **1 public entry** (`https://github.com/NVIDIA/cuda-rust.git`) and removed all 4 `LicenseRef-Proprietary` `clarify`/exception blocks (`flex-geom`, `nodes-core`, `sl-config`, `ui-theme`) plus unused `smartstring` and `webpki-roots` exceptions (`DENY:LIC` resolved).
+- **Slim Open-Source `nv-demo` (`crates/nv-demo/`)**: refactored `nv-demo` into a clean, self-contained classic RTX showcase (Hero SDF Fractals, scratched metal stage floor, orbiting glass satellites, emissive neon ring, OMM Halo, SER, OptiX AI Denoiser, NGX DLSS SR/RR, cuFFT 2D bloom, NVRTC hot-reload, NVENC MP4 / nvJPEG / PNG export, NVML/CUPTI/NVTX3 telemetry, and built-in `glam` orbit/fly camera) with zero private git dependencies; removed `assets/flights/` (migrated to `csg-render-rs`).
+
+### Added (Pre-Split Archive)
 - **`nv-demo` `flight-navigator-rs@e43bf05` + `fnav-csg` & `csg_scene::RailRig` Integration** (`Cargo.toml`, `Cargo.lock`, `crates/nv-demo/Cargo.toml`, `crates/nv-demo/src/{csg_scene_host,main,ui,flight/{mod,oracle,player,ui}}.rs`):
   - Pinned `csg-rs` at `rev = "f279da3"` across workspace deps (single unified `csg-scene`/`csg-core` graph), bumped `flight-navigator-rs` to `e43bf05`, and added the leaf `fnav-csg` crate to `nv-demo`.
   - Deduplicated `crates/nv-demo/src/flight/oracle.rs` (~900 LOC removed) by delegating `CsgVolumeAdapter`, `CsgObjectTable`, `CsgSceneOracle::from_parts`, and `plan_world_track` directly to `fnav-csg`, while preserving CUDA `GpuVoxelBaker` (`voxel_bake.cuh`) acceleration and `CsgAutoPlanner`.

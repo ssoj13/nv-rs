@@ -24,39 +24,9 @@ confidence-threshold = 0.8
 exceptions = [
     { crate = "clipboard-win", allow = ["BSL-1.0"] },
     { crate = "error-code", allow = ["BSL-1.0"] },
-    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
-    { crate = "smartstring", allow = ["MPL-2.0"] },
     # egui default fonts: the code is MIT OR Apache-2.0, the bundled fonts OFL-1.1 and Ubuntu-font-1.0.
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
-    # Mozilla CA root certificate data (pulled by osm-rs -> ureq -> rustls); permissive data licence.
-    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
-    # Private, unpublished ssoj13 crates (git dependencies, no `license` field): proprietary.
-    { crate = "flex-geom", allow = ["LicenseRef-Proprietary"] },
-    { crate = "nodes-core", allow = ["LicenseRef-Proprietary"] },
-    { crate = "sl-config", allow = ["LicenseRef-Proprietary"] },
-    { crate = "ui-theme", allow = ["LicenseRef-Proprietary"] },
 ]
-
-# The private crates above declare no license; state it here instead of guessing one.
-[[licenses.clarify]]
-crate = "flex-geom"
-expression = "LicenseRef-Proprietary"
-license-files = []
-
-[[licenses.clarify]]
-crate = "nodes-core"
-expression = "LicenseRef-Proprietary"
-license-files = []
-
-[[licenses.clarify]]
-crate = "sl-config"
-expression = "LicenseRef-Proprietary"
-license-files = []
-
-[[licenses.clarify]]
-crate = "ui-theme"
-expression = "LicenseRef-Proprietary"
-license-files = []
 
 [bans]
 # Duplicate versions come from transitive dependencies and are reported, not blocking.
@@ -70,28 +40,7 @@ unknown-registry = "warn"
 # Anything outside allow-git is an unreviewed dependency source, so it fails the check.
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Exactly the git sources in Cargo.lock for this workspace. The ssoj13 crates are declared as
-# ssh:// (CI rewrites them to https for the fetch only; the lock still names the ssh URL).
-# `device/` is a separate workspace with its own sources (ssoj13/cuda-rust_b) and is not checked here.
+# Exactly the git sources in Cargo.lock for this workspace: only public NVIDIA/cuda-rust.
 allow-git = [
     "https://github.com/NVIDIA/cuda-rust.git",
-    "https://github.com/ssoj13/gpu-info-rs.git",
-    "ssh://git@github.com/ssoj13/appbus-rs.git",
-    "ssh://git@github.com/ssoj13/box-rs.git",
-    "ssh://git@github.com/ssoj13/byte-cache-rs.git",
-    "ssh://git@github.com/ssoj13/camera-guide-rs.git",
-    "ssh://git@github.com/ssoj13/camera-rs.git",
-    "ssh://git@github.com/ssoj13/codec-simd-rs.git",
-    "ssh://git@github.com/ssoj13/crashdump-rs.git",
-    "ssh://git@github.com/ssoj13/csg-rs.git",
-    "ssh://git@github.com/ssoj13/egui-widgets-rs.git",
-    "ssh://git@github.com/ssoj13/exr-rs.git",
-    "ssh://git@github.com/ssoj13/flight-navigator-rs.git",
-    "ssh://git@github.com/ssoj13/fsio-rs.git",
-    "ssh://git@github.com/ssoj13/graph-layout-rs.git",
-    "ssh://git@github.com/ssoj13/jph-rs.git",
-    "ssh://git@github.com/ssoj13/murmur3.git",
-    "ssh://git@github.com/ssoj13/nodes-rs.git",
-    "ssh://git@github.com/ssoj13/osm-rs.git",
-    "ssh://git@github.com/ssoj13/wgpu-widgets-rs.git",
 ]

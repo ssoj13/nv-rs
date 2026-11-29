@@ -1,6 +1,6 @@
 # Architecture and runtime flows
 
-Doc sync 2026-11-23 against `a807624` (`csg-rs` `24b22f5`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), the [single plan](PLAN.md) (status, open items, decisions), the closed [`nv-demo` acceleration plan](audit/2026-11-23/plan1_nvdemo.md) and the archived [workspace remediation plan](audit/2026-11-23/plan2_full.md).
+Doc sync 2026-11-29 (post-split zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams moved to `csg-render-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), the [single plan](PLAN.md) (status, open items, decisions), the closed [`nv-demo` acceleration plan](audit/2026-11-23/plan1_nvdemo.md) and the archived [workspace remediation plan](audit/2026-11-23/plan2_full.md).
 
 ## Build architecture
 
@@ -70,45 +70,19 @@ flowchart LR
 
 External memory shares storage. Timeline synchronization controls when either API may access it; sharing alone does not order work.
 
-## `nv-demo` decoupled 60 Hz UI, RTX burst & SDG pipeline
+## `nv-demo` classic RTX showcase pipeline (zero private git dependencies)
 
 ```mermaid
 flowchart TD
-  UI["60 Hz winit + egui UI (PresentMode::Fifo + WaitUntil 16.667ms)"] --> Bus["appbus::AppBus (StateSlot + UiCommand / RenderControl / RenderEvent)"]
-  Bus --> Worker["Async OptiX Worker (renderer.rs, live optix::LogFn)"]
-  Worker --> Step["CsgGpuHost::step_dynamic (TrafficStateSoA + SceneBuilt::crowd, Freeze Pose zero-motion snap)"]
-  Step --> Sync["CsgGpuHost::sync (GrowDeviceBuffer + dual 2 MiB pinned DMA (grows to 16 MiB) for instances & prev_xforms)"]
-  Sync --> IAS["Persistent Uncompacted IAS (Accel::instances_into, compact=false, allow_update=true)"]
-  IAS --> RT["OptiX 9 RT Cores (672 B Params, SBT records 0..11 (CSG at 8/9 and 10/11), 11-GAS crowd on the single-primitive group, SER, OMM, Motion AOV 3x3 inv, 4x RGSS AA AOVs)"]
-  RT --> Tensor["Tensor Cores (OptiX Aov/TemporalAov Denoiser or NGX DLSS SR/RR)"]
-  Tensor --> Post["CUDA Compute (cuFFT Bloom -> Tonemap / HDR scRGB / DLSS-RR Pack)"]
+  UI["winit + egui UI + built-in glam orbit/fly camera"] --> IAS["Classic Stage IAS (Hero SDF Fractal + Glass Satellites + Floor + Neon Ring + OMM Halo)"]
+  IAS --> RT["OptiX 9 RT Cores (SER optixTraverse/optixReorder/optixInvoke, OMM Halo, NVRTC hot-reload)"]
+  RT --> Tensor["Tensor Cores (OptiX AI Denoiser or NGX DLSS SR/RR)"]
+  Tensor --> Post["CUDA Compute (cuFFT 2D Diffraction Bloom -> ACES Tonemap)"]
   Post --> Fence["Single End-of-Frame stream.synchronize() + 3-slot cuEventQuery GpuPassProfiler"]
-  Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / MP4 NVENC / nvJPEG"]
-  Worker --> SDG["ExportSdgJson (csg_actors::extract_sdg_frame + CsgRayOccluder -> atomic JSON)"]
+  Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / NVENC MP4 / nvJPEG & PNG"]
 ```
 
-The render worker submits `[IAS/Traffic/Crowd] -> [RT] -> [Denoiser] -> [cuFFT] -> [Tonemap]` in one uninterrupted stream burst with a single end-of-frame fence while `Runner::about_to_wait` paces UI redraws to 60 Hz.
-
-## `nv-demo` audited hot-path bottlenecks vs target zero-stall architecture (`plan1_nvdemo.md`)
-
-```mermaid
-flowchart TD
-  subgraph Current["Current Hot-Path Bottlenecks (Audited 2026-11-23)"]
-    C1["TrafficOnly CPU Repack (10k-100k static + dynamic)"] --> C2["cuda_crowd Mid-Frame D2H + stream.synchronize()"]
-    C2 --> C3["Accidental 50k IAS Rebuild (sat_angle when !show_classic)"]
-    C3 --> C4["1 Giant AABB per PURE_UNION GAS -> SM Linear Scan + 4.2 KiB .local Spill"]
-    C4 --> C5["Full-Res PoT cuFFT Bloom (2048^2 / 4096^2, ~302 MiB @ 4K)"]
-    C5 --> C6["UI Thread Sync I/O (PNG/JPEG/MP4/persist) + FullWindow Poll Stall"]
-  end
-
-  subgraph Target["Target Zero-Stall Accelerated Pipeline (Waves 1-3)"]
-    T1["Static-Tail Split (Repack Only [0..D] Dynamic Prefix)"] --> T2["100% GPU Crowd Steering + 1-Word Async Atomic Flag"]
-    T2 --> T3["Guarded IAS State + Uncompacted Custom GAS (0 Compaction Stalls)"]
-    T3 --> T4["Multi-AABB PURE_UNION GAS (RT Core BVH) + 0-Spill Registers + Shadow SBT + SER mat_id"]
-    T4 --> T5["Half-Res 7-Smooth cuFFT Bloom + Pre-Normalized PSF + AOV Early-Out"]
-    T5 --> T6["Async Export Worker + Disk PTX / Nvjpeg / SceneBuilt LRU Caches"]
-  end
-```
+The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nvrtc`, `cufft`, `nvenc`, `nvjpeg`, `nvml`, `cupti`, `ngx`, `nv-wgpu`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the extracted analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-render-rs/DIAGRAMS.md`.
 
 ## Systemic defects found by the workspace audit (`plan2_full.md`, 2026-11-23)
 

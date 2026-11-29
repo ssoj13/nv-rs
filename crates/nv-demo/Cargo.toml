@@ -1,6 +1,6 @@
 [package]
 name = "nv-demo"
-description = "Interactive OptiX 9 path tracer, pure-CSG world viewer, DLSS SR/RR, and MP4/still studio demo."
+description = "Self-contained open-source OptiX 9 RTX showcase: SDF fractals, OMM, SER, AI denoiser, DLSS SR/RR, cuFFT bloom, NVENC MP4, nvJPEG, and nv-wgpu interop."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -8,9 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["ngx"]
+ngx = ["dep:ngx"]
+
 [dependencies]
 nv-wgpu = { path = "../nv-wgpu" }
-nv-loader = { path = "../nv-loader" }
 optix = { path = "../optix" }
 nvrtc = { path = "../nvrtc" }
 nvml = { path = "../nvml" }
@@ -18,50 +21,21 @@ cufft = { path = "../cufft" }
 nvjpeg = { path = "../nvjpeg" }
 nvenc = { path = "../nvenc" }
 cupti = { path = "../cupti" }
-ngx = { path = "../ngx" }
-cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
-cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
-cuda-core-ext = { path = "../cuda-core-ext" }
-appbus = { workspace = true }
-camera = { workspace = true }
-csg-core = { workspace = true }
-csg-actors = { workspace = true }
-csg-scene = { workspace = true, features = ["wgpu"] }
-csg-device = { workspace = true }
-csg-scenes = { workspace = true }
-exr-core = { workspace = true }
-exv-format = { workspace = true }
-exv-codec = { workspace = true }
-exv-video = { workspace = true }
-flight-navigator = { workspace = true }
-fnav-csg = { workspace = true }
-imath-rs = { workspace = true }
+ngx = { path = "../ngx", optional = true }
+cuda-core = { workspace = true }
+cuda-bindings = { workspace = true }
 
-wgpu = "30"
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
 egui = { version = "0.36", features = ["default_fonts"] }
 egui-wgpu = "0.36"
 egui-winit = "0.36"
-egui_dock = { version = "0.21", features = ["serde"] }
-egui-phosphor = "0.14"
-# Selection modifiers latched at the press (`SelMods` / `sel_mods`), shared with warpbro-rs and
-# squarebob-rs so the viewport click model is the same in every cglibs app.
-sl-config = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = "main" }
-# Generic named preset store + compact preset bar (`sl_controls::preset`), sharing the same
-# `egui 0.36` and Phosphor icon vocabulary as `sl-config`.
-sl-controls = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = "main" }
-# 3D Move/Rotate/Scale transform gizmo (`sl_viewport::gizmo`), CPU-painted via `egui::Mesh`
-# (`default-features = false` excludes heavy GPU/OCIO/OIIO/OIDN dependencies).
-sl-viewport = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = "main", default-features = false }
 winit = "0.30"
-bytemuck = { version = "1", features = ["derive"] }
 glam = "0.33.2"
 png = "0.18"
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [build-dependencies]
 cc = "1"
-csg-device = { workspace = true }
 
 [lints]
 workspace = true

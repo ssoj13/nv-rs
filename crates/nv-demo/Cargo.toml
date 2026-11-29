@@ -49,6 +49,9 @@ sl-config = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = 
 # Generic named preset store + compact preset bar (`sl_controls::preset`), sharing the same
 # `egui 0.36` and Phosphor icon vocabulary as `sl-config`.
 sl-controls = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = "main" }
+# 3D Move/Rotate/Scale transform gizmo (`sl_viewport::gizmo`), CPU-painted via `egui::Mesh`
+# (`default-features = false` excludes heavy GPU/OCIO/OIIO/OIDN dependencies).
+sl-viewport = { git = "ssh://git@github.com/ssoj13/egui-widgets-rs.git", branch = "main", default-features = false }
 winit = "0.30"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.33.2"

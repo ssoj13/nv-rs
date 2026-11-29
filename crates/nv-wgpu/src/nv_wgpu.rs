@@ -28,7 +28,9 @@
 //! (`Win32` NT handles on Windows, `OPAQUE_FD` on Unix).
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ash::vk::Handle as _;
 use cuda_core::Context;
@@ -112,6 +114,33 @@ pub struct InteropContext {
     cuda_ctx: Arc<Context>,
     /// `ash` function table of the Vulkan device, for recording raw commands (`None` on DX12).
     vk_device: Option<ash::Device>,
+    /// Flipped to `true` by `wgpu::Device::set_device_lost_callback` or a caught `DeviceLost` poll.
+    device_lost: Arc<AtomicBool>,
+    /// Human-readable loss reason recorded by `set_device_lost_callback`.
+    device_lost_msg: Arc<Mutex<Option<String>>>,
+}
+
+/// Registers a device-lost callback on `device` returning the shared atomic flag and message slot.
+fn install_device_lost_tracker(
+    device: &wgpu::Device,
+) -> (Arc<AtomicBool>, Arc<Mutex<Option<String>>>) {
+    let flag = Arc::new(AtomicBool::new(false));
+    let msg_slot = Arc::new(Mutex::new(None));
+    let flag_cb = Arc::clone(&flag);
+    let msg_cb = Arc::clone(&msg_slot);
+    device.set_device_lost_callback(move |reason, message| {
+        flag_cb.store(true, Ordering::Release);
+        let detail = if message.is_empty() {
+            format!("{reason:?}")
+        } else {
+            format!("{reason:?}: {message}")
+        };
+        if let Ok(mut guard) = msg_cb.lock() {
+            *guard = Some(detail.clone());
+        }
+        eprintln!("nv-wgpu: wgpu device lost ({detail})");
+    });
+    (flag, msg_slot)
 }
 
 impl std::fmt::Debug for InteropContext {
@@ -151,12 +180,15 @@ impl InteropContext {
         let backend = verify_device_interop_support(&device)?;
         let cuda_ctx = find_matching_cuda_device(adapter, &device)?;
         let vk_device = vulkan_device_fns(backend, &device)?;
+        let (device_lost, device_lost_msg) = install_device_lost_tracker(&device);
         Ok(Self {
             backend,
             device,
             queue,
             cuda_ctx,
             vk_device,
+            device_lost,
+            device_lost_msg,
         })
     }
 
@@ -171,12 +203,15 @@ impl InteropContext {
         let backend = verify_device_interop_support(&device)?;
         verify_matching_cuda_device(adapter, &device, &cuda_ctx)?;
         let vk_device = vulkan_device_fns(backend, &device)?;
+        let (device_lost, device_lost_msg) = install_device_lost_tracker(&device);
         Ok(Self {
             backend,
             device,
             queue,
             cuda_ctx,
             vk_device,
+            device_lost,
+            device_lost_msg,
         })
     }
 
@@ -221,13 +256,60 @@ impl InteropContext {
     pub fn from_shared_gpu(shared: &gpu_info::SharedGpu) -> Result<Self> {
         let (backend, cuda_ctx) = pair_shared_gpu(shared)?;
         let vk_device = vulkan_device_fns(backend, &shared.device)?;
+        let (device_lost, device_lost_msg) = install_device_lost_tracker(&shared.device);
         Ok(Self {
             backend,
             device: shared.device.clone(),
             queue: shared.queue.clone(),
             cuda_ctx,
             vk_device,
+            device_lost,
+            device_lost_msg,
         })
+    }
+
+    /// Returns `true` once the paired `wgpu::Device` has been reported lost (e.g. Windows TDR /
+    /// `VK_ERROR_DEVICE_LOST`). Callers should stop issuing new `device.poll` or GPU work.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Returns the human-readable reason recorded when the `wgpu::Device` was lost, if any.
+    pub fn device_lost_message(&self) -> Option<String> {
+        self.device_lost_msg
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Bounded, panic-free wait for a `wgpu` queue submission (`None` waits for the latest one).
+    ///
+    /// Unlike raw `wgpu::Device::poll`, this checks [`Self::is_device_lost`] first and converts
+    /// `wgpu`'s `DeviceLost` fatal poll panic into `Err(Error::Vulkan { code: ERROR_DEVICE_LOST })`
+    /// while latching [`Self::is_device_lost`] to `true`.
+    pub fn wait_submission(
+        &self,
+        index: Option<wgpu::SubmissionIndex>,
+        timeout: Duration,
+        what: &'static str,
+    ) -> Result<()> {
+        if self.is_device_lost() {
+            return Err(Error::Vulkan {
+                call: what,
+                code: ash::vk::Result::ERROR_DEVICE_LOST,
+            });
+        }
+        let res = platform::wait_submission_with_timeout(&self.device, index, timeout, what);
+        if matches!(
+            res,
+            Err(Error::Vulkan {
+                code: ash::vk::Result::ERROR_DEVICE_LOST,
+                ..
+            })
+        ) {
+            self.device_lost.store(true, Ordering::Release);
+        }
+        res
     }
 
     /// Returns the verified graphics interop backend (`Vulkan` or Windows `Dx12`).
@@ -329,13 +411,19 @@ impl InteropContext {
                 found: self.device.adapter_info().backend,
             });
         }
+        if self.is_device_lost() {
+            return Err(Error::Vulkan {
+                call: "submit_vulkan_commands",
+                code: ash::vk::Result::ERROR_DEVICE_LOST,
+            });
+        }
         let (value, index) =
             platform::submit_vulkan_raw(&self.device, &self.queue, None, None, |cmd| {
                 f(cmd.as_raw() as usize as *mut c_void)
             })?;
-        platform::wait_submission_bounded(
-            &self.device,
+        self.wait_submission(
             Some(index),
+            VULKAN_SUBMIT_TIMEOUT,
             "submit_vulkan_commands (VULKAN_SUBMIT_TIMEOUT)",
         )?;
         Ok(value)

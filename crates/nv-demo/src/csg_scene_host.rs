@@ -2537,6 +2537,50 @@ pub struct CsgGpuHost {
     last_traffic_step_ms: f32,
     active_possess: Option<PossessInfo>,
     next_vehicle_cursor: usize,
+    /// Maps active selection keys to their authoritative `WorldScene` [`csg_scene::TransformTarget`]
+    /// so even ungrouped `user_id == 0` instances transform independently.
+    gizmo_targets: std::collections::HashMap<u32, csg_scene::TransformTarget>,
+    /// Lazy rest-state transforms recorded on the first gizmo edit of each selection key for `Reset`.
+    gizmo_rest: std::collections::HashMap<u32, GizmoRestEntry>,
+    /// Drag-start snapshot held while a CSG gizmo gesture is live (prevents cumulative FP drift).
+    active_gizmo_drag: Option<ActiveCsgGizmoDrag>,
+    /// Latest committed CSG gizmo edit generation echoed back to the UI.
+    gizmo_edit_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+struct GizmoRestEntry {
+    root_pivot: Option<(u32, csg_core::Mat3x4)>,
+    members: Vec<(PackedInstanceSource, csg_core::Mat3x4)>,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCsgGizmoDrag {
+    key: u32,
+    target: csg_scene::TransformTarget,
+    start_pivot: csg_core::Mat3x4,
+    start_pivot_inv: glam::Mat4,
+    start_members: Vec<(PackedInstanceSource, csg_core::Mat3x4)>,
+    packed_slots: Vec<(usize, usize)>,
+}
+
+#[inline]
+fn mat3x4_to_glam_mat4(m: [f32; 12]) -> glam::Mat4 {
+    glam::Mat4::from_cols(
+        glam::Vec4::new(m[0], m[4], m[8], 0.0),
+        glam::Vec4::new(m[1], m[5], m[9], 0.0),
+        glam::Vec4::new(m[2], m[6], m[10], 0.0),
+        glam::Vec4::new(m[3], m[7], m[11], 1.0),
+    )
+}
+
+#[inline]
+fn glam_mat4_to_mat3x4(m: glam::Mat4) -> csg_core::Mat3x4 {
+    csg_core::Mat3x4([
+        m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x,
+        m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y,
+        m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z,
+    ])
 }
 
 /// Cached per-scene simulation counts computed once when a scene builds or spawns stress actors
@@ -2665,6 +2709,10 @@ impl CsgGpuHost {
             last_traffic_step_ms: 0.0,
             active_possess: None,
             next_vehicle_cursor: 0,
+            gizmo_targets: std::collections::HashMap::new(),
+            gizmo_rest: std::collections::HashMap::new(),
+            active_gizmo_drag: None,
+            gizmo_edit_gen: 0,
         }
     }
 
@@ -3780,10 +3828,283 @@ impl CsgGpuHost {
         })
     }
 
+    /// Resolves a picked CSG slot into both [`crate::pick::PickedObject`] and its authoritative
+    /// [`crate::gizmo_host::GizmoTargetSnapshot`], caching the exact [`csg_scene::TransformTarget`]
+    /// so ungrouped `user_id == 0` instances transform independently.
+    pub fn resolve_picked_csg_with_gizmo(
+        &mut self,
+        packed_slot: u32,
+        part_id: u32,
+        world_pos: [f32; 3],
+    ) -> Option<(crate::pick::PickedObject, crate::gizmo_host::GizmoTargetSnapshot)> {
+        let picked = self.resolve_picked_csg(packed_slot, part_id, world_pos)?;
+        let scene = self.scene.as_ref()?;
+        let slot = packed_slot as usize;
+        let gpu_inst = self.packed.instances_slice().get(slot)?;
+        let src = self
+            .packed
+            .packed_sources_slice()
+            .get(slot)
+            .copied()
+            .unwrap_or(PackedInstanceSource::NONE);
+        let object_id = picked
+            .osm
+            .map_or(OBJECT_ID_NONE, |o| o.object_id);
+        let target = if object_id != OBJECT_ID_NONE {
+            csg_scene::TransformTarget::Object(object_id)
+        } else {
+            csg_scene::TransformTarget::Instance(src)
+        };
+        let transformability = classify_csg_transformability(scene, gpu_inst, target, picked.osm);
+        let pivot_mat = scene
+            .world
+            .target_pivot(target)
+            .map_or(gpu_inst.xform, |m| m.0);
+        let trs = crate::gizmo_host::mat3x4_to_gizmo_trs(pivot_mat);
+        if transformability == crate::gizmo_host::Transformability::Editable {
+            self.gizmo_targets.insert(picked.key, target);
+        }
+        let snap = crate::gizmo_host::GizmoTargetSnapshot {
+            key: picked.key,
+            label: picked.name.clone(),
+            is_classic_fractal: false,
+            transformability,
+            translate: trs.translation.to_array(),
+            rotation: trs.rotation.to_array(),
+            scale: trs.scale.to_array(),
+            edit_gen: self.gizmo_edit_gen,
+        };
+        Some((picked, snap))
+    }
+
+    /// Applies a live or committed 3D gizmo transform to a picked CSG scene object, mutating
+    /// `WorldScene` authoritatively (including `ObjectRecord::root_pivot` and touched
+    /// `SpatialChunk::bounds`) and patching visible GPU instance buffers in lockstep.
+    pub fn apply_gizmo_transform(
+        &mut self,
+        stream: &Stream,
+        key: u32,
+        edit_gen: u64,
+        target_mat: [f32; 12],
+        commit: bool,
+        cancelled: bool,
+    ) -> Result<Option<crate::gizmo_host::GizmoTargetSnapshot>, String> {
+        let Some(target) = self.gizmo_targets.get(&key).copied().or({
+            if key & crate::pick::OBJECT_KEY_BIT != 0 {
+                Some(csg_scene::TransformTarget::Object(
+                    key & !crate::pick::OBJECT_KEY_BIT,
+                ))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(None);
+        };
+        let Some(scene) = self.scene.as_mut() else {
+            return Ok(None);
+        };
+
+        // Start drag snapshot on first live update (zero cumulative FP drift across frames).
+        if self
+            .active_gizmo_drag
+            .as_ref()
+            .is_none_or(|d| d.key != key)
+        {
+            let (pivot_opt, members) = scene.world.collect_target_xforms(target);
+            let Some(start_pivot) = pivot_opt else {
+                return Ok(None);
+            };
+            if members.is_empty() {
+                return Ok(None);
+            }
+            let root_pivot_rest = match target {
+                csg_scene::TransformTarget::Object(oid) => Some((oid, start_pivot)),
+                csg_scene::TransformTarget::Instance(_) => None,
+            };
+            self.gizmo_rest.entry(key).or_insert_with(|| GizmoRestEntry {
+                root_pivot: root_pivot_rest,
+                members: members.clone(),
+            });
+            let packed_sources = self.packed.packed_sources_slice();
+            let mut packed_slots = Vec::with_capacity(members.len());
+            for (mi, &(src, _)) in members.iter().enumerate() {
+                if let Some(slot) = packed_sources.iter().position(|&s| s == src) {
+                    packed_slots.push((mi, slot));
+                }
+            }
+            let start_pivot_inv = mat3x4_to_glam_mat4(start_pivot.0).inverse();
+            if !start_pivot_inv.is_finite() {
+                return Ok(None);
+            }
+            self.active_gizmo_drag = Some(ActiveCsgGizmoDrag {
+                key,
+                target,
+                start_pivot,
+                start_pivot_inv,
+                start_members: members,
+                packed_slots,
+            });
+        }
+
+        let Some(drag) = self.active_gizmo_drag.as_ref() else {
+            return Ok(None);
+        };
+        let (next_pivot, next_members): (csg_core::Mat3x4, Vec<(PackedInstanceSource, csg_core::Mat3x4)>) =
+            if cancelled {
+                (drag.start_pivot, drag.start_members.clone())
+            } else {
+                let delta = mat3x4_to_glam_mat4(target_mat) * drag.start_pivot_inv;
+                if !delta.is_finite() {
+                    return Ok(None);
+                }
+                let next_members = drag
+                    .start_members
+                    .iter()
+                    .map(|&(src, m0)| (src, glam_mat4_to_mat3x4(delta * mat3x4_to_glam_mat4(m0.0))))
+                    .collect();
+                (csg_core::Mat3x4(target_mat), next_members)
+            };
+
+        let root_pivot_arg = match drag.target {
+            csg_scene::TransformTarget::Object(oid) => Some((oid, next_pivot)),
+            csg_scene::TransformTarget::Instance(_) => None,
+        };
+        scene
+            .world
+            .apply_target_xforms(root_pivot_arg, &next_members);
+
+        // Patch visible packed slots in-place so OptiX IAS + `ovl_axes` update smoothly at 60 FPS.
+        let mut patched_any = false;
+        for &(mi, slot) in &drag.packed_slots {
+            if let Some(&(_, xf)) = next_members.get(mi)
+                && let Some(gpu_inst) = self.packed.instances.get_mut(slot)
+            {
+                gpu_inst.xform = xf.0;
+                if let Some(prev) = self.packed.motion_prev_xforms.get_mut(slot) {
+                    *prev = xf.0;
+                }
+                patched_any = true;
+            }
+        }
+        if patched_any {
+            self.instances_buf
+                .upload(stream, self.packed.instances_slice())?;
+            if self.packed.motion_prev_xforms.len() == self.packed.instances.len() {
+                self.prev_xforms_buf
+                    .upload(stream, self.packed.motion_prev_xforms_slice())?;
+            }
+        }
+        self.ias_dirty = true;
+
+        if commit {
+            self.gizmo_edit_gen = edit_gen;
+            self.active_gizmo_drag = None;
+            // Force a clean repack on commit so any newly visible parts / chunk bounds stay synced.
+            self.last_pack_cam = [f32::NAN; 3];
+            let trs = crate::gizmo_host::mat3x4_to_gizmo_trs(next_pivot.0);
+            return Ok(Some(crate::gizmo_host::GizmoTargetSnapshot {
+                key,
+                label: format!("Object #{key:#010x}"),
+                is_classic_fractal: false,
+                transformability: crate::gizmo_host::Transformability::Editable,
+                translate: trs.translation.to_array(),
+                rotation: trs.rotation.to_array(),
+                scale: trs.scale.to_array(),
+                edit_gen,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Restores one gizmo-edited CSG object (`Some(key)`) or every edited CSG object (`None`)
+    /// back to its original rest transforms recorded before the first drag.
+    pub fn reset_gizmo_transforms(
+        &mut self,
+        key: Option<u32>,
+    ) -> Option<crate::gizmo_host::GizmoTargetSnapshot> {
+        let scene = self.scene.as_mut()?;
+        self.active_gizmo_drag = None;
+        let mut restored_pivot = None;
+        if let Some(k) = key {
+            if let Some(entry) = self.gizmo_rest.remove(&k) {
+                scene
+                    .world
+                    .apply_target_xforms(entry.root_pivot, &entry.members);
+                self.ias_dirty = true;
+                self.last_pack_cam = [f32::NAN; 3];
+                let mat = entry
+                    .root_pivot
+                    .map(|(_, m)| m.0)
+                    .or_else(|| entry.members.first().map(|(_, m)| m.0))?;
+                let trs = crate::gizmo_host::mat3x4_to_gizmo_trs(mat);
+                self.gizmo_edit_gen = self.gizmo_edit_gen.saturating_add(1);
+                restored_pivot = Some(crate::gizmo_host::GizmoTargetSnapshot {
+                    key: k,
+                    label: format!("Object #{k:#010x}"),
+                    is_classic_fractal: false,
+                    transformability: crate::gizmo_host::Transformability::Editable,
+                    translate: trs.translation.to_array(),
+                    rotation: trs.rotation.to_array(),
+                    scale: trs.scale.to_array(),
+                    edit_gen: self.gizmo_edit_gen,
+                });
+            }
+        } else if !self.gizmo_rest.is_empty() {
+            let entries: Vec<_> = self.gizmo_rest.drain().collect();
+            for (_, entry) in entries {
+                scene
+                    .world
+                    .apply_target_xforms(entry.root_pivot, &entry.members);
+            }
+            self.gizmo_edit_gen = self.gizmo_edit_gen.saturating_add(1);
+            self.ias_dirty = true;
+            self.last_pack_cam = [f32::NAN; 3];
+        }
+        restored_pivot
+    }
+
+    /// Reads the current world-space pivot snapshot for a previously resolved CSG gizmo `key`.
+    pub fn snapshot_gizmo_target(
+        &self,
+        key: u32,
+    ) -> Option<crate::gizmo_host::GizmoTargetSnapshot> {
+        let scene = self.scene.as_ref()?;
+        let target = self.gizmo_targets.get(&key).copied().or({
+            if key & crate::pick::OBJECT_KEY_BIT != 0 {
+                Some(csg_scene::TransformTarget::Object(
+                    key & !crate::pick::OBJECT_KEY_BIT,
+                ))
+            } else {
+                None
+            }
+        })?;
+        let pivot = scene.world.target_pivot(target)?;
+        let trs = crate::gizmo_host::mat3x4_to_gizmo_trs(pivot.0);
+        Some(crate::gizmo_host::GizmoTargetSnapshot {
+            key,
+            label: format!("Object #{key:#010x}"),
+            is_classic_fractal: false,
+            transformability: crate::gizmo_host::Transformability::Editable,
+            translate: trs.translation.to_array(),
+            rotation: trs.rotation.to_array(),
+            scale: trs.scale.to_array(),
+            edit_gen: self.gizmo_edit_gen,
+        })
+    }
+
     /// The scene object behind a pick record, for the selection status (`crate::pick`).
     pub fn describe_pick(&self, rec: &crate::pick::PickRecordPod) -> crate::pick::PickedObject {
         let name = if !rec.is_csg() {
-            "classic stage geometry".to_string()
+            match rec.inst_id {
+                crate::gizmo_host::CLASSIC_FRACTAL_KEY => "Hero Fractal".to_string(),
+                crate::gizmo_host::CLASSIC_SATELLITE_KEY => {
+                    "Hero Fractal (Satellite Sphere)".to_string()
+                }
+                crate::gizmo_host::CLASSIC_FLOOR_KEY => "Stage Floor".to_string(),
+                crate::gizmo_host::CLASSIC_NEON_KEY => "Neon Ring".to_string(),
+                crate::gizmo_host::CLASSIC_OMM_KEY => "OMM Filigree Halo".to_string(),
+                _ => "classic stage geometry".to_string(),
+            }
         } else {
             self.resolve_pick(rec.inst_id, rec.world_pos)
                 .map_or_else(|| format!("Object #{:#010x}", rec.inst_id), |t| t.name)
@@ -4937,6 +5258,9 @@ impl CsgGpuHost {
         self.last_pack_omni = false;
         self.last_pack_gpu_crowd = false;
         self.active_possess = None;
+        self.gizmo_targets.clear();
+        self.gizmo_rest.clear();
+        self.active_gizmo_drag = None;
         self.next_vehicle_cursor = 0;
         self.last_traffic_bits = u32::MAX;
         self.ias_dirty = true;
@@ -5421,6 +5745,54 @@ fn fill_instance_obj_keys(
 
 /// Formats a concise, human-readable label for a picked CSG slot from its P42 provenance and
 /// scene hierarchy without exposing street addresses.
+/// Classifies whether a picked CSG target can be interactively transformed by the 3D gizmo,
+/// returning an explicit read-only reason for simulation-driven or unbounded scene geometry.
+fn classify_csg_transformability(
+    scene: &SceneBuilt,
+    gpu_inst: &GpuInstance,
+    target: csg_scene::TransformTarget,
+    osm: Option<crate::pick::OsmProvenance>,
+) -> crate::gizmo_host::Transformability {
+    use crate::gizmo_host::Transformability;
+
+    if (gpu_inst.flags & csg_scene::inst_flags::CROWD_BONE) != 0 {
+        return Transformability::ReadOnly("Crowd actor is simulation-driven");
+    }
+    if let Some(comp) = scene.world.library.compounds.get(gpu_inst.compound_id as usize)
+        && (comp.flags & csg_core::abi::compound_flags::UNBOUNDED) != 0
+    {
+        return Transformability::ReadOnly("Infinite ground plane");
+    }
+    if let csg_scene::TransformTarget::Object(oid) = target
+        && let Some(obj) = scene.world.objects().get(oid as usize)
+    {
+        match obj.pivot_source {
+            csg_scene::ObjectPivotSource::CrowdActor { .. } => {
+                return Transformability::ReadOnly("Crowd actor is simulation-driven");
+            }
+            csg_scene::ObjectPivotSource::TrafficVehicle { .. } => {
+                return Transformability::ReadOnly("Traffic vehicle is simulation-driven");
+            }
+            csg_scene::ObjectPivotSource::Static | csg_scene::ObjectPivotSource::DynamicInstance(_) => {}
+        }
+    }
+    if let Some(prov) = osm {
+        match prov.source {
+            OsmFeatureClass::DynamicActor => {
+                return Transformability::ReadOnly("Crowd actor is simulation-driven");
+            }
+            OsmFeatureClass::DynamicVehicle => {
+                return Transformability::ReadOnly("Traffic vehicle is simulation-driven");
+            }
+            OsmFeatureClass::DynamicRig => {
+                return Transformability::ReadOnly("Animated rail rig");
+            }
+            _ => {}
+        }
+    }
+    Transformability::Editable
+}
+
 fn format_picked_csg_name(
     scene: &SceneBuilt,
     src: PackedInstanceSource,

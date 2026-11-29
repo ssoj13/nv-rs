@@ -34,6 +34,7 @@ mod flight;
 mod flight_stats;
 mod fractal_presets;
 mod frame_plan_runner;
+mod gizmo_host;
 mod gpu_export;
 mod is_counters;
 mod mp4_muxer;
@@ -64,8 +65,8 @@ use winit::window::{Window, WindowId};
 mod demo_app {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, mpsc};
 
     use crate::app_events::{
         AppBus, INTERACTION_SETTLE_WINDOW, OceanParams, PossessInfo, RenderControl, RenderEvent,
@@ -1909,10 +1910,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             },
         );
         let idx = interop.queue().submit(Some(enc.finish()));
-        if let Err(e) = interop.device().poll(wgpu::PollType::Wait {
-            submission_index: Some(idx),
-            timeout: Some(GPU_COPY_WAIT_TIMEOUT),
-        }) {
+        if let Err(e) = interop.wait_submission(
+            Some(idx),
+            GPU_COPY_WAIT_TIMEOUT,
+            "still GPU copy wait",
+        ) {
             return Err(format!("still GPU copy wait failed: {e}"));
         }
         Ok(PitchedDeviceImage {
@@ -1951,7 +1953,12 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             })
         }
 
-        fn copy_from_device(&mut self, src_ptr: u64, bytes: usize) -> Result<(), String> {
+        fn copy_from_device(
+            &mut self,
+            src_ptr: u64,
+            bytes: usize,
+            copy_stream: Option<&cuda_core::Stream>,
+        ) -> Result<(), String> {
             if src_ptr == 0 || bytes == 0 || bytes > self.cap {
                 return Err(format!(
                     "invalid CUDA D2D export copy (src={src_ptr:#x}, bytes={bytes}, cap={})",
@@ -1961,20 +1968,35 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             self.cuda
                 .bind_to_thread()
                 .map_err(|e| format!("CUDA bind failed: {e}"))?;
-            // SAFETY: `src_ptr` and `self.ptr` are valid CUDA allocations of at least `bytes` bytes.
-            let res = unsafe { cuda_bindings::cuMemcpyDtoD_v2(self.ptr, src_ptr, bytes) };
-            if res != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-                return Err(format!("cuMemcpyDtoD_v2({bytes}) failed ({res:?})"));
-            }
-            // A device-to-device `cuMemcpy` returns before the copy has run (legacy stream). The
-            // source may be reused by wgpu right after this returns and the export thread reads
-            // the copy on a non-blocking stream that does not order after the legacy stream, so
-            // wait for the legacy stream here. Non-blocking streams (the render worker) are not
-            // waited on.
-            // SAFETY: the null handle names the legacy default stream of the bound context.
-            let res = unsafe { cuda_bindings::cuStreamSynchronize(std::ptr::null_mut()) };
-            if res != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-                return Err(format!("cuStreamSynchronize after D2D copy failed ({res:?})"));
+            if let Some(stream) = copy_stream {
+                // Use a dedicated non-blocking stream so export D2D copies never implicitly
+                // serialize with the legacy default stream or stall OptiX launches.
+                // SAFETY: `src_ptr` and `self.ptr` are valid CUDA allocations of at least `bytes` bytes.
+                let res = unsafe {
+                    cuda_bindings::cuMemcpyDtoDAsync_v2(
+                        self.ptr,
+                        src_ptr,
+                        bytes,
+                        stream.cu_stream(),
+                    )
+                };
+                if res != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+                    return Err(format!("cuMemcpyDtoDAsync_v2({bytes}) failed ({res:?})"));
+                }
+                stream
+                    .synchronize()
+                    .map_err(|e| format!("export copy stream sync failed: {e}"))?;
+            } else {
+                // SAFETY: `src_ptr` and `self.ptr` are valid CUDA allocations of at least `bytes` bytes.
+                let res = unsafe { cuda_bindings::cuMemcpyDtoD_v2(self.ptr, src_ptr, bytes) };
+                if res != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+                    return Err(format!("cuMemcpyDtoD_v2({bytes}) failed ({res:?})"));
+                }
+                // SAFETY: the null handle names the legacy default stream of the bound context.
+                let res = unsafe { cuda_bindings::cuStreamSynchronize(std::ptr::null_mut()) };
+                if res != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+                    return Err(format!("cuStreamSynchronize after D2D copy failed ({res:?})"));
+                }
             }
             Ok(())
         }
@@ -2106,10 +2128,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     /// and NVENC MP4 recording/muxing off the 60 Hz UI thread.
     struct ExportWorker {
         cuda: Arc<cuda_core::Context>,
+        copy_stream: Option<Arc<cuda_core::Stream>>,
         tx: Option<mpsc::Sender<ExportJob>>,
         handle: Option<JoinHandle<()>>,
         device_pool: Arc<Mutex<Vec<OwnedDeviceBytes>>>,
-        video_in_flight: Arc<AtomicUsize>,
+        /// `(in_flight_video_frames, space_available)` enforcing strict bounded VRAM backpressure
+        /// for both real-time drop mode and fixed-FPS / playlist recording (`<= MAX_VIDEO_FRAMES_IN_FLIGHT`).
+        video_gate: Arc<(Mutex<usize>, Condvar)>,
         video_frames: Arc<AtomicU64>,
         video_failed_session: Arc<AtomicU64>,
         next_session_id: u64,
@@ -2118,14 +2143,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     impl ExportWorker {
         fn spawn(cuda: Arc<cuda_core::Context>, bus: AppBus) -> Self {
             let (tx, rx) = mpsc::channel::<ExportJob>();
+            let copy_stream = cuda.new_stream().ok();
             let device_pool: Arc<Mutex<Vec<OwnedDeviceBytes>>> = Arc::new(Mutex::new(Vec::new()));
-            let video_in_flight = Arc::new(AtomicUsize::new(0));
+            let video_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
             let video_frames = Arc::new(AtomicU64::new(0));
             let video_failed_session = Arc::new(AtomicU64::new(0));
 
             let w_cuda = Arc::clone(&cuda);
             let w_pool = Arc::clone(&device_pool);
-            let w_in_flight = Arc::clone(&video_in_flight);
+            let w_gate = Arc::clone(&video_gate);
             let w_frames = Arc::clone(&video_frames);
             let w_failed = Arc::clone(&video_failed_session);
 
@@ -2294,7 +2320,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                                     }
                                 }
                                 recycle_buf(&w_pool, buf);
-                                w_in_flight.fetch_sub(1, Ordering::AcqRel);
+                                {
+                                    let (lock, cvar) = &*w_gate;
+                                    let mut in_flight =
+                                        lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    *in_flight = in_flight.saturating_sub(1);
+                                    cvar.notify_all();
+                                }
                             }
                             ExportJob::FinishVideo { session_id, reason } => {
                                 if let Some((cur_id, rec)) = active_video.take() {
@@ -2323,7 +2355,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                             }
                         }
                     }
-                    // Drop pooled CUDA buffers on the worker thread before exiting.
+                    // Wake any blocked fixed-FPS producer and drop pooled CUDA buffers before exiting.
+                    {
+                        let (lock, cvar) = &*w_gate;
+                        let mut in_flight = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *in_flight = 0;
+                        cvar.notify_all();
+                    }
                     let mut guard = w_pool.lock().unwrap_or_else(|e| e.into_inner());
                     guard.clear();
                 })
@@ -2331,10 +2369,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
             Self {
                 cuda,
+                copy_stream,
                 tx: handle.as_ref().map(|_| tx),
                 handle,
                 device_pool,
-                video_in_flight,
+                video_gate,
                 video_frames,
                 video_failed_session,
                 next_session_id: 0,
@@ -2353,7 +2392,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 Some(b) => b,
                 None => OwnedDeviceBytes::alloc(&self.cuda, bytes)?,
             };
-            buf.copy_from_device(src_ptr, bytes)?;
+            buf.copy_from_device(src_ptr, bytes, self.copy_stream.as_deref())?;
             Ok(buf)
         }
 
@@ -2462,27 +2501,63 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             duration_secs: f64,
             allow_drop_when_full: bool,
         ) -> Result<bool, String> {
-            if allow_drop_when_full
-                && self.video_in_flight.load(Ordering::Acquire) >= MAX_VIDEO_FRAMES_IN_FLIGHT
+            // Reserve a bounded in-flight slot *before* copying/allocating VRAM so long MP4
+            // recordings (both real-time and fixed-FPS / FlightPlayer) can never accumulate
+            // unbounded `OwnedDeviceBytes` allocations and exhaust GPU VRAM.
             {
-                return Ok(false);
+                let (lock, cvar) = &*self.video_gate;
+                let mut in_flight = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *in_flight >= MAX_VIDEO_FRAMES_IN_FLIGHT {
+                    if allow_drop_when_full {
+                        return Ok(false);
+                    }
+                    let (guard, timeout) = cvar
+                        .wait_timeout_while(in_flight, GPU_COPY_WAIT_TIMEOUT, |c| {
+                            *c >= MAX_VIDEO_FRAMES_IN_FLIGHT
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    in_flight = guard;
+                    if timeout.timed_out() && *in_flight >= MAX_VIDEO_FRAMES_IN_FLIGHT {
+                        return Err("Video encoder backpressure timeout".to_string());
+                    }
+                }
+                *in_flight += 1;
             }
-            let bytes = (img.pitch_px as usize)
+            let release_slot = || {
+                let (lock, cvar) = &*self.video_gate;
+                let mut in_flight = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *in_flight = in_flight.saturating_sub(1);
+                cvar.notify_all();
+            };
+
+            let bytes = match (img.pitch_px as usize)
                 .checked_mul(img.height as usize)
                 .and_then(|px| px.checked_mul(img.fmt.bytes_per_pixel() as usize))
-                .ok_or_else(|| "video frame buffer size overflow".to_string())?;
-            let buf = self.acquire_device_copy(img.ptr, bytes)?;
+            {
+                Some(b) => b,
+                None => {
+                    release_slot();
+                    return Err("video frame buffer size overflow".to_string());
+                }
+            };
+            let buf = match self.acquire_device_copy(img.ptr, bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    release_slot();
+                    return Err(e);
+                }
+            };
             let Some(ref tx) = self.tx else {
+                release_slot();
                 return Err("Export worker unavailable".to_string());
             };
-            self.video_in_flight.fetch_add(1, Ordering::AcqRel);
             if let Err(e) = tx.send(ExportJob::PushVideoFrame {
                 session_id,
                 buf,
                 pitch_px: img.pitch_px,
                 duration_secs,
             }) {
-                self.video_in_flight.fetch_sub(1, Ordering::AcqRel);
+                release_slot();
                 return Err(format!("Export worker disconnected: {e}"));
             }
             Ok(true)
@@ -2963,6 +3038,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         desired_vp_size: (f32, f32),
         last_resize_at: Instant,
         front_buf_idx: usize,
+        /// Latest `wgpu` submission that read each `SharedBuffer` slot (`0`/`1`), waited on before
+        /// sending `RenderControl::ReturnBuffer` so CUDA never overwrites external memory still
+        /// in flight on the Vulkan queue.
+        buf_vulkan_sub: [Option<wgpu::SubmissionIndex>; 2],
         has_frame: bool,
         viewport_tex_dirty: bool,
         dlss_dirty: bool,
@@ -3039,6 +3118,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         possess_saved_projection: Option<crate::renderer::CameraProjection>,
         viewport_toolbar: crate::viewport_toolbar::ToolbarState,
         possess_toolbar: crate::viewport_toolbar::PossessToolbar,
+        gizmo_host: crate::gizmo_host::ViewportGizmoHost,
+        last_sent_pause_fractal_spin: bool,
         tod_transition: Option<TodTransition>,
         /// Set once the render worker reported `Fatal` or ended; no render work is sent after it.
         render_fatal: Option<String>,
@@ -3111,10 +3192,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 eprintln!("nv-demo render thread join error: {e:?}");
             }
             // Drain any in-flight Vulkan queue work before `Surface` unconfigures/drops.
-            if let Err(e) = self.interop.device().poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(GPU_COPY_WAIT_TIMEOUT),
-            }) {
+            // Skip if already unwinding or if the GPU device was lost (`wgpu 30` panics in `poll`).
+            if !std::thread::panicking()
+                && !self.interop.is_device_lost()
+                && let Err(e) = self.interop.wait_submission(
+                    None,
+                    GPU_COPY_WAIT_TIMEOUT,
+                    "DemoApp::drop drain",
+                )
+            {
                 eprintln!("nv-demo wgpu poll in Drop failed: {e}");
             }
         }
@@ -3661,6 +3747,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 possess_auto_level: true,
                 possess_zoom_offset: 0.0,
                 flight_path_overlay: None,
+                pause_fractal_spin: false,
             });
             let render_thread = spawn_render_thread(
                 Arc::clone(interop.cuda_context()),
@@ -3753,6 +3840,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 desired_vp_size: (DEFAULT_W as f32, DEFAULT_H as f32),
                 last_resize_at: Instant::now(),
                 front_buf_idx: 0,
+                buf_vulkan_sub: [None, None],
                 has_frame: false,
                 viewport_tex_dirty: false,
                 dlss_dirty: false,
@@ -3830,6 +3918,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 possess_toolbar: crate::viewport_toolbar::PossessToolbar::new(
                     persisted.viewport_toolbar.possess_bar,
                 ),
+                gizmo_host: {
+                    let mut gh = crate::gizmo_host::ViewportGizmoHost::default();
+                    gh.tool = persisted.viewport_toolbar.viewport_tool;
+                    gh.space = persisted.viewport_toolbar.gizmo_space;
+                    gh
+                },
+                last_sent_pause_fractal_spin: false,
                 tod_transition: None,
                 render_fatal: None,
                 resize_acked: true,
@@ -3948,6 +4043,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 crate::ui::apply_csg_time_of_day_preset(&mut self.settings, tod_u32);
             }
             self.pending_scene_auto_frame = None;
+            self.gizmo_host.clear_on_scene_switch();
+            self.bus.publish_live_gizmo_xform(None);
             if self.possess_info.is_some() {
                 self.send_render(RenderControl::EjectPossess);
             }
@@ -4386,6 +4483,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     edge: self.viewport_toolbar.edge,
                     expanded: self.viewport_toolbar.expanded,
                     possess_bar: self.possess_toolbar.prefs,
+                    viewport_tool: self.gizmo_host.tool,
+                    gizmo_space: self.gizmo_host.space,
                 },
                 dock: match crate::persist::dock_state_to_value(&self.dock_state) {
                     Ok(v) => Some(v),
@@ -4556,10 +4655,33 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         self.resize_acked = true;
                         self.shutter_in_flight = false;
                         if self.has_frame && self.front_buf_idx != msg.buf_idx {
-                            self.bus.send_render(RenderControl::ReturnBuffer {
-                                buf_idx: self.front_buf_idx,
-                                gen_id: self.buf_gen,
-                            });
+                            let old_idx = self.front_buf_idx;
+                            let mut safe_to_return = true;
+                            if let Some(sub) = self.buf_vulkan_sub[old_idx].take()
+                                && let Err(e) = self.interop.wait_submission(
+                                    Some(sub),
+                                    GPU_COPY_WAIT_TIMEOUT,
+                                    "ReturnBuffer Vulkan->CUDA fence",
+                                )
+                            {
+                                eprintln!("nv-demo ReturnBuffer Vulkan fence failed: {e}");
+                                if self.interop.is_device_lost() {
+                                    safe_to_return = false;
+                                    let detail = self
+                                        .interop
+                                        .device_lost_message()
+                                        .unwrap_or_else(|| e.to_string());
+                                    self.render_fatal = Some(format!(
+                                        "GPU device lost ({detail}) — restart nv-demo"
+                                    ));
+                                }
+                            }
+                            if safe_to_return {
+                                self.bus.send_render(RenderControl::ReturnBuffer {
+                                    buf_idx: old_idx,
+                                    gen_id: self.buf_gen,
+                                });
+                            }
                         }
                         self.front_buf_idx = msg.buf_idx;
                         self.has_frame = true;
@@ -4568,6 +4690,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         self.accum_count = msg.accum_count;
                         self.total_samples = msg.total_samples;
                         self.last_jitter = msg.jitter;
+                        self.gizmo_host.last_fractal_spin_deg = msg.fractal_spin_deg;
                         self.rt_ms = msg.rt_ms;
                         self.denoise_ms = msg.denoise_ms;
                         self.bloom_ms = msg.bloom_ms;
@@ -4689,7 +4812,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                     RenderEvent::IsCounts(c) => frame_is_counts = Some(*c),
                     RenderEvent::SelectionChanged(sel) => {
-                        self.last_saved_msg = Some(crate::pick::selection_status(sel));
+                        self.gizmo_host
+                            .on_selection_changed(sel.gizmo_target.clone());
+                        if sel.active.is_some() || sel.keys.is_empty() {
+                            self.last_saved_msg = Some(crate::pick::selection_status(sel));
+                        }
                     }
                     RenderEvent::PossessChanged(info) => {
                         if let Some(pinfo) = info {
@@ -4932,6 +5059,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 possess_zoom_offset: &mut self.possess_zoom_offset,
                 viewport_toolbar: &mut self.viewport_toolbar,
                 possess_toolbar: &mut self.possess_toolbar,
+                gizmo_host: &mut self.gizmo_host,
+                render_camera: self.last_sent_camera,
                 pick_possess_mode: &mut self.pick_possess_mode,
                 smart_view_seed: &mut self.smart_view_seed,
                 last_smart_view: self.last_smart_view,
@@ -5365,6 +5494,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         self.render_w = target_w;
                         self.render_h = target_h;
                         self.buf_gen = self.buf_gen.wrapping_add(1);
+                        self.buf_vulkan_sub = [None, None];
                         self.shutter_in_flight = false;
                         self.has_frame = false;
                         self.viewport_tex_dirty = false;
@@ -6013,6 +6143,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     self.video_recorder.is_some() || self.is_recording_exv;
             }
             if let Some((scene_idx, variant_idx)) = select_scene_target {
+                self.gizmo_host.clear_on_scene_switch();
+                self.bus.publish_live_gizmo_xform(None);
                 self.pending_scene_auto_frame =
                     scene_auto_frame_target(self.loaded_scene_key, (scene_idx, variant_idx));
                 if scene_idx == 0 {
@@ -6198,6 +6330,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     self.last_sent_camera = final_cam;
                     self.last_sent_possess_look = possess_look;
                     self.last_sent_flight_overlay_key = flight_ovl_key;
+                    let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
+                    self.last_sent_pause_fractal_spin = pause_fractal_spin;
                     self.publish_state(RenderStateSnapshot {
                         settings: final_settings,
                         camera: final_cam,
@@ -6208,6 +6342,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         possess_auto_level: self.possess_auto_level,
                         possess_zoom_offset: self.possess_zoom_offset,
                         flight_path_overlay,
+                        pause_fractal_spin,
                     });
                     self.shutter_in_flight = true;
                     match stop_playlist_record {
@@ -6232,15 +6367,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     let (flight_ovl_key, flight_path_overlay) =
                         self.resolve_flight_path_overlay(&effective_settings);
                     let flight_overlay_changed = flight_ovl_key != self.last_sent_flight_overlay_key;
+                    let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
                     if reset_accum_requested
                         || effective_settings != self.last_sent_settings
                         || possess_look != self.last_sent_possess_look
                         || flight_overlay_changed
+                        || pause_fractal_spin != self.last_sent_pause_fractal_spin
                     {
                         self.interacting_until = None;
                         self.last_sent_settings = effective_settings;
                         self.last_sent_possess_look = possess_look;
                         self.last_sent_flight_overlay_key = flight_ovl_key;
+                        self.last_sent_pause_fractal_spin = pause_fractal_spin;
                         self.publish_state(RenderStateSnapshot {
                             settings: effective_settings,
                             camera: self.last_sent_camera,
@@ -6251,6 +6389,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                             possess_auto_level: self.possess_auto_level,
                             possess_zoom_offset: self.possess_zoom_offset,
                             flight_path_overlay,
+                            pause_fractal_spin,
                         });
                     }
                 }
@@ -6306,12 +6445,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let (flight_ovl_key, flight_path_overlay) =
                     self.resolve_flight_path_overlay(&effective_settings);
                 let flight_overlay_changed = flight_ovl_key != self.last_sent_flight_overlay_key;
+                let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
                 if reset_accum_requested
                     || cut_reset
                     || effective_settings != self.last_sent_settings
                     || cam_frame != self.last_sent_camera
                     || possess_look != self.last_sent_possess_look
                     || flight_overlay_changed
+                    || pause_fractal_spin != self.last_sent_pause_fractal_spin
                 {
                     let automated_motion = self.any_recording()
                         || self.demo_anim.is_running()
@@ -6326,6 +6467,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     self.last_sent_camera = cam_frame;
                     self.last_sent_possess_look = possess_look;
                     self.last_sent_flight_overlay_key = flight_ovl_key;
+                    self.last_sent_pause_fractal_spin = pause_fractal_spin;
                     self.publish_state(RenderStateSnapshot {
                         settings: effective_settings,
                         camera: cam_frame,
@@ -6336,11 +6478,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         possess_auto_level: self.possess_auto_level,
                         possess_zoom_offset: self.possess_zoom_offset,
                         flight_path_overlay,
+                        pause_fractal_spin,
                     });
                 }
             }
 
             // 5. wgpu present (copy latest SharedBuffer -> display_texture + render egui).
+            if self.interop.is_device_lost() {
+                if self.render_fatal.is_none() {
+                    let detail = self
+                        .interop
+                        .device_lost_message()
+                        .unwrap_or_else(|| "driver reset / TDR".to_string());
+                    self.render_fatal = Some(format!(
+                        "GPU device lost ({detail}) — restart nv-demo"
+                    ));
+                }
+                return;
+            }
             // F02: a frame without a surface texture (resize, minimize, timeout) skips only the
             // surface draw and present. Texture deltas, platform output, cursor commands, window
             // captures and recorder pushes below still run, or glyph-atlas patches, the one-shot
@@ -7007,18 +7162,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
 
             let frame_submission = self.interop.queue().submit(Some(encoder.finish()));
-            // F27: the copies below are read by CUDA, so wait for this submission only, bounded:
-            // a GPU hang drops the capture with a message instead of freezing the UI thread.
-            let frame_copy_wait = wgpu::PollType::Wait {
-                submission_index: Some(frame_submission),
-                timeout: Some(GPU_COPY_WAIT_TIMEOUT),
-            };
+            if self.has_frame {
+                self.buf_vulkan_sub[self.front_buf_idx] = Some(frame_submission.clone());
+            }
 
             if win_gpu_copied && let Some(ref cap) = self.window_capture {
                 let poll_err = self
                     .interop
-                    .device()
-                    .poll(frame_copy_wait.clone())
+                    .wait_submission(
+                        Some(frame_submission.clone()),
+                        GPU_COPY_WAIT_TIMEOUT,
+                        "window capture GPU copy wait",
+                    )
                     .err();
                 if let Some(e) = poll_err {
                     eprintln!("nv-demo wgpu poll (window capture) failed: {e}");
@@ -7140,7 +7295,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let mut waiting_for_hdr = false;
                 let mut stop_reason: Option<String> = None;
                 let (src_ptr, src_pitch, dims_ok) = if rec_gpu_copied {
-                    if let Err(e) = self.interop.device().poll(frame_copy_wait) {
+                    if let Err(e) = self.interop.wait_submission(
+                        Some(frame_submission),
+                        GPU_COPY_WAIT_TIMEOUT,
+                        "video GPU copy wait",
+                    ) {
                         stop_reason = Some(format!("Video GPU poll failed: {e}"));
                         (0, 0, false)
                     } else {

@@ -1100,6 +1100,17 @@ pub enum RenderControl {
         /// Directory for every frame's displayed image as PNG (`bench::BenchRailArgs::png_dir`).
         png_dir: Option<std::path::PathBuf>,
     },
+    /// Commit or cancel an interactive 3D gizmo edit on a picked CSG scene object.
+    CommitObjectTransform {
+        edit_gen: u64,
+        key: u32,
+        cancelled: bool,
+        target_mat: [f32; 12],
+    },
+    /// Restore a previously gizmo-edited CSG object back to its original scene transform.
+    ResetSelectedTransform { key: u32 },
+    /// Restore all gizmo-edited CSG objects in the active scene back to their original transforms.
+    ResetAllSceneTransforms,
     /// Gracefully terminate the render worker thread.
     Shutdown,
 }
@@ -1164,6 +1175,9 @@ pub struct RenderStateSnapshot {
     /// Cached sampled flight path overlay data (`None` when the `FlightPath` overlay is off or no
     /// track is active), shared via `Arc` so 60 Hz UI snapshot publishes never resample or allocate.
     pub flight_path_overlay: Option<Arc<crate::overlay::FlightPathOverlayData>>,
+    /// True while the user is actively dragging the Hero Fractal with the 3D gizmo so `auto_rotate`
+    /// pauses cleanly without fighting the manipulator.
+    pub pause_fractal_spin: bool,
 }
 
 /// Lost-wakeup-immune condvar waking the OptiX worker whenever a command or state snapshot arrives.
@@ -1219,6 +1233,8 @@ pub struct AppBus {
     /// Latest-state coalescing slot for live compile / CSG scene build / IAS progress published
     /// by the OptiX render worker and polled by the 60 Hz UI loop.
     pub build_progress: StateSlot<Option<SceneBuildProgress>>,
+    /// Latest-state coalescing slot for 60 Hz live CSG object transforms during 3D gizmo drags.
+    pub live_gizmo_xform: StateSlot<Option<crate::gizmo_host::LiveGizmoXform>>,
     /// Condvar waker wired to `render_bus` and `state` updates.
     pub render_wake: RenderWake,
 }
@@ -1231,6 +1247,7 @@ impl AppBus {
         let event_bus = EventBus::with_capacity(256);
         let state = StateSlot::new(initial_state);
         let build_progress = StateSlot::new(None);
+        let live_gizmo_xform = StateSlot::new(None);
         let render_wake = RenderWake::default();
 
         let wake_for_bus = render_wake.clone();
@@ -1242,8 +1259,23 @@ impl AppBus {
             event_bus,
             state,
             build_progress,
+            live_gizmo_xform,
             render_wake,
         }
+    }
+
+    /// Publishes a coalesced live CSG transform during a 3D gizmo drag and wakes the render thread.
+    #[inline]
+    pub fn publish_live_gizmo_xform(&self, xform: Option<crate::gizmo_host::LiveGizmoXform>) -> u64 {
+        let seq = self.live_gizmo_xform.publish(xform);
+        self.render_wake.notify();
+        seq
+    }
+
+    /// Loads the latest coalesced live CSG transform slot.
+    #[inline]
+    pub fn load_live_gizmo_xform(&self) -> Arc<Option<crate::gizmo_host::LiveGizmoXform>> {
+        self.live_gizmo_xform.load()
     }
 
     /// Publishes the latest [`SceneBuildProgress`] (`None` when steady-state rendering resumes).
@@ -1343,6 +1375,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         };
         let bus = AppBus::new(initial);
 
@@ -1361,6 +1394,7 @@ mod tests {
                 possess_auto_level: true,
                 possess_zoom_offset: 0.0,
                 flight_path_overlay: None,
+                pause_fractal_spin: false,
             });
         }
 
@@ -1384,6 +1418,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         };
         let bus = AppBus::new(initial);
         let mut scratch = Vec::with_capacity(16);
@@ -1468,6 +1503,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         });
         let mut scratch = Vec::with_capacity(4);
 
@@ -1580,6 +1616,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         });
         assert!(bus.load_build_progress().is_none());
         bus.publish_build_progress(Some(indet));
@@ -1836,6 +1873,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         });
         let mut scratch = Vec::with_capacity(4);
         bus.send_render(RenderControl::SetOceanParams(dirty));
@@ -1872,6 +1910,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         });
         bus.emit_ui(UiCommand::ClearSceneCache);
         bus.send_render(RenderControl::SetAssetParams(params.clone()));
@@ -1944,6 +1983,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            pause_fractal_spin: false,
         });
         let path = PathBuf::from("renders/test_clip.exv");
         let telemetry = ExvRecordTelemetry {

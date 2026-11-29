@@ -709,6 +709,33 @@ pub(crate) fn poll_wait_error(what: &'static str, err: wgpu::PollError) -> Error
     }
 }
 
+/// Waits for submission `index` of `device` (`None`: the most recent one), at most `timeout`.
+///
+/// Why `catch_unwind`: `wgpu 30.0.2`'s `Device::poll` invokes `handle_error_fatal` (panicking
+/// with `"Parent device is lost"`) instead of returning `Err(PollError)` after a GPU reset / TDR.
+/// Converting that panic into `Error::Vulkan { code: ERROR_DEVICE_LOST }` prevents crashes and
+/// eliminates double-panic aborts inside `Drop` (`SharedBuffer`, `SharedTexture`, `InteropSemaphore`).
+pub(crate) fn wait_submission_with_timeout(
+    device: &wgpu::Device,
+    index: Option<wgpu::SubmissionIndex>,
+    timeout: std::time::Duration,
+    what: &'static str,
+) -> Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        device.poll(wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: Some(timeout),
+        })
+    })) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(poll_wait_error(what, err)),
+        Err(_) => Err(Error::Vulkan {
+            call: what,
+            code: vk::Result::ERROR_DEVICE_LOST,
+        }),
+    }
+}
+
 /// Waits for submission `index` of `device` (`None`: the most recent one), at most
 /// [`VULKAN_SUBMIT_TIMEOUT`](crate::VULKAN_SUBMIT_TIMEOUT). The single bounded-wait path for every
 /// blocking `wgpu` poll in this crate.
@@ -717,13 +744,7 @@ pub(crate) fn wait_submission_bounded(
     index: Option<wgpu::SubmissionIndex>,
     what: &'static str,
 ) -> Result<()> {
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: index,
-            timeout: Some(crate::VULKAN_SUBMIT_TIMEOUT),
-        })
-        .map(|_| ())
-        .map_err(|err| poll_wait_error(what, err))
+    wait_submission_with_timeout(device, index, crate::VULKAN_SUBMIT_TIMEOUT, what)
 }
 
 /// The teardown status [`record_drop_failure`] stores for `err`.
@@ -751,6 +772,10 @@ pub(crate) fn wait_for_submission(
     op: &'static str,
 ) {
     if index.is_none() {
+        return;
+    }
+    if std::thread::panicking() {
+        teardown::record(Library::NvWgpu, op, TEARDOWN_STEP_FAILED);
         return;
     }
     if let Err(err) = wait_submission_bounded(device, index, op) {

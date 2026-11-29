@@ -321,6 +321,9 @@ pub struct SelectionInfo {
     pub keys: Vec<u32>,
     /// The object the last pick resolved to (`None` after a clear or a miss).
     pub active: Option<PickedObject>,
+    /// Authoritative 3D transform gizmo target snapshot for the active selection (`None` when
+    /// cleared or when no target is transformable).
+    pub gizmo_target: Option<crate::gizmo_host::GizmoTargetSnapshot>,
 }
 
 /// Status-line text for a selection change, including [`OsmProvenance::format_label`] when the
@@ -446,9 +449,9 @@ mod tests {
     #[test]
     fn status_names_the_active_object() {
         let obj = PickedObject { key: 7, name: "robotaxi".into(), part_id: 2, world_pos: [1.0, 2.0, 3.0], osm: None };
-        let one = SelectionInfo { keys: vec![7], active: Some(obj.clone()) };
+        let one = SelectionInfo { keys: vec![7], active: Some(obj.clone()), gizmo_target: None };
         assert!(selection_status(&one).starts_with("Selected robotaxi (key 0x00000007, part 2)"));
-        let many = SelectionInfo { keys: vec![1, 7], active: Some(obj) };
+        let many = SelectionInfo { keys: vec![1, 7], active: Some(obj), gizmo_target: None };
         assert!(selection_status(&many).starts_with("2 objects selected; last: robotaxi"));
         assert_eq!(selection_status(&SelectionInfo::default()), "Selection cleared");
     }
@@ -553,12 +556,12 @@ mod tests {
             world_pos: [10.0, 20.0, 30.0],
             osm: Some(bldg),
         };
-        let one = SelectionInfo { keys: vec![obj.key], active: Some(obj.clone()) };
+        let one = SelectionInfo { keys: vec![obj.key], active: Some(obj.clone()), gizmo_target: None };
         assert_eq!(
             selection_status(&one),
             "Selected AptBlock [Building/Apartments way/12345 obj#42] (key 0x8000002a, part 3) at (10.0, 20.0, 30.0)"
         );
-        let many = SelectionInfo { keys: vec![1, obj.key], active: Some(obj) };
+        let many = SelectionInfo { keys: vec![1, obj.key], active: Some(obj), gizmo_target: None };
         assert_eq!(
             selection_status(&many),
             "2 objects selected; last: AptBlock [Building/Apartments way/12345 obj#42] (key 0x8000002a)"

@@ -343,6 +343,19 @@ extern "C" __global__ void scatter_crowd_to_csg_and_optix(
     }
 
     BridgeBoneOutPod pod = src_bones[gidx];
+    bool xform_ok = true;
+    for (int k = 0; k < 12; ++k) {
+        if (!isfinite(pod.xform[k])) {
+            xform_ok = false;
+            break;
+        }
+    }
+    if (!xform_ok) {
+        for (int k = 0; k < 12; ++k) {
+            pod.xform[k] = (k == 0 || k == 5 || k == 10) ? 1.0f : 0.0f;
+        }
+        pod.flags &= ~1u;
+    }
     const bool visible = (pod.flags & 1u) != 0u;
     if (visible) {
         pod.flags |= extra_csg_flags;

@@ -92,7 +92,7 @@ impl Default for ToolbarState {
         Self {
             edge: ToolbarEdge::Top,
             expanded: true,
-            measured_extent: 560.0,
+            measured_extent: 710.0,
             measured_vertical_width: 118.0,
             measured_vertical_height: 360.0,
         }
@@ -115,7 +115,7 @@ pub fn compute_toolbar_target_size(
             let eff = if state.measured_extent > collapsed_extent {
                 state.measured_extent
             } else {
-                560.0
+                710.0
             };
             eff.clamp(collapsed_extent, max_horiz)
         } else {

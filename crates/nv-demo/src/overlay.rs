@@ -1380,8 +1380,8 @@ mod tests {
     }
 
     #[test]
-    fn overlay_kinds_have_five_distinct_bits_and_labels() {
-        assert_eq!(OverlayKind::ALL.len(), 5);
+    fn overlay_kinds_have_six_distinct_bits_and_labels() {
+        assert_eq!(OverlayKind::ALL.len(), 6);
         let mut mask = 0u32;
         for kind in OverlayKind::ALL {
             let bit = kind.bit();
@@ -1395,6 +1395,8 @@ mod tests {
         assert_eq!(OverlayKind::FlightPath.bit(), 1 << 3);
         assert_eq!(OverlayKind::FlightPath.label(), "Flight Path");
         assert_eq!(OverlayKind::Adas.bit(), 1 << 4);
+        assert_eq!(OverlayKind::PedSafety.bit(), 1 << 5);
+        assert!(OverlayKind::PedSafety.label().contains("Pedestrian Safety"));
     }
 
     #[test]

@@ -183,6 +183,10 @@ pub struct PersistedToolbar {
     pub expanded: bool,
     /// The user's possession-toolbar choices (manual collapse, pin).
     pub possess_bar: crate::viewport_toolbar::PossessBarPrefs,
+    /// Active Maya-style viewport tool (`Q` Select / `W` Move / `E` Rotate / `R` Scale).
+    pub viewport_tool: crate::gizmo_host::ViewportTool,
+    /// Coordinate space for the 3D transform gizmo (`Local` / `Global`).
+    pub gizmo_space: crate::gizmo_host::GizmoSpaceMode,
 }
 
 impl Default for PersistedToolbar {
@@ -192,6 +196,8 @@ impl Default for PersistedToolbar {
             edge: d.edge,
             expanded: d.expanded,
             possess_bar: crate::viewport_toolbar::PossessBarPrefs::default(),
+            viewport_tool: crate::gizmo_host::ViewportTool::default(),
+            gizmo_space: crate::gizmo_host::GizmoSpaceMode::default(),
         }
     }
 }
@@ -640,6 +646,8 @@ mod tests {
                 user_collapsed: true,
                 pinned: true,
             },
+            viewport_tool: crate::gizmo_host::ViewportTool::Rotate,
+            gizmo_space: crate::gizmo_host::GizmoSpaceMode::Global,
         };
         save_to(&path, &state).expect("save_to");
         let report = load_from(&path);

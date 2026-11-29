@@ -1428,6 +1428,8 @@ pub struct FrameReady {
     pub exv_record: ExvRecordTelemetry,
     /// The frame's timings and launch state, the same sample the perf CSV records.
     pub perf: crate::perf_log::PerfSample,
+    /// Live `auto_rotate` spin angle in degrees applied to Hero Fractal + satellite spheres.
+    pub fractal_spin_deg: f32,
 }
 
 struct TonemapKernel {
@@ -6276,7 +6278,9 @@ pub fn spawn_render_thread(
             }
             let init_snap = bus.state.load();
             let mut last_state_rev = bus.state.revision();
+            let mut last_live_gizmo_rev = bus.live_gizmo_xform.revision();
             let mut last_reset_seq = init_snap.reset_seq;
+            let mut pause_fractal_spin = init_snap.pause_fractal_spin;
             let mut interacting_until = init_snap.interacting_until;
             let mut settings = init_snap.settings;
             let mut camera = init_snap.camera;
@@ -6950,6 +6954,76 @@ pub fn spawn_render_thread(
                             bus.publish_build_progress(None);
                             bus.emit_render_event(RenderEvent::PhaseChanged(EnginePhase::Rendering));
                         }
+                        RenderControl::CommitObjectTransform {
+                            edit_gen,
+                            key,
+                            cancelled,
+                            target_mat,
+                        } => {
+                            match rig.csg_host.apply_gizmo_transform(
+                                &rig.stream,
+                                *key,
+                                *edit_gen,
+                                *target_mat,
+                                true,
+                                *cancelled,
+                            ) {
+                                Ok(updated_target) => {
+                                    accum_count = 0;
+                                    temporal_history_cut = true;
+                                    if let Some(target_snap) = updated_target {
+                                        bus.emit_render_event(RenderEvent::SelectionChanged(
+                                            Box::new(crate::pick::SelectionInfo {
+                                                keys: selection.keys().to_vec(),
+                                                active: None,
+                                                gizmo_target: Some(target_snap),
+                                            }),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                        "Object transform commit failed: {e}"
+                                    )));
+                                }
+                            }
+                        }
+                        RenderControl::ResetSelectedTransform { key } => {
+                            if let Some(target_snap) = rig.csg_host.reset_gizmo_transforms(Some(*key)) {
+                                accum_count = 0;
+                                temporal_history_cut = true;
+                                bus.emit_render_event(RenderEvent::SelectionChanged(Box::new(
+                                    crate::pick::SelectionInfo {
+                                        keys: selection.keys().to_vec(),
+                                        active: None,
+                                        gizmo_target: Some(target_snap),
+                                    },
+                                )));
+                                bus.emit_render_event(RenderEvent::StatusMessage(
+                                    "Reset selected object transform".to_string(),
+                                ));
+                            }
+                        }
+                        RenderControl::ResetAllSceneTransforms => {
+                            let _ = rig.csg_host.reset_gizmo_transforms(None);
+                            accum_count = 0;
+                            temporal_history_cut = true;
+                            if let Some(&active_key) = selection.keys().last()
+                                && let Some(target_snap) =
+                                    rig.csg_host.snapshot_gizmo_target(active_key)
+                            {
+                                bus.emit_render_event(RenderEvent::SelectionChanged(Box::new(
+                                    crate::pick::SelectionInfo {
+                                        keys: selection.keys().to_vec(),
+                                        active: None,
+                                        gizmo_target: Some(target_snap),
+                                    },
+                                )));
+                            }
+                            bus.emit_render_event(RenderEvent::StatusMessage(
+                                "Reset all scene object transforms".to_string(),
+                            ));
+                        }
                         RenderControl::Shutdown => {
                             should_exit = true;
                             break;
@@ -7023,6 +7097,34 @@ pub fn spawn_render_thread(
                     possess_auto_level = snap.possess_auto_level;
                     possess_zoom_offset = snap.possess_zoom_offset;
                     flight_path_overlay = snap.flight_path_overlay.clone();
+                    pause_fractal_spin = snap.pause_fractal_spin;
+                }
+
+                // Consume latest coalesced live 3D gizmo transform during CSG object drag.
+                let cur_live_gizmo_rev = bus.live_gizmo_xform.revision();
+                if cur_live_gizmo_rev != last_live_gizmo_rev {
+                    last_live_gizmo_rev = cur_live_gizmo_rev;
+                    if let Some(live) = *bus.load_live_gizmo_xform() {
+                        match rig.csg_host.apply_gizmo_transform(
+                            &rig.stream,
+                            live.key,
+                            live.edit_gen,
+                            live.target_mat,
+                            false,
+                            false,
+                        ) {
+                            Ok(_) => {
+                                accum_count = 0;
+                                interacting_until =
+                                    Some(Instant::now() + Duration::from_millis(180));
+                            }
+                            Err(e) => {
+                                bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                    "Live object transform failed: {e}"
+                                )));
+                            }
+                        }
+                    }
                 }
 
                 if let Some((origin, forward, impulse, all)) = pending_poke {
@@ -7077,30 +7179,63 @@ pub fn spawn_render_thread(
                         Ok(None) => {}
                         Ok(Some(record)) => match pick.consume(record) {
                             Some(crate::pick::PickOutcome::Ready(req, rec)) => {
-                                let resolved = rec.is_hit().then(|| {
+                                let (resolved, gizmo_target) = if rec.is_hit() {
                                     if rec.is_csg() {
-                                        rig.csg_host
-                                            .resolve_picked_csg(
-                                                rec.packed_slot,
-                                                rec.part_id,
-                                                rec.world_pos,
-                                            )
-                                            .unwrap_or_else(|| rig.csg_host.describe_pick(&rec))
+                                        match rig.csg_host.resolve_picked_csg_with_gizmo(
+                                            rec.packed_slot,
+                                            rec.part_id,
+                                            rec.world_pos,
+                                        ) {
+                                            Some((picked, snap)) => (Some(picked), Some(snap)),
+                                            None => (Some(rig.csg_host.describe_pick(&rec)), None),
+                                        }
                                     } else {
-                                        rig.csg_host.describe_pick(&rec)
+                                        let picked = rig.csg_host.describe_pick(&rec);
+                                        let snap = if crate::gizmo_host::is_classic_fractal_key(
+                                            rec.inst_id,
+                                        ) {
+                                            let gt = crate::gizmo_host::fractal_trs_to_gizmo(
+                                                settings.fractal_translate,
+                                                [settings.rot_x, settings.rot_y, settings.rot_z],
+                                                spin_angle.to_degrees(),
+                                                settings.obj_scale,
+                                            );
+                                            Some(crate::gizmo_host::GizmoTargetSnapshot {
+                                                key: crate::gizmo_host::CLASSIC_FRACTAL_KEY,
+                                                label: picked.name.clone(),
+                                                is_classic_fractal: true,
+                                                transformability:
+                                                    crate::gizmo_host::Transformability::Editable,
+                                                translate: gt.translation.to_array(),
+                                                rotation: gt.rotation.to_array(),
+                                                scale: gt.scale.to_array(),
+                                                edit_gen: 0,
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        (Some(picked), snap)
                                     }
-                                });
+                                } else {
+                                    (None, None)
+                                };
                                 match req.action {
                                     crate::pick::PickAction::Select { add } => {
                                         let hit_key = resolved.as_ref().map(|obj| obj.key);
                                         let changed = selection.click(hit_key, add);
                                         if changed || resolved.is_some() {
-                                            bus.emit_render_event(RenderEvent::SelectionChanged(Box::new(
-                                                crate::pick::SelectionInfo {
+                                            let active_gizmo = if selection.keys().is_empty() {
+                                                None
+                                            } else {
+                                                gizmo_target
+                                            };
+                                            bus.emit_render_event(RenderEvent::SelectionChanged(
+                                                Box::new(crate::pick::SelectionInfo {
                                                     keys: selection.keys().to_vec(),
                                                     active: resolved,
-                                                },
-                                            )));
+                                                    gizmo_target: active_gizmo,
+                                                }),
+                                            ));
                                         }
                                     }
                                     crate::pick::PickAction::Possess if rec.is_hit() && rec.is_csg() => {
@@ -7128,12 +7263,13 @@ pub fn spawn_render_thread(
                                                     .as_ref()
                                                     .map_or(rec.inst_id, |obj| obj.key);
                                                 selection.select_only(sel_key);
-                                                bus.emit_render_event(RenderEvent::SelectionChanged(Box::new(
-                                                    crate::pick::SelectionInfo {
+                                                bus.emit_render_event(RenderEvent::SelectionChanged(
+                                                    Box::new(crate::pick::SelectionInfo {
                                                         keys: selection.keys().to_vec(),
                                                         active: resolved,
-                                                    },
-                                                )));
+                                                        gizmo_target,
+                                                    }),
+                                                ));
                                             }
                                             Err(e) => bus.emit_render_event(RenderEvent::StatusMessage(e)),
                                         }
@@ -7273,7 +7409,7 @@ pub fn spawn_render_thread(
                     && settings.csg_traffic_speed > 0.001;
                 // Settings may have been replaced by a shutter subframe above; re-evaluate.
                 let (spin_now, orbit_now) = classic_animation(&settings, active_burst.is_some());
-                if spin_now {
+                if spin_now && !pause_fractal_spin {
                     spin_angle += dt * settings.spin_speed;
                     if !preserve_shutter_accum {
                         accum_count = 0;
@@ -9578,6 +9714,7 @@ pub fn spawn_render_thread(
                     sim_telemetry,
                     exv_record,
                     perf: perf_sample,
+                    fractal_spin_deg: spin_angle.to_degrees(),
                 })));
             }
             finish_exv_session(&mut exv_session, &bus, None);

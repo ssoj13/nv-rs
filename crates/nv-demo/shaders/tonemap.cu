@@ -396,29 +396,40 @@ extern "C" __global__ void ovl_splat(
         if (fade <= 0.0f) continue;
         const bool flag_hidden = (s.flags & NV_OVERLAY_FLAG_HIDDEN) != 0u;
         const bool depth_test = (s.flags & NV_OVERLAY_FLAG_NO_DEPTH_TEST) == 0u;
+        if (!isfinite(pa.x) || !isfinite(pa.y) || !isfinite(pb.x) || !isfinite(pb.y)) continue;
         // Width in px; world-width styles are projected at the nearer end (constant along the
-        // segment, which is short for every world provider).
+        // segment, which is short for every world provider). Clamp to prevent TDR explosions when
+        // an endpoint sits arbitrarily close to the camera plane.
         float width_px = st.width;
         if ((s.flags & NV_OVERLAY_FLAG_SCREEN_CONSTANT_WIDTH) == 0u) {
             const float zn = fmaxf(fminf(pa.z, pb.z), 1e-3f);
             width_px = st.width * (float)height / (2.0f * fmaxf(c.tan_half_fov, 1e-4f) * zn);
         }
         if (selected) width_px *= 1.5f;
+        width_px = fminf(fmaxf(width_px, 0.25f), 64.0f);
         const float reach = 0.5f * width_px + 0.5f;
         const float dx = pb.x - pa.x, dy = pb.y - pa.y;
         const float len = sqrtf(dx * dx + dy * dy);
+        if (!isfinite(len) || len > 1e6f) continue;
         // Walk the major axis; each column / row covers the band around the segment there.
         const bool xmajor = fabsf(dx) >= fabsf(dy);
         const float a0 = xmajor ? pa.x : pa.y, a1 = xmajor ? pb.x : pb.y;
         const float b0 = xmajor ? pa.y : pa.x, b1 = xmajor ? pb.y : pb.x;
         const float da = a1 - a0;
         const float slope = (fabsf(da) > 1e-6f) ? (b1 - b0) / da : 0.0f;
-        const float band = (len > 1e-6f) ? reach * len / fmaxf(fabsf(da), 1e-6f) : reach;
-        const int c0 = (int)floorf(fminf(a0, a1) - reach);
-        const int c1 = (int)ceilf(fmaxf(a0, a1) + reach);
-        if (c1 - c0 > 8192) continue;  // degenerate projection (point near the eye plane)
-        const int rows = 2 * (int)ceilf(band + 1.0f) + 1;
+        const float band = fminf((len > 1e-6f) ? reach * len / fmaxf(fabsf(da), 1e-6f) : reach, 128.0f);
+        // Clamp span against viewport extent in float BEFORE casting to `int` so extreme
+        // near-plane coordinates can never overflow signed 32-bit `c1 - c0` to negative.
+        const float axis_max = (float)(xmajor ? width : height) - 1.0f;
+        const float cf0 = fmaxf(0.0f, floorf(fminf(a0, a1) - reach));
+        const float cf1 = fminf(axis_max, ceilf(fmaxf(a0, a1) + reach));
+        if (cf1 < cf0) continue;
+        const int c0 = (int)cf0;
+        const int c1 = (int)cf1;
+        if (c1 - c0 > 8192) continue;
+        const int rows = min(2 * (int)ceilf(band + 1.0f) + 1, 257);
         const long long total = (long long)(c1 - c0 + 1) * (long long)rows;
+        if (total <= 0 || total > 524288) continue;
         for (long long k = threadIdx.x; k < total; k += blockDim.x) {
             const int ci = c0 + (int)(k / rows);
             const float cc = (float)ci + 0.5f;

@@ -32,17 +32,21 @@ use egui_phosphor::regular as ic;
 
 use crate::app_events::{
     AppBus, EnginePhase, OceanMode, OceanParams, OceanPreset, PossessAdas, PossessInfo,
-    SceneBuildProgress, SceneCacheStats, SceneLoadSource, SimTelemetry, SmartViewResult,
-    StillFormat, UiCommand,
+    RenderControl, SceneBuildProgress, SceneCacheStats, SceneLoadSource, SimTelemetry,
+    SmartViewResult, StillFormat, UiCommand,
 };
 use crate::attr_editor::{AttrEditorState, render_attr_editor};
 use crate::csg_scene_host::CsgStats;
 use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE, anim_range};
 use crate::exv_export::{EXV_CHANNEL_COUNT, ExvProfile};
+use crate::gizmo_host::{
+    EditableTarget, GizmoAction, GizmoSpaceMode, ViewportGizmoHost, ViewportTool,
+    should_handle_tool_hotkeys,
+};
 use crate::profiler::{FrameTimings, GpuTelemetry, HISTORY_LEN, RingBuffer};
 use crate::renderer::{
-    AiCapabilities, AiMode, CameraProjection, CaptureSource, DLSS_QUALITY_MODES, DemoSettings,
-    TIME_SCALE_MAX, TIME_SCALE_MIN, dlss_quality_index,
+    AiCapabilities, AiMode, CameraFrame, CameraProjection, CaptureSource, DLSS_QUALITY_MODES,
+    DemoSettings, TIME_SCALE_MAX, TIME_SCALE_MIN, dlss_quality_index,
 };
 use crate::sdg_export::{
     ActiveCrowdBackend, ActiveTrafficBackend, CrowdBackend, SdgOccluderBackend, TrafficBackend,
@@ -897,6 +901,10 @@ pub struct UiContext<'a> {
     pub possess_zoom_offset: &'a mut f32,
     pub viewport_toolbar: &'a mut crate::viewport_toolbar::ToolbarState,
     pub possess_toolbar: &'a mut crate::viewport_toolbar::PossessToolbar,
+    /// Persistent 3D viewport transform gizmo host (`Q/W/E/R` Select/Move/Rotate/Scale).
+    pub gizmo_host: &'a mut ViewportGizmoHost,
+    /// Exact `CameraFrame` last published to the OptiX render thread (for 1:1 gizmo projection).
+    pub render_camera: CameraFrame,
     pub pick_possess_mode: &'a mut bool,
     pub smart_view_seed: &'a mut u64,
     pub last_smart_view: Option<SmartViewResult>,
@@ -1335,6 +1343,98 @@ impl UiContext<'_> {
         let wire_mode = self.settings.display_mode == DisplayMode::Wireframe;
         let toolbar_resp = vt::ViewportToolbar::new("nv_demo_viewport_toolbar")
             .show(ui.ctx(), rect, self.viewport_toolbar, |ui| {
+                // 0. Maya-style Q/W/E/R transform tools + Local/World space + Reset Selected.
+                for tool in ViewportTool::ALL {
+                    let icon = match tool {
+                        ViewportTool::Select => ic::CURSOR,
+                        ViewportTool::Move => ic::ARROWS_OUT_CARDINAL,
+                        ViewportTool::Rotate => ic::ARROW_CLOCKWISE,
+                        ViewportTool::Scale => ic::CORNERS_OUT,
+                    };
+                    if tb_icon_button(
+                        ui,
+                        icon,
+                        self.gizmo_host.tool == tool,
+                        TbTone::Normal,
+                        tool.tooltip(),
+                    )
+                    .clicked()
+                    {
+                        self.gizmo_host.tool = tool;
+                    }
+                }
+                let gizmo_active = self.gizmo_host.tool != ViewportTool::Select;
+                let space_icon = match self.gizmo_host.space {
+                    GizmoSpaceMode::Local => ic::CUBE,
+                    GizmoSpaceMode::Global => ic::GLOBE,
+                };
+                ui.add_enabled_ui(gizmo_active, |ui| {
+                    if tb_icon_button(
+                        ui,
+                        space_icon,
+                        self.gizmo_host.space == GizmoSpaceMode::Global,
+                        TbTone::Normal,
+                        self.gizmo_host.space.tooltip(),
+                    )
+                    .clicked()
+                    {
+                        self.gizmo_host.space = self.gizmo_host.space.toggled();
+                    }
+                });
+                let editable_target = self.gizmo_host.editable_target_key(self.settings);
+                let reset_tip = match (editable_target, self.gizmo_host.read_only_reason()) {
+                    (Some(EditableTarget::HeroFractal), _) => {
+                        "Reset Hero Fractal transform (translate, rotate, scale)".to_owned()
+                    }
+                    (Some(EditableTarget::CsgObject(_)), _) => {
+                        let name = self
+                            .gizmo_host
+                            .active_target()
+                            .map_or("selected object", |t| t.label.as_str());
+                        format!(
+                            "Reset '{name}' to its rest transform (Shift+Click: reset all edited scene objects)"
+                        )
+                    }
+                    (None, Some(reason)) => format!("Read-only: {reason}"),
+                    (None, None) => {
+                        "Reset selected object transform (select an editable object first)"
+                            .to_owned()
+                    }
+                };
+                let shift_held = ui.input(|i| i.modifiers.shift);
+                ui.add_enabled_ui(editable_target.is_some(), |ui| {
+                    if tb_icon_button(
+                        ui,
+                        ic::ARROW_COUNTER_CLOCKWISE,
+                        false,
+                        TbTone::Normal,
+                        &reset_tip,
+                    )
+                    .clicked()
+                    {
+                        match editable_target {
+                            Some(EditableTarget::HeroFractal) => {
+                                self.settings.fractal_translate = [0.0, 0.0, 0.0];
+                                self.settings.rot_x = 0.0;
+                                self.settings.rot_y = 0.0;
+                                self.settings.rot_z = 0.0;
+                                self.settings.obj_scale = 1.0;
+                            }
+                            Some(EditableTarget::CsgObject(key)) => {
+                                self.bus.publish_live_gizmo_xform(None);
+                                if shift_held {
+                                    self.bus.send_render(RenderControl::ResetAllSceneTransforms);
+                                } else {
+                                    self.bus
+                                        .send_render(RenderControl::ResetSelectedTransform { key });
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                });
+                tb_separator(ui);
+
                 // 1. Display mode (DEMO:VIEWS), AOV / line width, lens — systemic stepped combos
                 // with flush `<` / `>` quick-cycle arrows and hover-wheel stepping.
                 let display_items: [(DisplayMode, &str); 2] =
@@ -1763,6 +1863,62 @@ impl UiContext<'_> {
         let toolbar_rects = [toolbar_resp.rect, possess_resp.rect];
 
         let toolbar_blocking = toolbar_resp.contains_pointer || possess_resp.contains_pointer;
+        // 3D Move / Rotate / Scale viewport gizmo (`sl_viewport::gizmo`).
+        // Yield pointer ownership immediately whenever the user is navigating the camera
+        // (`Alt`/`MMB`/`RMB`/Houdini `Space` or an active orbit/fly drag) unless a gizmo handle
+        // drag is already underway, so all 6 `NavScheme`s stay 100% conflict-free.
+        let (alt_held, rmb_down, mmb_down, space_down) = ui.input(|i| {
+            (
+                i.modifiers.alt,
+                i.pointer.secondary_down(),
+                i.pointer.middle_down(),
+                i.key_down(egui::Key::Space),
+            )
+        });
+        let cam_nav_active = self.cam_driver.navigator().active_role().is_some()
+            || self.cam_driver.is_hold_flying();
+        let nav_modifier_held =
+            alt_held || (*self.cam_scheme == NavScheme::Houdini && space_down);
+        let gizmo_suppressed = toolbar_blocking
+            || *self.pick_possess_mode
+            || cam_nav_active
+            || nav_modifier_held
+            || rmb_down
+            || mmb_down;
+        let gizmo_out = self.gizmo_host.interact(
+            ui,
+            img_rect,
+            self.render_w,
+            self.render_h,
+            &self.render_camera,
+            self.cam_pose.znear,
+            self.cam_pose.zfar,
+            self.settings,
+            self.possess_info.is_some(),
+            split_dragging,
+            gizmo_suppressed,
+        );
+        match gizmo_out.action {
+            GizmoAction::None => {}
+            GizmoAction::LiveCsg(live) => {
+                self.bus.publish_live_gizmo_xform(Some(live));
+            }
+            GizmoAction::CommitCsg {
+                edit_gen,
+                key,
+                cancelled,
+                target_mat,
+            } => {
+                self.bus.publish_live_gizmo_xform(None);
+                self.bus.send_render(RenderControl::CommitObjectTransform {
+                    edit_gen,
+                    key,
+                    cancelled,
+                    target_mat,
+                });
+            }
+        }
+
         if *self.pick_possess_mode && resp.hovered() && !toolbar_blocking {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
@@ -1773,9 +1929,13 @@ impl UiContext<'_> {
         // is held); Ctrl + click, a double click or a click in Pick crosshair mode possesses it.
         // Both are answered by the GPU pick record of the next launch.
         let mods = sl_config::list::sel_mods(ui.ctx());
-        let clicked = !split_dragging && !toolbar_blocking && resp.clicked_by(egui::PointerButton::Primary);
+        let clicked = !split_dragging
+            && !toolbar_blocking
+            && !gizmo_out.blocking_pointer
+            && resp.clicked_by(egui::PointerButton::Primary);
         let pick_clicked = !split_dragging
             && !toolbar_blocking
+            && !gizmo_out.blocking_pointer
             && self.settings.csg_mode != 0
             && (resp.double_clicked_by(egui::PointerButton::Primary)
                 || (clicked && (*self.pick_possess_mode || mods.toggle)));
@@ -1802,6 +1962,31 @@ impl UiContext<'_> {
         }
 
         let kb_free = !ui.ctx().egui_wants_keyboard_input();
+        // Maya-style Q / W / E / R viewport tool switching (Select / Move / Rotate / Scale).
+        // Strictly gated off during RMB-fly, persistent Fly mode, modifiers, text input, and drags.
+        let mods_clear = ui.input(|i| {
+            !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift
+        });
+        let flying_now = self.cam_driver.is_hold_flying() || self.cam_mode.is_fly() || rmb_down;
+        if should_handle_tool_hotkeys(
+            kb_free,
+            *self.viewport_focused,
+            mods_clear,
+            flying_now,
+            gizmo_out.actively_dragging,
+        ) {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::Q) {
+                    self.gizmo_host.tool = ViewportTool::Select;
+                } else if i.key_pressed(egui::Key::W) {
+                    self.gizmo_host.tool = ViewportTool::Move;
+                } else if i.key_pressed(egui::Key::E) {
+                    self.gizmo_host.tool = ViewportTool::Rotate;
+                } else if i.key_pressed(egui::Key::R) {
+                    self.gizmo_host.tool = ViewportTool::Scale;
+                }
+            });
+        }
         // Viewport hotkey: gated on `viewport_focused` like `F` and `A` (F29).
         if kb_free
             && *self.viewport_focused
@@ -1884,31 +2069,68 @@ impl UiContext<'_> {
             }
         } else if !split_dragging && !toolbar_blocking && !pick_clicked && !pick_active {
             if kb_free
+                && !gizmo_out.blocking_pointer
                 && self.flight_workspace.player.is_rig_active()
                 && ui.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.bus
                     .emit_ui(UiCommand::Flight(crate::flight::FlightCommand::RigEject));
             }
-            if resp.dragged() && self.flight_workspace.player.is_active() {
+            if !gizmo_out.blocking_pointer
+                && resp.dragged()
+                && self.flight_workspace.player.is_active()
+            {
                 self.flight_workspace.player.pause();
             }
             let fly_scene_radius = 2.0 * altitude_speed_multiplier(self.cam_pose.eye.y);
+            let gizmo_blocks_cam = gizmo_out.blocking_pointer
+                && self.cam_driver.navigator().active_role().is_none()
+                && !self.cam_driver.is_hold_flying();
             let df = match self.cam_fixed_dt {
                 Some(fixed_dt) => {
-                    let raw = camera::egui::read_input(ui, &resp, fixed_dt);
+                    let mut raw = camera::egui::read_input(ui, &resp, fixed_dt);
+                    if gizmo_blocks_cam {
+                        let empty = camera::input::RawInput::default();
+                        raw.hovered = false;
+                        raw.buttons_down = empty.buttons_down;
+                        raw.buttons_pressed = empty.buttons_pressed;
+                        raw.pointer_delta = empty.pointer_delta;
+                        raw.wheel = empty.wheel;
+                        raw.pinch = 1.0;
+                    }
                     *self.last_cam_raw_input = Some(raw);
                     if raw.hovered {
                         camera::egui::consume_wheel(ui.ctx());
                     }
                     let frame = self.cam_driver.update(&raw, fly_scene_radius);
-                    camera::egui::apply_cursor(ui.ctx(), resp.id, frame.cursor);
+                    if !gizmo_blocks_cam {
+                        camera::egui::apply_cursor(ui.ctx(), resp.id, frame.cursor);
+                    }
                     if frame.wants_repaint {
                         ui.ctx().request_repaint();
                     }
                     frame
                 }
-                None => camera::egui::drive(ui, &resp, self.cam_driver, fly_scene_radius),
+                None => {
+                    if gizmo_blocks_cam {
+                        let dt = ui.input(|i| i.stable_dt);
+                        let mut raw = camera::egui::read_input(ui, &resp, dt);
+                        let empty = camera::input::RawInput::default();
+                        raw.hovered = false;
+                        raw.buttons_down = empty.buttons_down;
+                        raw.buttons_pressed = empty.buttons_pressed;
+                        raw.pointer_delta = empty.pointer_delta;
+                        raw.wheel = empty.wheel;
+                        raw.pinch = 1.0;
+                        let frame = self.cam_driver.update(&raw, fly_scene_radius);
+                        if frame.wants_repaint {
+                            ui.ctx().request_repaint();
+                        }
+                        frame
+                    } else {
+                        camera::egui::drive(ui, &resp, self.cam_driver, fly_scene_radius)
+                    }
+                }
             };
             let rmb_down = ui.input(|i| i.pointer.secondary_down());
             let f_pressed =

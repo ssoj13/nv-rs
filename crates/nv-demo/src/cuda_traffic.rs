@@ -198,6 +198,23 @@ extern "C" __global__ void scatter_traffic_to_csg_and_optix(
             world_xform[k] = out.xform[k];
         }
     }
+    // Reject non-finite transforms so a numeric NaN/Inf can never poison OptiX IAS BVH bounds.
+    bool xform_ok = true;
+    for (int k = 0; k < 12; ++k) {
+        if (!isfinite(world_xform[k])) {
+            xform_ok = false;
+            break;
+        }
+    }
+    if (!xform_ok) {
+        if (dst_optix_instances != nullptr) {
+            const uint32_t oi_idx = optix_slot_offset + slot;
+            if (oi_idx < max_optix_instances) {
+                dst_optix_instances[oi_idx].visibilityMask = 0u;
+            }
+        }
+        return;
+    }
 
     const bool snap_history = (out.flags & 2u) != 0u;
     if (dst_csg_instances != nullptr) {

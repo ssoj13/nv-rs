@@ -492,6 +492,29 @@ fn check_scatter_topology(
     Ok(())
 }
 
+/// Resolves the P42 selection key (`OBJECT_KEY_BIT | object_id` when grouped, else `desc.user_id`)
+/// for a crowd actor from its root bone provenance so overlay scopes match viewport picking 1:1.
+#[inline]
+fn resolve_actor_selection_key(scene: &SceneBuilt, desc: &csg_actors::ActorDescPod) -> u32 {
+    let obj_id = scene
+        .crowd_inst_ids
+        .get(desc.bone_offset as usize)
+        .and_then(|&inst_id| scene.world.dynamic_index(inst_id))
+        .and_then(|dyn_idx| scene.world.dynamic_provenance_at(dyn_idx))
+        .map_or(csg_scene::provenance::OBJECT_ID_NONE, |prov| prov.object_id);
+    crate::pick::csg_selection_key(obj_id, desc.user_id)
+}
+
+/// Builds the static per-actor selection key table (`u32[N]`) uploaded once per scene so GPU
+/// crowd overlays (`ovl_ped_safety`) honor `OverlayScope::Selected` with zero per-frame host work.
+fn build_actor_sel_keys(scene: &SceneBuilt, out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(scene.crowd.descs.len());
+    for desc in &scene.crowd.descs {
+        out.push(resolve_actor_selection_key(scene, desc));
+    }
+}
+
 /// Builds the static per-scene skeleton bone-edge table `[parent_gidx, child_gidx, obj_key, 0]`
 /// for every actor in `scene.crowd` so `ovl_skeletons` can draw articulated skeletons directly
 /// from device-resident `BufId::CrowdWorldJoints` with zero per-frame host work.
@@ -507,15 +530,7 @@ fn build_skeleton_edges(scene: &SceneBuilt, out: &mut Vec<[u32; 4]>) {
         let Some(skel) = scene.crowd.archetype_skeleton(desc.archetype_id as usize) else {
             continue;
         };
-        // Resolve the actor's P42 logical `object_id` from its root bone's dynamic provenance
-        // so `Selected` overlay scope and highlight match viewport picking (`pick::csg_selection_key`).
-        let obj_id = scene
-            .crowd_inst_ids
-            .get(desc.bone_offset as usize)
-            .and_then(|&inst_id| scene.world.dynamic_index(inst_id))
-            .and_then(|dyn_idx| scene.world.dynamic_provenance_at(dyn_idx))
-            .map_or(csg_scene::provenance::OBJECT_ID_NONE, |prov| prov.object_id);
-        let obj_key = crate::pick::csg_selection_key(obj_id, desc.user_id);
+        let obj_key = resolve_actor_selection_key(scene, desc);
 
         for (k, joint) in skel.joints.iter().enumerate() {
             let Some(parent_u16) = joint.parent else {
@@ -579,6 +594,9 @@ pub struct CudaCrowdBackend {
     /// Static `(parent_gidx, child_gidx, obj_key, 0)` bone-edge table uploaded once per scene for
     /// zero-copy GPU skeleton overlay rendering (`ovl_skeletons`).
     d_skeleton_edges: GrowCudaBuf<[u32; 4]>,
+    /// Static per-actor P42 selection keys (`u32[N]`) uploaded once per scene for zero-copy GPU
+    /// pedestrian safety-zone overlay rendering (`ovl_ped_safety`).
+    d_actor_sel_keys: GrowCudaBuf<u32>,
     // 12 B page-locked host status: [CrowdFault, CrowdGroundMisses, disp_flag].
     pinned_status: PinnedHostBuf<u32>,
     has_pending_readback: bool,
@@ -588,6 +606,7 @@ pub struct CudaCrowdBackend {
     host_vehicles: Vec<CrowdVehiclePod>,
     host_rebuild_pos: Vec<[f32; 4]>,
     host_skeleton_edges: Vec<[u32; 4]>,
+    host_actor_sel_keys: Vec<u32>,
     staging_states: Vec<ActorStatePod>,
     staging_bone_outs: Vec<BoneOutPod>,
     staging_prev_xforms: Vec<[f32; 12]>,
@@ -684,6 +703,7 @@ impl CudaCrowdBackend {
             d_disp_flag: GrowCudaBuf::default(),
             d_fallback_vehicles: GrowCudaBuf::default(),
             d_skeleton_edges: GrowCudaBuf::default(),
+            d_actor_sel_keys: GrowCudaBuf::default(),
             pinned_status,
             has_pending_readback: false,
             pending_ias_rebuild: false,
@@ -691,6 +711,7 @@ impl CudaCrowdBackend {
             host_vehicles: Vec::with_capacity(64),
             host_rebuild_pos: Vec::with_capacity(64),
             host_skeleton_edges: Vec::new(),
+            host_actor_sel_keys: Vec::new(),
             staging_states: Vec::new(),
             staging_bone_outs: Vec::new(),
             staging_prev_xforms: Vec::new(),
@@ -799,6 +820,45 @@ impl CudaCrowdBackend {
         )
     }
 
+    /// Returns `(cu_deviceptr, actor_count)` of device-resident `BufId::CrowdIntents` (`64 B`
+    /// `IntentPod[N]`) for zero-copy GPU pedestrian safety-zone overlay rendering (`ovl_ped_safety`).
+    #[inline]
+    pub fn intents_device_ptr(&self) -> (u64, u32) {
+        if self.scene_dirty {
+            return (0, 0);
+        }
+        (
+            self.plan.device_ptr(BufId::CrowdIntents).unwrap_or(0),
+            self.plan.elem_count(BufId::CrowdIntents),
+        )
+    }
+
+    /// Returns `(cu_deviceptr, actor_count)` of the static per-actor P42 selection key table
+    /// (`u32[N]`) for `ovl_ped_safety` `Selected` scope matching.
+    #[inline]
+    pub fn actor_sel_keys_device_ptr(&self) -> (u64, u32) {
+        if self.scene_dirty {
+            return (0, 0);
+        }
+        (
+            self.d_actor_sel_keys.device_ptr(),
+            u32::try_from(self.d_actor_sel_keys.len()).unwrap_or(0),
+        )
+    }
+
+    /// Returns `(cu_deviceptr, vehicle_count)` of the fallback CPU-uploaded `CrowdVehiclePod[N]`
+    /// buffer when GPU traffic is inactive.
+    #[inline]
+    pub fn fallback_vehicles_device_ptr(&self) -> (u64, u32) {
+        if self.scene_dirty {
+            return (0, 0);
+        }
+        (
+            self.d_fallback_vehicles.device_ptr(),
+            u32::try_from(self.d_fallback_vehicles.len()).unwrap_or(0),
+        )
+    }
+
     /// Uploads updated `bone_slot_map`, per-compound GAS handles, and per-compound SBT offsets.
     pub fn upload_scatter_topology(
         &mut self,
@@ -829,7 +889,8 @@ impl CudaCrowdBackend {
             + self.d_sbt_offsets.cap_bytes()
             + self.d_rebuild_pos.cap_bytes()
             + self.d_disp_flag.cap_bytes()
-            + self.d_skeleton_edges.cap_bytes();
+            + self.d_skeleton_edges.cap_bytes()
+            + self.d_actor_sel_keys.cap_bytes();
         self.plan.gpu_bytes().saturating_add(bridge as u64)
     }
 
@@ -1119,6 +1180,9 @@ impl CudaCrowdBackend {
         build_skeleton_edges(scene, &mut self.host_skeleton_edges);
         self.d_skeleton_edges
             .upload(stream, &self.host_skeleton_edges)?;
+        build_actor_sel_keys(scene, &mut self.host_actor_sel_keys);
+        self.d_actor_sel_keys
+            .upload(stream, &self.host_actor_sel_keys)?;
         self.d_disp_flag.ensure_len(stream, 1)?;
         self.pinned_status.write(STATUS_FAULT_IDX, CROWD_FAULT_NONE)?;
         self.pinned_status.write(STATUS_GROUND_MISSES_IDX, 0)?;

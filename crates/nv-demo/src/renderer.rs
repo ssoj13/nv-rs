@@ -1449,6 +1449,8 @@ struct TonemapKernel {
     ovl_skeletons: cu::CUfunction,
     /// Vehicle ADAS corridor & pedestrian hazard tether provider (`ovl_adas`).
     ovl_adas: cu::CUfunction,
+    /// Pedestrian safety-zone & vehicle-OBB avoidance provider (`ovl_ped_safety`).
+    ovl_ped_safety: cu::CUfunction,
     /// Overlay composite: coverage -> tonemapped RGBA8 / scRGB outputs.
     ovl_composite: cu::CUfunction,
     pack_rr_func: cu::CUfunction,
@@ -3226,6 +3228,83 @@ fn tonemap_ptx() -> Result<Vec<u8>, String> {
         .map_err(|e| format!("tonemap.cu PTX: {e}"))
 }
 
+/// 64-byte C-ABI parameter block mirroring `OvlPedSafetyParams` in `shaders/tonemap.cu`.
+///
+/// Populated once from `csg_scene::crowd_gpu::crowd_steer_cuh_defines()` so `ovl_ped_safety`
+/// stays 100% SSOT with `csg-rs` crowd steering without requiring `csg-scene` in `build.rs`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct PedSafetyParamsPod {
+    body_radius_m: f32,
+    brake_lookahead_m: f32,
+    brake_half_width_m: f32,
+    veh_half_width_m: f32,
+    veh_min_half_len_m: f32,
+    veh_broadphase_pad_m: f32,
+    veh_avoid_margin_m: f32,
+    veh_stop_dist_m: f32,
+    veh_contact_pad_m: f32,
+    veh_into_contact_dot: f32,
+    level_tolerance_m: f32,
+    coincident_dist_m: f32,
+    intent_yield_stop_flag: u32,
+    _pad: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<PedSafetyParamsPod>() == 64);
+
+fn parse_crowd_define_f32(defs: &str, name: &str) -> Result<f32, String> {
+    let prefix = format!("#define CROWD_K_{name} (");
+    let line = defs
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .ok_or_else(|| format!("missing CROWD_K_{name} in crowd_steer_cuh_defines()"))?;
+    let raw = line[prefix.len()..]
+        .trim_end_matches(')')
+        .trim_end_matches('f');
+    raw.parse::<f32>()
+        .map_err(|e| format!("invalid CROWD_K_{name}='{raw}': {e}"))
+}
+
+fn parse_crowd_define_u32(defs: &str, name: &str) -> Result<u32, String> {
+    let prefix = format!("#define CROWD_K_{name} (");
+    let line = defs
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .ok_or_else(|| format!("missing CROWD_K_{name} in crowd_steer_cuh_defines()"))?;
+    let raw = line[prefix.len()..]
+        .trim_end_matches(')')
+        .trim_end_matches('u');
+    raw.parse::<u32>()
+        .map_err(|e| format!("invalid CROWD_K_{name}='{raw}': {e}"))
+}
+
+fn ped_safety_params() -> Result<PedSafetyParamsPod, String> {
+    static CACHED: std::sync::OnceLock<Result<PedSafetyParamsPod, String>> =
+        std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let defs = csg_scene::crowd_gpu::crowd_steer_cuh_defines();
+            Ok(PedSafetyParamsPod {
+                body_radius_m: parse_crowd_define_f32(&defs, "BODY_RADIUS_M")?,
+                brake_lookahead_m: parse_crowd_define_f32(&defs, "BRAKE_LOOKAHEAD_M")?,
+                brake_half_width_m: parse_crowd_define_f32(&defs, "BRAKE_HALF_WIDTH_M")?,
+                veh_half_width_m: parse_crowd_define_f32(&defs, "VEHICLE_HALF_WIDTH_M")?,
+                veh_min_half_len_m: parse_crowd_define_f32(&defs, "VEHICLE_MIN_HALF_LEN_M")?,
+                veh_broadphase_pad_m: parse_crowd_define_f32(&defs, "VEHICLE_BROADPHASE_PAD_M")?,
+                veh_avoid_margin_m: parse_crowd_define_f32(&defs, "VEHICLE_AVOID_MARGIN_M")?,
+                veh_stop_dist_m: parse_crowd_define_f32(&defs, "VEHICLE_STOP_DIST_M")?,
+                veh_contact_pad_m: parse_crowd_define_f32(&defs, "VEHICLE_CONTACT_PAD_M")?,
+                veh_into_contact_dot: parse_crowd_define_f32(&defs, "VEHICLE_INTO_CONTACT_DOT")?,
+                level_tolerance_m: parse_crowd_define_f32(&defs, "LEVEL_TOLERANCE_M")?,
+                coincident_dist_m: parse_crowd_define_f32(&defs, "COINCIDENT_DIST_M")?,
+                intent_yield_stop_flag: parse_crowd_define_u32(&defs, "INTENT_YIELD_STOP")?,
+                _pad: [0; 3],
+            })
+        })
+        .clone()
+}
+
 #[cfg(has_embedded_ptx)]
 fn initial_pipeline(
     optix_ctx: &Arc<DeviceContext>,
@@ -3334,6 +3413,7 @@ fn init_optix(
         ovl_axes: std::ptr::null_mut(),
         ovl_skeletons: std::ptr::null_mut(),
         ovl_adas: std::ptr::null_mut(),
+        ovl_ped_safety: std::ptr::null_mut(),
         ovl_composite: std::ptr::null_mut(),
         pack_rr_func: std::ptr::null_mut(),
     };
@@ -3347,6 +3427,7 @@ fn init_optix(
     tonemap.ovl_axes = cu_module_function(tonemap.module, c"ovl_axes")?;
     tonemap.ovl_skeletons = cu_module_function(tonemap.module, c"ovl_skeletons")?;
     tonemap.ovl_adas = cu_module_function(tonemap.module, c"ovl_adas")?;
+    tonemap.ovl_ped_safety = cu_module_function(tonemap.module, c"ovl_ped_safety")?;
     tonemap.ovl_composite = cu_module_function(tonemap.module, c"ovl_composite")?;
     tonemap.pack_rr_func = cu_module_function(tonemap.module, c"pack_dlss_rr_aovs_f16")?;
 
@@ -4226,6 +4307,8 @@ fn run_overlay(
     if rig.csg_host.has_crowd() {
         let mut skeletons = ov::SkeletonProvider;
         skeletons.emit(&ctx, list);
+        let mut ped_safety = ov::PedSafetyProvider;
+        ped_safety.emit(&ctx, list);
     }
     if rig.csg_host.has_lane_graph_traffic() {
         let mut adas = ov::AdasProvider;
@@ -4596,6 +4679,93 @@ fn run_overlay(
                 };
                 if rc != cu::cudaError_enum_CUDA_SUCCESS {
                     return Err(format!("ovl_adas cuLaunchKernel failed ({rc:?})"));
+                }
+            }
+            ov::GpuSource::PedSafety {
+                style_clear,
+                style_yield,
+                style_stop,
+                style_tether,
+                style_veh_box,
+            } => {
+                // Skip cleanly when GPU crowd is not active or has no device-resident states yet.
+                let Some(Ok(cc)) = rig.cuda_crowd.as_ref() else {
+                    continue;
+                };
+                let (mut crowd_states_ptr, mut crowd_count) = cc.states_device_ptr();
+                if crowd_states_ptr == 0 || crowd_count == 0 {
+                    continue;
+                }
+                let (intents_raw, intents_count) = cc.intents_device_ptr();
+                let mut crowd_intents_ptr = if intents_count >= crowd_count {
+                    intents_raw
+                } else {
+                    0u64
+                };
+                let (sel_keys_raw, sel_keys_count) = cc.actor_sel_keys_device_ptr();
+                let mut actor_sel_keys_ptr = if sel_keys_count >= crowd_count {
+                    sel_keys_raw
+                } else {
+                    0u64
+                };
+                let (mut vehicles_ptr, mut vehicle_count) = rig
+                    .cuda_traffic
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(CudaTrafficBackend::crowd_vehicles_device_ptr)
+                    .filter(|&(ptr, n)| ptr != 0 && n > 0)
+                    .unwrap_or_else(|| cc.fallback_vehicles_device_ptr());
+                let mut cam_dev = cam_ptr;
+                let mut sel_dev = sel_ptr;
+                let (mut sc, mut sy, mut ss, mut st, mut sv) = (
+                    style_clear.0,
+                    style_yield.0,
+                    style_stop.0,
+                    style_tether.0,
+                    style_veh_box.0,
+                );
+                let mut ped_params = ped_safety_params()?;
+                let mut args: [*mut c_void; 17] = [
+                    (&raw mut crowd_states_ptr).cast(),
+                    (&raw mut crowd_intents_ptr).cast(),
+                    (&raw mut vehicles_ptr).cast(),
+                    (&raw mut actor_sel_keys_ptr).cast(),
+                    (&raw mut crowd_count).cast(),
+                    (&raw mut vehicle_count).cast(),
+                    (&raw mut cam_dev).cast(),
+                    (&raw mut sel_dev).cast(),
+                    (&raw mut segs).cast(),
+                    (&raw mut counter).cast(),
+                    (&raw mut cap).cast(),
+                    (&raw mut sc).cast(),
+                    (&raw mut sy).cast(),
+                    (&raw mut ss).cast(),
+                    (&raw mut st).cast(),
+                    (&raw mut sv).cast(),
+                    (&raw mut ped_params).cast(),
+                ];
+                // SAFETY: `ovl_ped_safety` matches the 17-parameter ABI in `shaders/tonemap.cu`;
+                // `crowd_states_ptr`, optional `crowd_intents_ptr`, optional `vehicles_ptr`, and
+                // optional `actor_sel_keys_ptr` remain live on `rig.stream` until the end-of-frame
+                // fence, `ped_params` is a 64 B `#[repr(C, align(16))]` by-value kernel parameter,
+                // and segment appends are bounded by `cap`.
+                let rc = unsafe {
+                    cu::cuLaunchKernel(
+                        rig.tonemap.ovl_ped_safety,
+                        crowd_count.div_ceil(128),
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        cs,
+                        args.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if rc != cu::cudaError_enum_CUDA_SUCCESS {
+                    return Err(format!("ovl_ped_safety cuLaunchKernel failed ({rc:?})"));
                 }
             }
         }
@@ -9802,6 +9972,20 @@ mod tests {
         assert_eq!(d.sat_size_max, 0.725);
         assert_eq!(d.sat_orbit_min, 3.25);
         assert_eq!(d.sat_orbit_max, 4.50);
+    }
+
+    #[test]
+    fn ped_safety_params_parse_from_csg_crowd_defines() {
+        let p = ped_safety_params().expect("crowd_steer_cuh_defines must contain all ped safety macros");
+        assert!(p.body_radius_m > 0.0 && p.body_radius_m < 1.0);
+        assert!(p.brake_lookahead_m > p.body_radius_m);
+        assert!(p.brake_half_width_m > 0.0);
+        assert!(p.veh_half_width_m > 0.5);
+        assert!(p.veh_avoid_margin_m > p.veh_stop_dist_m);
+        assert!(p.veh_stop_dist_m > p.veh_contact_pad_m);
+        assert!(p.veh_into_contact_dot > 0.0 && p.veh_into_contact_dot < 1.0);
+        assert!(p.level_tolerance_m > 0.0);
+        assert_ne!(p.intent_yield_stop_flag, 0);
     }
 
     #[test]

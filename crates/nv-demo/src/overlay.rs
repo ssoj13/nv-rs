@@ -242,16 +242,20 @@ pub enum OverlayKind {
     FlightPath,
     /// Vehicle ADAS stopping-distance corridors and pedestrian hazard tethers (`ovl_adas`).
     Adas,
+    /// Pedestrian forward brake corridors, body footprints, vehicle OBB avoidance boundaries,
+    /// and yield-stop tethers (`ovl_ped_safety`).
+    PedSafety,
 }
 
 impl OverlayKind {
     /// Every kind, in toolbar order (one toggle each).
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Contours,
         Self::Axes,
         Self::Skeletons,
         Self::FlightPath,
         Self::Adas,
+        Self::PedSafety,
     ];
 
     /// Bit of this kind in [`OverlayFilter::kinds`] (a mask persists compactly and new kinds
@@ -263,6 +267,7 @@ impl OverlayKind {
             Self::Skeletons => 1 << 2,
             Self::FlightPath => 1 << 3,
             Self::Adas => 1 << 4,
+            Self::PedSafety => 1 << 5,
         }
     }
 
@@ -274,6 +279,9 @@ impl OverlayKind {
             Self::Skeletons => "Skeletons",
             Self::FlightPath => "Flight Path",
             Self::Adas => "ADAS Corridors (stopping distance & pedestrian AEB/yield tethers)",
+            Self::PedSafety => {
+                "Pedestrian Safety Zones (forward brake corridor, vehicle OBB avoidance & yield tethers)"
+            }
         }
     }
 }
@@ -437,6 +445,21 @@ pub enum GpuSource {
         style_aeb: StyleId,
         /// Style for dashed hazard tether lines connecting vehicle nose to triggering pedestrian.
         style_tether: StyleId,
+    },
+    /// Pedestrian safety-zone corridors, body footprints, and vehicle OBB avoidance tethers
+    /// (`ovl_ped_safety`), read directly from device-resident `CrowdStates`, `CrowdIntents`, and
+    /// `TrafficCrowdVehicles` with zero host readbacks.
+    PedSafety {
+        /// Style for clear walking footprints and forward lookahead brackets.
+        style_clear: StyleId,
+        /// Style for pedestrians slowing down inside a vehicle's avoidance margin.
+        style_yield: StyleId,
+        /// Style for pedestrians stopped by `YIELD_STOP` or within hard vehicle stop distance.
+        style_stop: StyleId,
+        /// Style for dashed conflict tether lines connecting pedestrian to closest vehicle OBB point.
+        style_tether: StyleId,
+        /// Style for the interfering vehicle's OBB exclusion boundary.
+        style_veh_box: StyleId,
     },
 }
 
@@ -784,6 +807,45 @@ impl OverlayProvider for AdasProvider {
                 style_yield,
                 style_aeb,
                 style_tether,
+            });
+        }
+    }
+}
+
+/// GPU-direct pedestrian safety-zone & vehicle-OBB avoidance provider (`ovl_ped_safety`).
+///
+/// Off by default in [`OverlayFilter::default`]; when enabled, renders each pedestrian's body
+/// footprint, forward brake/lookahead corridor (`CROWD_K_BRAKE_*`), vehicle stop-distance marker,
+/// dashed tether to the nearest blocking vehicle OBB, and that vehicle's exclusion OBB directly in
+/// VRAM using the exact `csg_scene::crowd_gpu::crowd_steer_cuh_defines()` constants.
+#[derive(Debug, Default)]
+pub struct PedSafetyProvider;
+
+impl OverlayProvider for PedSafetyProvider {
+    fn emit(&mut self, ctx: &OverlayCtx<'_>, out: &mut OverlayList) {
+        if !ctx.filter.shows(OverlayKind::PedSafety) {
+            return;
+        }
+        let depth = DepthMode::FadeHidden;
+        let clear = out.style([0.16, 0.88, 0.72, 0.82], 1.5, [0.0, 0.0], depth);
+        let yield_st = out.style([1.00, 0.72, 0.12, 0.95], 1.9, [0.0, 0.0], depth);
+        let stop = out.style([1.00, 0.18, 0.18, 1.00], 2.4, [0.0, 0.0], depth);
+        let tether = out.style([1.00, 0.35, 0.65, 0.95], 1.9, [7.0, 5.0], depth);
+        let veh_box = out.style([1.00, 0.52, 0.14, 0.90], 1.8, [0.0, 0.0], depth);
+        if let (
+            Some(style_clear),
+            Some(style_yield),
+            Some(style_stop),
+            Some(style_tether),
+            Some(style_veh_box),
+        ) = (clear, yield_st, stop, tether, veh_box)
+        {
+            out.gpu_source(GpuSource::PedSafety {
+                style_clear,
+                style_yield,
+                style_stop,
+                style_tether,
+                style_veh_box,
             });
         }
     }
@@ -1486,5 +1548,33 @@ mod tests {
         assert_eq!(list.gpu_sources().len(), 1);
         assert!(matches!(list.gpu_sources()[0], GpuSource::Adas { .. }));
         assert_eq!(list.styles().len(), 4);
+    }
+
+    #[test]
+    fn ped_safety_overlay_kind_bit_default_off_and_provider_emits_gpu_source() {
+        assert_eq!(OverlayKind::PedSafety.bit(), 1 << 5);
+        assert!(OverlayKind::ALL.contains(&OverlayKind::PedSafety));
+        assert!(include_str!("../shaders/tonemap.cu").contains("void ovl_ped_safety("));
+
+        let default_filter = OverlayFilter::default();
+        assert!(
+            !default_filter.shows(OverlayKind::PedSafety),
+            "OverlayKind::PedSafety must default to off"
+        );
+
+        let mut list = OverlayList::default();
+        let mut c = ctx(CameraProjection::Pinhole);
+        c.filter = default_filter;
+        let mut prov = PedSafetyProvider;
+        prov.emit(&c, &mut list);
+        assert!(list.gpu_sources().is_empty());
+
+        c.filter.enabled = true;
+        c.filter.kinds |= OverlayKind::PedSafety.bit();
+        list.clear();
+        prov.emit(&c, &mut list);
+        assert_eq!(list.gpu_sources().len(), 1);
+        assert!(matches!(list.gpu_sources()[0], GpuSource::PedSafety { .. }));
+        assert_eq!(list.styles().len(), 5);
     }
 }

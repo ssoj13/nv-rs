@@ -1408,6 +1408,7 @@ impl UiContext<'_> {
                             OverlayKind::Skeletons => ic::USERS_THREE,
                             OverlayKind::FlightPath => ic::PATH,
                             OverlayKind::Adas => ic::WARNING,
+                            OverlayKind::PedSafety => ic::PERSON_SIMPLE_WALK,
                         };
                         if tb_icon_button(ui, icon, ov.kinds & kind.bit() != 0, TbTone::Normal, kind.label())
                             .clicked()

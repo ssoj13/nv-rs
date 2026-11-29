@@ -73,8 +73,8 @@ mod demo_app {
     };
     use crate::profiler::{GpuTelemetry, Profiler};
     use crate::renderer::{
-        CameraFrame, CaptureSource, DEFAULT_H, DEFAULT_W, DLSS_QUALITY_MODES, DemoSettings,
-        DlssRrBufferPtrs, align_render_size, dlss_quality_index,
+        AiCapabilities, AiMode, CameraFrame, CaptureSource, DEFAULT_H, DEFAULT_W,
+        DLSS_QUALITY_MODES, DemoSettings, DlssRrBufferPtrs, align_render_size, dlss_quality_index,
         spawn_render_thread,
     };
     use crate::ui::{
@@ -1726,11 +1726,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     pub(crate) struct StartupIntent {
         /// Persisted `hdr_display = true` forced off (no HDR surface).
         pub hdr_display: Option<bool>,
-        /// Persisted `dlss_rr_on = true` forced off (DLSS-RR unavailable).
-        pub dlss_rr_on: Option<bool>,
-        /// `(dlss_on, denoiser_on)` right after startup; restoring `dlss_rr_on` only makes sense
-        /// while the user has not picked another AI mode.
-        pub ai_at_start: (bool, bool),
+        /// Persisted AI mode (`DlssSr` or `DlssRr`) forced off because it is unavailable on this host.
+        pub forced_off_ai: Option<AiMode>,
+        /// Active AI mode right after startup; restoring `forced_off_ai` only makes sense while the
+        /// user has not picked another AI mode in this session.
+        pub ai_at_start: AiMode,
     }
 
     /// Settings as the user chose them (F18): transient session overrides are undone before saving
@@ -1751,10 +1751,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if let Some(v) = intent.hdr_display {
             s.hdr_display = v;
         }
-        if let Some(v) = intent.dlss_rr_on
-            && (live.dlss_on, live.denoiser_on) == intent.ai_at_start
+        if let Some(forced) = intent.forced_off_ai
+            && live.ai_mode() == intent.ai_at_start
         {
-            s.dlss_rr_on = v;
+            s.set_ai_mode(forced);
         }
         s
     }
@@ -2937,7 +2937,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         window_capture: Option<FullWindowCapture>,
         dlss_pass: Option<DlssPass>,
         dlss_rr_pass: Option<DlssRrPass>,
-        dlss_rr_available: bool,
+        ai_caps: AiCapabilities,
         cached_dlss_opt: Option<((u32, u32, u32, bool), ngx::DlssOptimalSettings)>,
         ngx_vulkan: Option<ngx::NgxVulkan>,
         ngx_init_error: Option<String>,
@@ -3046,7 +3046,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         resize_acked: bool,
         startup_intent: StartupIntent,
         still_readback: Option<TexReadback>,
-        /// Why `is_dlss_rr_available` failed at startup (`None` when it answered).
+        /// Why DLSS Super Resolution is unavailable (`None` when available or NGX absent).
+        dlss_sr_error: Option<String>,
+        /// Why DLSS Ray Reconstruction is unavailable (`None` when available or NGX absent).
         dlss_rr_error: Option<String>,
         /// `(scene_idx, variant_idx)` of the last `SceneMetaUpdated` (`None` = Classic / none yet).
         loaded_scene_key: Option<(u32, u32)>,
@@ -3412,12 +3414,38 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 )
             };
 
+            let format_dlss_unavail = |label: &str, avail: ngx::DlssAvailability| -> String {
+                let mut reason = format!("{label} unavailable on this host/runtime");
+                if avail.needs_updated_driver == Some(true) {
+                    if let Some((maj, min)) = avail.min_driver_version {
+                        reason.push_str(&format!(" (requires driver >= {maj}.{min})"));
+                    } else {
+                        reason.push_str(" (driver update required)");
+                    }
+                } else if let Some(code) = avail.feature_init_result {
+                    reason.push_str(&format!(" ({code})"));
+                }
+                reason
+            };
+            let (dlss_sr_available, dlss_sr_error) = match ngx_vulkan.as_ref() {
+                Some(v) => match v.dlss_sr_availability() {
+                    Ok(avail) if avail.available => (true, None),
+                    Ok(avail) => (false, Some(format_dlss_unavail("DLSS-SR", avail))),
+                    Err(e) => (false, Some(format!("DLSS-SR capability query failed: {e}"))),
+                },
+                None => (false, None),
+            };
             let (dlss_rr_available, dlss_rr_error) = match ngx_vulkan.as_ref() {
-                Some(v) => match v.is_dlss_rr_available() {
-                    Ok(avail) => (avail, None),
+                Some(v) => match v.dlss_rr_availability() {
+                    Ok(avail) if avail.available => (true, None),
+                    Ok(avail) => (false, Some(format_dlss_unavail("DLSS-RR", avail))),
                     Err(e) => (false, Some(format!("DLSS-RR capability query failed: {e}"))),
                 },
                 None => (false, None),
+            };
+            let ai_caps = AiCapabilities {
+                dlss_sr: dlss_sr_available,
+                dlss_rr: dlss_rr_available,
             };
             let hdr_tonemap = HdrTonemapPipeline::new(interop.device());
             let sr_composite = DlssSrComposite::new(interop.device());
@@ -3614,15 +3642,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 settings.hdr_display = false;
                 startup_intent.hdr_display = Some(true);
             }
-            if settings.dlss_rr_on && !dlss_rr_available {
-                settings.dlss_rr_on = false;
-                startup_intent.dlss_rr_on = Some(true);
+            let persisted_ai = settings.ai_mode();
+            if !ai_caps.supports(persisted_ai) {
+                settings.set_ai_mode(AiMode::Off);
+                startup_intent.forced_off_ai = Some(persisted_ai);
+            } else {
+                settings.set_ai_mode(persisted_ai);
             }
-            if settings.dlss_rr_on {
-                settings.dlss_on = false;
-                settings.denoiser_on = false;
-            }
-            startup_intent.ai_at_start = (settings.dlss_on, settings.denoiser_on);
+            startup_intent.ai_at_start = settings.ai_mode();
             let initial_camera = pose_to_frame(cam_pose);
             let bus = AppBus::new(RenderStateSnapshot {
                 settings,
@@ -3701,7 +3728,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 window_capture: None,
                 dlss_pass: None,
                 dlss_rr_pass: None,
-                dlss_rr_available,
+                ai_caps,
                 cached_dlss_opt: None,
                 ngx_vulkan,
                 ngx_init_error,
@@ -3808,6 +3835,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 resize_acked: true,
                 startup_intent,
                 still_readback: None,
+                dlss_sr_error,
                 dlss_rr_error,
                 loaded_scene_key: None,
                 cursor_grab: CursorGrabController::default(),
@@ -4893,7 +4921,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 sim_telemetry: self.sim_telemetry,
                 scene_descriptors: &self.scene_descriptors,
                 scene_viewpoints: &self.scene_viewpoints,
-                dlss_rr_available: self.dlss_rr_available,
+                ai_caps: self.ai_caps,
                 hdr_surface_supported: self.hdr_surface_supported,
                 viewport_focused: &mut self.viewport_focused,
                 possess_info: self.possess_info.as_ref(),
@@ -5095,30 +5123,40 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
 
             // 3. Dynamic viewport resolution resize & DLSS (SR / RR) lifecycle.
-            if self.settings.dlss_rr_on {
-                self.settings.dlss_on = false;
-                self.settings.denoiser_on = false;
-                if self.ngx_vulkan.is_none() {
-                    self.settings.dlss_rr_on = false;
-                    self.last_saved_msg = Some(
-                        self.ngx_init_error.clone().unwrap_or_else(|| {
-                            "DLSS-RR unavailable: NGX not initialized".to_string()
-                        }),
-                    );
-                } else if !self.dlss_rr_available {
-                    self.settings.dlss_rr_on = false;
-                    self.last_saved_msg = Some(self.dlss_rr_error.clone().unwrap_or_else(|| {
-                        "DLSS-RR unavailable: SuperSamplingDenoising not supported on this host/runtime"
-                            .to_string()
-                    }));
+            match self.settings.ai_mode() {
+                AiMode::DlssRr => {
+                    self.settings.set_ai_mode(AiMode::DlssRr);
+                    if self.ngx_vulkan.is_none() {
+                        self.settings.set_ai_mode(AiMode::Off);
+                        self.ai_caps.dlss_rr = false;
+                        self.last_saved_msg = Some(self.ngx_init_error.clone().unwrap_or_else(
+                            || "DLSS-RR unavailable: NGX not initialized".to_string(),
+                        ));
+                    } else if !self.ai_caps.dlss_rr {
+                        self.settings.set_ai_mode(AiMode::Off);
+                        self.last_saved_msg = Some(self.dlss_rr_error.clone().unwrap_or_else(|| {
+                            "DLSS-RR unavailable: SuperSamplingDenoising not supported on this host/runtime"
+                                .to_string()
+                        }));
+                    }
                 }
-            } else if self.settings.dlss_on && self.ngx_vulkan.is_none() {
-                self.settings.dlss_on = false;
-                self.last_saved_msg = Some(
-                    self.ngx_init_error
-                        .clone()
-                        .unwrap_or_else(|| "DLSS unavailable: NGX not initialized".to_string()),
-                );
+                AiMode::DlssSr => {
+                    self.settings.set_ai_mode(AiMode::DlssSr);
+                    if self.ngx_vulkan.is_none() {
+                        self.settings.set_ai_mode(AiMode::Off);
+                        self.ai_caps.dlss_sr = false;
+                        self.last_saved_msg = Some(self.ngx_init_error.clone().unwrap_or_else(
+                            || "DLSS-SR unavailable: NGX not initialized".to_string(),
+                        ));
+                    } else if !self.ai_caps.dlss_sr {
+                        self.settings.set_ai_mode(AiMode::Off);
+                        self.last_saved_msg = Some(self.dlss_sr_error.clone().unwrap_or_else(|| {
+                            "DLSS-SR unavailable: SuperSampling not supported on this host/runtime"
+                                .to_string()
+                        }));
+                    }
+                }
+                AiMode::Optix | AiMode::Off => {}
             }
 
             // Wireframe lines are drawn at the native viewport resolution: no DLSS input scale, no
@@ -5152,11 +5190,17 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         Ok(opt) => dlss_render_dims(&opt, out_w, out_h),
                         Err(e) => {
                             if is_rr {
-                                self.settings.dlss_rr_on = false;
-                                self.last_saved_msg = Some(format!("DLSS-RR query failed: {e}"));
+                                let msg = format!("DLSS-RR query failed: {e}");
+                                self.settings.set_ai_mode(AiMode::Off);
+                                self.ai_caps.dlss_rr = false;
+                                self.dlss_rr_error = Some(msg.clone());
+                                self.last_saved_msg = Some(msg);
                             } else {
-                                self.settings.dlss_on = false;
-                                self.last_saved_msg = Some(format!("DLSS query failed: {e}"));
+                                let msg = format!("DLSS-SR query failed: {e}");
+                                self.settings.set_ai_mode(AiMode::Off);
+                                self.ai_caps.dlss_sr = false;
+                                self.dlss_sr_error = Some(msg.clone());
+                                self.last_saved_msg = Some(msg);
                             }
                             align_render_size(
                                 self.desired_vp_size.0,
@@ -5413,8 +5457,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                                 self.dlss_rr_pass = Some(pass);
                             }
                             Err(e) => {
-                                self.settings.dlss_rr_on = false;
-                                self.last_saved_msg = Some(format!("DLSS-RR init failed: {e}"));
+                                let msg = format!("DLSS-RR init failed: {e}");
+                                self.settings.set_ai_mode(AiMode::Off);
+                                self.ai_caps.dlss_rr = false;
+                                self.dlss_rr_error = Some(msg.clone());
+                                self.last_saved_msg = Some(msg);
                             }
                         }
                     }
@@ -5514,8 +5561,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                                 self.dlss_pass = Some(pass);
                             }
                             Err(e) => {
-                                self.settings.dlss_on = false;
-                                self.last_saved_msg = Some(format!("DLSS init failed: {e}"));
+                                let msg = format!("DLSS-SR init failed: {e}");
+                                self.settings.set_ai_mode(AiMode::Off);
+                                self.ai_caps.dlss_sr = false;
+                                self.dlss_sr_error = Some(msg.clone());
+                                self.last_saved_msg = Some(msg);
                             }
                         }
                     }
@@ -7972,18 +8022,18 @@ mod ui_pacing_tests {
     /// F18: transient overrides are not persisted as user preferences.
     #[test]
     fn persisted_settings_undo_transient_overrides() {
-        use crate::renderer::CameraProjection;
+        use crate::renderer::{AiMode, CameraProjection};
         let mut live = crate::renderer::DemoSettings::default();
         crate::ui::apply_csg_time_of_day_preset(&mut live, 0);
         let mut tr = demo_app::TodTransition::new(&live, 2, 4.0);
         assert!(!tr.step(&mut live, 1.0));
         live.camera_projection = CameraProjection::Equirect360;
         live.hdr_display = false;
-        live.dlss_rr_on = false;
+        live.set_ai_mode(AiMode::Off);
         let intent = demo_app::StartupIntent {
             hdr_display: Some(true),
-            dlss_rr_on: Some(true),
-            ai_at_start: (live.dlss_on, live.denoiser_on),
+            forced_off_ai: Some(AiMode::DlssRr),
+            ai_at_start: live.ai_mode(),
         };
         let saved = demo_app::user_intent_settings(
             &live,
@@ -7997,12 +8047,26 @@ mod ui_pacing_tests {
         assert_eq!(saved.sun_elevation, night.sun_elevation);
         assert_eq!(saved.sky_blend, 0.0);
         assert!(saved.hdr_display);
-        assert!(saved.dlss_rr_on);
+        assert_eq!(saved.ai_mode(), AiMode::DlssRr);
 
-        // The user picked another AI mode this session: the forced-off RR is not restored.
+        // Forced-off DLSS SR is also restored when the user has not changed AI mode.
+        let sr_intent = demo_app::StartupIntent {
+            hdr_display: None,
+            forced_off_ai: Some(AiMode::DlssSr),
+            ai_at_start: live.ai_mode(),
+        };
+        assert_eq!(
+            demo_app::user_intent_settings(&live, None, None, sr_intent).ai_mode(),
+            AiMode::DlssSr
+        );
+
+        // The user picked another AI mode this session: the forced-off mode is not restored.
         let mut changed = live;
-        changed.dlss_on = !live.dlss_on;
-        assert!(!demo_app::user_intent_settings(&changed, None, None, intent).dlss_rr_on);
+        changed.set_ai_mode(AiMode::Optix);
+        assert_eq!(
+            demo_app::user_intent_settings(&changed, None, None, intent).ai_mode(),
+            AiMode::Optix
+        );
     }
 
     /// F17: the scene is persisted by id and resolves to its current registry index.

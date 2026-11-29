@@ -31,8 +31,9 @@ use egui_dock::{DockState, NodeIndex, Style, TabViewer};
 use egui_phosphor::regular as ic;
 
 use crate::app_events::{
-    AppBus, EnginePhase, OceanMode, OceanParams, PossessAdas, PossessInfo, SceneBuildProgress,
-    SceneCacheStats, SceneLoadSource, SimTelemetry, SmartViewResult, StillFormat, UiCommand,
+    AppBus, EnginePhase, OceanMode, OceanParams, OceanPreset, PossessAdas, PossessInfo,
+    SceneBuildProgress, SceneCacheStats, SceneLoadSource, SimTelemetry, SmartViewResult,
+    StillFormat, UiCommand,
 };
 use crate::attr_editor::{AttrEditorState, render_attr_editor};
 use crate::csg_scene_host::CsgStats;
@@ -40,8 +41,8 @@ use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE, anim_range};
 use crate::exv_export::{EXV_CHANNEL_COUNT, ExvProfile};
 use crate::profiler::{FrameTimings, GpuTelemetry, HISTORY_LEN, RingBuffer};
 use crate::renderer::{
-    CameraProjection, CaptureSource, DLSS_QUALITY_MODES, DemoSettings, TIME_SCALE_MAX,
-    TIME_SCALE_MIN, dlss_quality_index,
+    AiCapabilities, AiMode, CameraProjection, CaptureSource, DLSS_QUALITY_MODES, DemoSettings,
+    TIME_SCALE_MAX, TIME_SCALE_MIN, dlss_quality_index,
 };
 use crate::sdg_export::{
     ActiveCrowdBackend, ActiveTrafficBackend, CrowdBackend, SdgOccluderBackend, TrafficBackend,
@@ -884,7 +885,8 @@ pub struct UiContext<'a> {
     pub sim_telemetry: SimTelemetry,
     pub scene_descriptors: &'a [SceneDescriptor],
     pub scene_viewpoints: &'a [SceneViewpoint],
-    pub dlss_rr_available: bool,
+    /// Runtime availability of optional NGX AI modes (`DLSS SR`, `DLSS RR`).
+    pub ai_caps: AiCapabilities,
     pub hdr_surface_supported: bool,
     pub viewport_focused: &'a mut bool,
     pub possess_info: Option<&'a PossessInfo>,
@@ -3711,7 +3713,8 @@ impl UiContext<'_> {
                     tint,
                 );
                 if step != 0 {
-                    s.omm_mode = ((s.omm_mode as i32 + step).rem_euclid(3)) as u32;
+                    let cur = s.omm_mode.min(2) as i32;
+                    s.omm_mode = (cur + step).rem_euclid(3) as u32;
                 }
                 anim_toggle_btn_disabled(ui);
             });
@@ -3776,7 +3779,8 @@ impl UiContext<'_> {
                         None,
                     );
                     if step != 0 {
-                        s.right_is_aov = ((s.right_is_aov as i32 + step).rem_euclid(3)) as u32;
+                        let cur = s.right_is_aov.min(2) as i32;
+                        s.right_is_aov = (cur + step).rem_euclid(3) as u32;
                     }
                 });
             }
@@ -3829,34 +3833,25 @@ impl UiContext<'_> {
                     }
                 }
                 _ => {
-                    let cur = if s.dlss_rr_on {
-                        3i32
-                    } else if s.dlss_on {
-                        2
-                    } else if s.denoiser_on {
-                        1
-                    } else {
-                        0
+                    let cur = s.ai_mode();
+                    let tip = match (self.ai_caps.dlss_sr, self.ai_caps.dlss_rr) {
+                        (true, true) => {
+                            "AI noise removal & upscaling: Off (raw path tracing), OptiX (denoiser), DLSS SR (upscaler), or DLSS RR (AI denoiser + upscaler in one pass)."
+                        }
+                        (true, false) => {
+                            "AI noise removal & upscaling: Off (raw path tracing), OptiX (denoiser), or DLSS SR (upscaler). DLSS RR is unavailable on this GPU/driver."
+                        }
+                        (false, true) => {
+                            "AI noise removal & upscaling: Off (raw path tracing), OptiX (denoiser), or DLSS RR (AI denoiser + upscaler). DLSS SR is unavailable on this host/runtime (missing nvngx_dlss.dll)."
+                        }
+                        (false, false) => {
+                            "AI noise removal & upscaling: Off (raw path tracing) or OptiX (denoiser). DLSS SR and DLSS RR are unavailable on this host/runtime."
+                        }
                     };
-                    let lbl = match cur {
-                        1 => "OptiX",
-                        2 => "DLSS SR",
-                        3 => "DLSS RR",
-                        _ => "Off",
-                    };
-                    let tip = if self.dlss_rr_available {
-                        "AI noise removal & upscaling: Off (raw path tracing), OptiX (denoiser), DLSS SR (upscaler), or DLSS RR (AI denoiser + upscaler in one pass)."
-                    } else {
-                        "AI noise removal & upscaling: Off (raw path tracing), OptiX (denoiser), or DLSS SR (upscaler). DLSS RR is unavailable on this GPU/driver."
-                    };
-                    let tint = (cur != 0).then(|| active_accent_tint(ui));
-                    let step = cycle_toggle_btn(ui, w, "AI", lbl, tip, true, tint);
+                    let tint = (cur != AiMode::Off).then(|| active_accent_tint(ui));
+                    let step = cycle_toggle_btn(ui, w, "AI", cur.label(), tip, true, tint);
                     if step != 0 {
-                        let count = if self.dlss_rr_available { 4 } else { 3 };
-                        let next = (cur + step).rem_euclid(count);
-                        s.denoiser_on = next == 1;
-                        s.dlss_on = next == 2;
-                        s.dlss_rr_on = next == 3;
+                        s.set_ai_mode(cur.step(step, self.ai_caps));
                     }
                 }
             });
@@ -4206,8 +4201,8 @@ impl UiContext<'_> {
                         tint,
                     );
                     if step != 0 {
-                        s.record_video_mode =
-                            ((s.record_video_mode as i32 + step).rem_euclid(3)) as u32;
+                        let cur = s.record_video_mode.min(2) as i32;
+                        s.record_video_mode = (cur + step).rem_euclid(3) as u32;
                     }
                 }
                 _ => {
@@ -4537,8 +4532,19 @@ impl UiContext<'_> {
             );
             stat_row_desc(
                 ui,
+                "DLSS SR",
+                match (self.ai_caps.dlss_sr, self.settings.dlss_on) {
+                    (true, true) => "Active",
+                    (true, false) => "Available",
+                    (false, _) => "Unavailable",
+                },
+                "NVIDIA DLSS Super Resolution status: AI upscaler (requires nvngx_dlss.dll).",
+                tip_buf,
+            );
+            stat_row_desc(
+                ui,
                 "DLSS RR",
-                match (self.dlss_rr_available, self.settings.dlss_rr_on) {
+                match (self.ai_caps.dlss_rr, self.settings.dlss_rr_on) {
                     (true, true) => "Active",
                     (true, false) => "Available",
                     (false, _) => "Unavailable",
@@ -5228,7 +5234,7 @@ pub(crate) fn cycle_toggle_btn(
 ) -> i32 {
     let mut step = 0;
     ui.add_enabled_ui(enabled, |ui| {
-        let mut btn = egui::Button::new(format!("{label}: {value}"));
+        let mut btn = egui::Button::new(format!("{label}: {value}")).truncate();
         if let Some(fill) = tint {
             btn = btn.fill(fill);
         }
@@ -6554,6 +6560,45 @@ fn render_ocean_water_controls(ui: &mut Ui, ocean: &mut OceanParams) {
             })
             .response
             .on_hover_text(mode_tip);
+        anim_toggle_btn_disabled(ui);
+    });
+    prop_row_labeled(ui, "Preset", true, |ui, label_resp| {
+        label_resp.on_hover_text(
+            "One-click physical sea-state presets for sheltered marinas, coastal waters, or open Pacific swell.",
+        );
+        let gap = 4.0;
+        let inner_w = (ui.available_width() - ANIM_BTN_W - gap).max(60.0);
+        ui.spacing_mut().item_spacing.x = gap;
+        allocate_clamped_ui(
+            ui,
+            egui::vec2(inner_w, ROW_H + 2.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                equal_grid(
+                    ui,
+                    OceanPreset::ALL.len(),
+                    OceanPreset::ALL.len(),
+                    |ui, idx, w| {
+                        let preset = OceanPreset::ALL[idx];
+                        let target = preset.params(ocean.mode);
+                        let active = (ocean.wind_speed - target.wind_speed).abs() < 0.05
+                            && (ocean.choppiness - target.choppiness).abs() < 0.03
+                            && (ocean.swell - target.swell).abs() < 0.03
+                            && (ocean.foam - target.foam).abs() < 0.03;
+                        if ui
+                            .add_sized(
+                                [w, ROW_H + 2.0],
+                                egui::Button::selectable(active, preset.label()).truncate(),
+                            )
+                            .on_hover_text(preset.tooltip())
+                            .clicked()
+                        {
+                            *ocean = target;
+                        }
+                    },
+                );
+            },
+        );
         anim_toggle_btn_disabled(ui);
     });
     prop_slider_f32_tip(

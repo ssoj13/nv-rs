@@ -453,6 +453,77 @@ impl OceanMode {
     }
 }
 
+/// Curated physical sea-state presets for the `Ocean Water` panel (`Harbor` for sheltered marinas,
+/// `Coastal` for moderate nearshore breeze, `OpenSea` for Pacific swells with breaking whitecaps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OceanPreset {
+    /// Sheltered marina / harbor water: gentle glassy ripples, zero whitecaps.
+    Harbor,
+    /// Moderate California coastal breeze (default): crisp reflections with subtle wind facets.
+    Coastal,
+    /// Energetic Pacific swell: tall rolling waves and wind-driven breaking whitecaps.
+    OpenSea,
+}
+
+impl OceanPreset {
+    /// Canonical UI button order.
+    pub const ALL: [Self; 3] = [Self::Harbor, Self::Coastal, Self::OpenSea];
+
+    /// Short UI button label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Harbor => "Harbor",
+            Self::Coastal => "Coastal",
+            Self::OpenSea => "Open Sea",
+        }
+    }
+
+    /// Plain-language hover tooltip.
+    #[inline]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Harbor => "Sheltered marina/harbor water (3.2 m/s): glassy reflections, gentle ripples, no whitecaps.",
+            Self::Coastal => "Moderate coastal breeze (5.5 m/s): balanced liquid reflections and gentle swells.",
+            Self::OpenSea => "Open Pacific swell (10.5 m/s): strong rolling waves and wind-driven whitecap crests.",
+        }
+    }
+
+    /// Builds sanitized [`OceanParams`] for this preset while preserving the active wave solver `mode`.
+    #[inline]
+    pub const fn params(self, mode: OceanMode) -> OceanParams {
+        match self {
+            Self::Harbor => OceanParams {
+                mode,
+                wind_speed: 3.2,
+                wind_dir_deg: 245.0,
+                choppiness: 0.35,
+                swell: 0.15,
+                foam: 0.25,
+                clarity: 1.15,
+            },
+            Self::Coastal => OceanParams {
+                mode,
+                wind_speed: 5.5,
+                wind_dir_deg: 245.0,
+                choppiness: 0.72,
+                swell: 0.42,
+                foam: 0.65,
+                clarity: 1.0,
+            },
+            Self::OpenSea => OceanParams {
+                mode,
+                wind_speed: 10.5,
+                wind_dir_deg: 245.0,
+                choppiness: 1.15,
+                swell: 0.72,
+                foam: 1.05,
+                clarity: 0.95,
+            },
+        }
+    }
+}
+
 /// Shared Single Source of Truth ocean wave and dielectric water optics parameters dispatched via
 /// [`RenderControl::SetOceanParams`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,15 +531,15 @@ impl OceanMode {
 pub struct OceanParams {
     /// Spectral `cuFFT` 3-cascade synthesis vs analytical Gerstner wave sum.
     pub mode: OceanMode,
-    /// 10 m wind speed in m/s (`1.0..=25.0`; default `9.5`).
+    /// 10 m wind speed in m/s (`1.0..=25.0`; default `5.5`).
     pub wind_speed: f32,
     /// Dominant wind / wave propagation azimuth in degrees (`0.0..=360.0`; default `245.0`).
     pub wind_dir_deg: f32,
-    /// Horizontal Gerstner / Jacobian choppiness factor (`0.0..=2.0`; default `1.15`).
+    /// Horizontal Gerstner / Jacobian choppiness factor (`0.0..=2.0`; default `0.72`).
     pub choppiness: f32,
-    /// Long-fetch Pacific swell energy blend (`0.0..=1.0`; default `0.65`).
+    /// Long-fetch Pacific swell energy blend (`0.0..=1.0`; default `0.42`).
     pub swell: f32,
-    /// Whitecap & shoreline contact foam intensity multiplier (`0.0..=2.0`; default `1.0`).
+    /// Whitecap & shoreline contact foam intensity multiplier (`0.0..=2.0`; default `0.65`).
     pub foam: f32,
     /// Beer-Lambert optical water clarity multiplier (`0.25..=3.0`; default `1.0`).
     pub clarity: f32,
@@ -476,15 +547,7 @@ pub struct OceanParams {
 
 impl Default for OceanParams {
     fn default() -> Self {
-        Self {
-            mode: OceanMode::CuFft,
-            wind_speed: 9.5,
-            wind_dir_deg: 245.0,
-            choppiness: 1.15,
-            swell: 0.65,
-            foam: 1.0,
-            clarity: 1.0,
-        }
+        OceanPreset::Coastal.params(OceanMode::CuFft)
     }
 }
 
@@ -1726,13 +1789,24 @@ mod tests {
     #[test]
     fn ocean_params_defaults_sanitization_and_control_routing() {
         let def = OceanParams::default();
+        assert_eq!(def, OceanPreset::Coastal.params(OceanMode::CuFft));
         assert_eq!(def.mode, OceanMode::CuFft);
-        assert_eq!(def.wind_speed, 9.5);
+        assert_eq!(def.wind_speed, 5.5);
         assert_eq!(def.wind_dir_deg, 245.0);
-        assert_eq!(def.choppiness, 1.15);
-        assert_eq!(def.swell, 0.65);
-        assert_eq!(def.foam, 1.0);
+        assert_eq!(def.choppiness, 0.72);
+        assert_eq!(def.swell, 0.42);
+        assert_eq!(def.foam, 0.65);
         assert_eq!(def.clarity, 1.0);
+
+        let harbor = OceanPreset::Harbor.params(OceanMode::Analytical);
+        let coastal = OceanPreset::Coastal.params(OceanMode::Analytical);
+        let open_sea = OceanPreset::OpenSea.params(OceanMode::Analytical);
+        assert_eq!(harbor.mode, OceanMode::Analytical);
+        assert!(harbor.wind_speed < coastal.wind_speed && coastal.wind_speed < open_sea.wind_speed);
+        assert!(harbor.choppiness < coastal.choppiness && coastal.choppiness < open_sea.choppiness);
+        assert!(harbor.foam < coastal.foam && coastal.foam < open_sea.foam);
+        assert_eq!(harbor, harbor.sanitized());
+        assert_eq!(open_sea, open_sea.sanitized());
 
         let dirty = OceanParams {
             mode: OceanMode::Analytical,

@@ -2033,35 +2033,35 @@ static __noinline__ __device__ float4 eval_ocean_field(
         float h = s0.x * w0;
         float sx = s0.y * w0;
         float sz = s0.z * w0;
-        float foam = s0.w * 0.72f * w0;
+        float foam = s0.w * 0.65f * w0;
 
         if (w1 > 0.005f) {
             float4 s1 = sample_ocean_cascade_bilinear(cascades, 1u, wx, wz, 1.0f / 48.0f, dim);
             h += s1.x * w1;
             sx += s1.y * w1;
             sz += s1.z * w1;
-            foam += s1.w * 0.85f * w1;
+            foam += s1.w * 0.48f * w1;
         }
         if (w2 > 0.005f) {
             float4 s2 = sample_ocean_cascade_bilinear(cascades, 2u, wx, wz, 1.0f / 9.0f, dim);
             h += s2.x * w2;
             sx += s2.y * w2;
             sz += s2.z * w2;
-            foam += s2.w * 0.55f * w2;
+            foam += s2.w * 0.08f * w2;
         }
-        // Analytical sub-texel capillary micro-ripples (0.65 m & 0.28 m cross-wavelets) keep
-        // water facets lively and sparkling at close-to-mid coastal range without aliasing.
-        float w_micro = (1.0f - sky_smoothstep(35.0f, 190.0f, cam_dist))
-                      * fminf(1.25f, 0.35f + 0.08f * wind_speed);
+        // Subtle sub-texel capillary micro-ripples keep close-range water liquid and reflective
+        // without breaking sky/shoreline reflections into high-frequency metallic noise.
+        float w_micro = (1.0f - sky_smoothstep(20.0f, 95.0f, cam_dist))
+                      * fminf(0.85f, 0.15f + 0.05f * wind_speed);
         if (w_micro > 0.005f) {
             float wd_c = cosf(wind_dir);
             float wd_s = sinf(wind_dir);
-            float u1 = (wx * wd_c + wz * wd_s) * 9.6f - wt * 4.4f;
-            float v1 = (-wx * wd_s + wz * wd_c) * 11.3f + wt * 3.1f;
-            float u2 = (wx * (0.82f * wd_c - 0.57f * wd_s) + wz * (0.82f * wd_s + 0.57f * wd_c)) * 21.5f - wt * 6.8f;
-            float v2 = (wx * (0.57f * wd_c + 0.82f * wd_s) + wz * (0.57f * wd_s - 0.82f * wd_c)) * 24.0f + wt * 5.9f;
-            float du1 = cosf(u1 + 0.45f * sinf(v1)) * 0.055f + cosf(u2) * 0.032f;
-            float dv1 = cosf(v1 - 0.35f * sinf(u1)) * 0.045f + cosf(v2) * 0.028f;
+            float u1 = (wx * wd_c + wz * wd_s) * 6.8f - wt * 3.4f;
+            float v1 = (-wx * wd_s + wz * wd_c) * 8.1f + wt * 2.5f;
+            float u2 = (wx * (0.82f * wd_c - 0.57f * wd_s) + wz * (0.82f * wd_s + 0.57f * wd_c)) * 15.0f - wt * 5.2f;
+            float v2 = (wx * (0.57f * wd_c + 0.82f * wd_s) + wz * (0.57f * wd_s - 0.82f * wd_c)) * 17.5f + wt * 4.4f;
+            float du1 = cosf(u1 + 0.35f * sinf(v1)) * 0.016f + cosf(u2) * 0.010f;
+            float dv1 = cosf(v1 - 0.30f * sinf(u1)) * 0.013f + cosf(v2) * 0.008f;
             sx += (du1 * wd_c - dv1 * wd_s) * w_micro;
             sz += (du1 * wd_s + dv1 * wd_c) * w_micro;
         }
@@ -2470,43 +2470,51 @@ static __noinline__ __device__ CsgProcResult eval_csg_procedural(
                 cc_rough = 0.020f;
             } else {
                 float cam_dist = fmaxf(hit_t, f3_len(f3_sub(hit_pos, make_float3(params.cam_pos[0], params.cam_pos[1], params.cam_pos[2]))));
-                float px = hit_pos.x;
-                float pz = hit_pos.z;
-                float slope_var = 0.0f;
-                // Near-field 3D wave relief (0 triangle meshes!): 4-step parallax heightfield ray
-                // offset within < 60 m gives real crest relief and self-parallax on ocean waves.
-                if (cam_dist < 60.0f && fabsf(n.y) > 0.5f && fabsf(ray_dir.y) > 0.03f) {
-                    float relief_w = (1.0f - sky_smoothstep(38.0f, 60.0f, cam_dist))
-                                   * sky_smoothstep(0.03f, 0.20f, fabsf(ray_dir.y));
-                    float inv_dy = 1.0f / fmaxf(fabsf(ray_dir.y), 0.20f);
-                    float relief_scale = relief_w * 0.65f * inv_dy;
-                    for (int it = 0; it < 4; ++it) {
-                        float h_est = eval_ocean_height_fast(px, pz, wt, cam_dist);
-                        float delta = fminf(2.2f, fmaxf(-2.2f, h_est * relief_scale));
-                        px = hit_pos.x + ray_dir.x * delta;
-                        pz = hit_pos.z + ray_dir.z * delta;
-                    }
-                }
-                float4 wf = eval_ocean_field(px, pz, wt, cam_dist, slope_var);
-                water_height = wf.x;
-                // Construct wave-perturbed normal from spectral slopes; keep upward-facing on slabs.
+                float wind_speed = fminf(fmaxf(params.ocean_params_a[0], 1.0f), 25.0f);
                 if (fabsf(n.y) > 0.5f) {
+                    float px = hit_pos.x;
+                    float pz = hit_pos.z;
+                    float slope_var = 0.0f;
+                    // Near-field 3D wave relief (0 triangle meshes!): wind-scaled 4-step parallax
+                    // heightfield offset within < 55 m gives crest relief without muddying calm basins.
+                    float relief_wind = sky_smoothstep(2.5f, 10.0f, wind_speed);
+                    if (cam_dist < 55.0f && relief_wind > 0.01f && fabsf(ray_dir.y) > 0.04f) {
+                        float relief_w = (1.0f - sky_smoothstep(32.0f, 55.0f, cam_dist))
+                                       * sky_smoothstep(0.04f, 0.22f, fabsf(ray_dir.y))
+                                       * relief_wind;
+                        float inv_dy = 1.0f / fmaxf(fabsf(ray_dir.y), 0.24f);
+                        float relief_scale = relief_w * 0.38f * inv_dy;
+                        for (int it = 0; it < 4; ++it) {
+                            float h_est = eval_ocean_height_fast(px, pz, wt, cam_dist);
+                            float delta = fminf(1.2f, fmaxf(-1.2f, h_est * relief_scale));
+                            px = hit_pos.x + ray_dir.x * delta;
+                            pz = hit_pos.z + ray_dir.z * delta;
+                        }
+                    }
+                    float4 wf = eval_ocean_field(px, pz, wt, cam_dist, slope_var);
+                    water_height = wf.x;
                     float sign_y = (n.y >= 0.0f) ? 1.0f : -1.0f;
                     n = f3_norm(make_float3(-wf.y * sign_y, sign_y, -wf.z * sign_y));
+                    // Toksvig / LEADR normal-variance roughness filtering: mirror-crisp liquid water
+                    // near/mid-field (`0.012..0.08`) smoothly anti-aliased toward horizon (`<= 0.20`).
+                    float base_r = 0.012f;
+                    rough = fminf(0.20f, sqrtf(base_r * base_r + slope_var));
+                    // Beaufort-gated Jacobian whitecaps: calm harbor water (< 5.5 m/s) stays clear of
+                    // open-ocean whitecaps; stronger winds build natural spindrift on breaking crests.
+                    float foam_gain = fmaxf(0.0f, params.ocean_params_b[0]);
+                    float wind_foam = sky_smoothstep(5.5f, 11.0f, wind_speed);
+                    float lace = value_noise2(px * 2.6f + wt * 0.18f, pz * 2.6f - wt * 0.14f) * 0.65f
+                               + value_noise2(px * 8.0f - wt * 0.26f, pz * 8.0f + wt * 0.22f) * 0.35f;
+                    float foam_raw = wf.w * foam_gain * wind_foam;
+                    float foam_fade = 1.0f - 0.45f * sky_smoothstep(240.0f, 950.0f, cam_dist);
+                    water_foam = fminf(1.0f, fmaxf(0.0f, (foam_raw * (0.40f + 0.95f * lace) - 0.18f) * 1.35f)) * foam_fade;
                 } else {
-                    n = f3_norm(make_float3(n.x - wf.y * 0.35f, n.y, n.z - wf.z * 0.35f));
+                    // Vertical side wall of a water volume: keep clean dielectric surface without
+                    // stretched XZ wave projection or whitecap streaks.
+                    water_height = 0.0f;
+                    rough = 0.025f;
+                    water_foam = 0.0f;
                 }
-                // Toksvig / LEADR normal-variance roughness filtering: mirror-crisp liquid water
-                // near/mid-field (`0.015..0.09`) smoothly anti-aliased toward horizon (`<= 0.22`).
-                float base_r = 0.014f;
-                rough = fminf(0.22f, sqrtf(base_r * base_r + slope_var));
-                // Jacobian whitecaps with fine organic spindrift breakup modulated by user foam gain.
-                float foam_gain = fmaxf(0.0f, params.ocean_params_b[0]);
-                float lace = value_noise2(px * 3.8f + wt * 0.22f, pz * 3.8f - wt * 0.16f) * 0.65f
-                           + value_noise2(px * 11.5f - wt * 0.35f, pz * 11.5f + wt * 0.28f) * 0.35f;
-                float foam_raw = wf.w * foam_gain;
-                float foam_fade = 1.0f - 0.45f * sky_smoothstep(240.0f, 950.0f, cam_dist);
-                water_foam = fminf(1.0f, fmaxf(0.0f, (foam_raw * (0.45f + 1.05f * lace) - 0.14f) * 1.45f)) * foam_fade;
                 clearcoat = 0.0f;
                 cc_rough = rough;
             }
@@ -3548,13 +3556,16 @@ extern "C" __global__ void __raygen__render() {
                     );
                     float3 pelagic = water_pelagic_scatter(sun_dir, water_is_pool);
 
-                    // Shoreline / piling / yacht-hull contact foam where solid geometry meets water (< 0.95 m).
-                    if (!water_is_pool && d_under < 0.95f && water_foam_gain > 0.01f) {
+                    // Shoreline / piling / yacht-hull contact foam: tight meniscus around walls and
+                    // true shallow waterlines, wind-gated so flat shallow canal beds stay crystal clear.
+                    float wind_surf = sky_smoothstep(3.0f, 10.0f, fmaxf(1.0f, params.ocean_params_a[0]));
+                    float max_contact_d = (n.y > 0.70f) ? 0.14f : 0.35f;
+                    if (!water_is_pool && d_under < max_contact_d && water_foam_gain > 0.01f && wind_surf > 0.01f) {
                         float wt = params.csg_traffic_time;
-                        float shore_band = 1.0f - sky_smoothstep(0.04f, 0.95f, d_under);
-                        float surf_n = fbm2(hit_pos.x * 2.1f + wt * 0.24f, hit_pos.z * 2.1f - wt * 0.18f);
-                        float froth = sky_smoothstep(0.30f, 0.72f, surf_n + shore_band * 0.48f);
-                        float contact_foam = fminf(0.88f, shore_band * froth * fminf(1.4f, water_foam_gain));
+                        float shore_band = 1.0f - sky_smoothstep(0.02f, max_contact_d, d_under);
+                        float surf_n = fbm2(hit_pos.x * 2.1f + wt * 0.20f, hit_pos.z * 2.1f - wt * 0.16f);
+                        float froth = sky_smoothstep(0.38f, 0.78f, surf_n + shore_band * 0.40f);
+                        float contact_foam = fminf(0.75f, shore_band * froth * wind_surf * fminf(1.4f, water_foam_gain));
                         if (contact_foam > 0.01f) {
                             float3 sun_rad_f = sun_radiance(params.fractal_r1[3]);
                             float3 sky_amb = f3_mul(make_float3(0.32f, 0.38f, 0.45f), fmaxf(0.08f, params.sky_params[0]));
@@ -3562,8 +3573,8 @@ extern "C" __global__ void __raygen__render() {
                                 f3_mul(sun_rad_f, fmaxf(0.0f, sun_dir.y) * 0.30f),
                                 sky_amb
                             );
-                            sample_col = f3_add(sample_col, f3_mul3(throughput, f3_mul(foam_lit, contact_foam * 0.85f)));
-                            throughput = f3_mul(throughput, 1.0f - contact_foam * 0.75f);
+                            sample_col = f3_add(sample_col, f3_mul3(throughput, f3_mul(foam_lit, contact_foam * 0.70f)));
+                            throughput = f3_mul(throughput, 1.0f - contact_foam * 0.65f);
                         }
                     }
 

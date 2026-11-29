@@ -159,12 +159,12 @@ static __forceinline__ __device__ float ocean_spectrum_amp(
     float pm = (alpha * OCEAN_G * OCEAN_G) / fmaxf(omega * omega * omega * omega * omega, 1.0e-8f);
     float s_jonswap = pm * expf(-1.25f * fminf(ratio4, 60.0f)) * gamma_boost;
 
-    // Physical Toba omega^-4 equilibrium tail above 1.35 * omega_p: pure JONSWAP omega^-5 starves
-    // medium wind chop (L1) and capillary wavelets (L2) of slope energy, making the sea look waxy.
+    // Physical Toba omega^-4 equilibrium tail above 1.35 * omega_p: keeps medium wind facets
+    // alive without over-energizing short waves into noisy granite/foil micro-bump.
     float tail_w = ocean_smoothstep(1.35f * omega_p, 2.8f * omega_p, omega);
     float u_star = 0.036f * U;
-    float s_toba = (0.095f * OCEAN_G * u_star) / fmaxf(omega * omega * omega * omega, 1.0e-7f);
-    float s_freq = s_jonswap * (1.0f - 0.55f * tail_w) + s_toba * tail_w;
+    float s_toba = (0.042f * OCEAN_G * u_star) / fmaxf(omega * omega * omega * omega, 1.0e-7f);
+    float s_freq = s_jonswap * (1.0f - 0.50f * tail_w) + s_toba * tail_w;
 
     // TMA finite-depth attenuation Phi(omega_h).
     float omega_h = omega * sqrtf(OCEAN_DEPTH_M / OCEAN_G);
@@ -191,12 +191,13 @@ static __forceinline__ __device__ float ocean_spectrum_amp(
 
     float dk = OCEAN_TWO_PI / L;
     float s_k = fmaxf(0.0f, s_omega * dir_spread * (domega_dk / k));
-    // Elfouhaily-style short-wave / capillary energy lift in L1 & L2 keeps medium chop and fine wind glitter crisp.
+    // Balanced cascade energy weighting keeps liquid specular reflections readable across L0/L1/L2
+    // instead of over-boosting short L2 ripples into high-frequency noise.
     float detail_boost = (c == 0u)
         ? 0.85f
         : ((c == 1u)
-            ? (1.55f + 0.65f * ocean_smoothstep(0.45f, 1.5f, k))
-            : (2.40f + 1.80f * ocean_smoothstep(2.0f, 18.0f, k)));
+            ? (1.00f + 0.18f * ocean_smoothstep(0.45f, 1.5f, k))
+            : (0.85f + 0.30f * ocean_smoothstep(2.0f, 18.0f, k)));
     float variance = 2.0f * s_k * dk * dk * band * detail_boost;
     return 0.70710678f * sqrtf(fmaxf(variance, 0.0f));
 }
@@ -344,13 +345,13 @@ extern "C" __global__ void ocean_pack_cascades(
 
     float chop = fminf(fmaxf(choppiness, 0.0f), 2.0f);
     // Cascade-weighted choppiness keeps capillary ripples from over-folding.
-    float c_chop = (c == 0u) ? chop : ((c == 1u) ? (chop * 0.85f) : (chop * 0.55f));
+    float c_chop = (c == 0u) ? chop : ((c == 1u) ? (chop * 0.75f) : (chop * 0.40f));
     float dxx = 1.0f - c_chop * jxx;
     float dzz = 1.0f - c_chop * jzz;
     float dxz = -c_chop * jxz;
     float jacobian = dxx * dzz - dxz * dxz;
-    // Whitecap foam onset as Jacobian pinches below 0.82 on sharp wave crests.
-    float foam_raw = fminf(fmaxf((0.82f - jacobian) * 1.55f, 0.0f), 1.0f);
+    // Whitecap foam onset only on genuinely pinched breaking crests (Jacobian < 0.52).
+    float foam_raw = fminf(fmaxf((0.52f - jacobian) * 1.45f, 0.0f), 1.0f);
 
     // Clamp slopes softly to keep perturbed normals physically upward-facing.
     sx = fminf(fmaxf(sx, -2.5f), 2.5f);
@@ -370,9 +371,10 @@ struct SpectrumKey {
 
 impl SpectrumKey {
     fn from_params(p: OceanParams) -> Self {
-        let ws = sanitize_ocean_f32(p.wind_speed, 9.5, 1.0, 25.0);
-        let wd = sanitize_ocean_angle_deg(p.wind_dir_deg, 245.0);
-        let sw = sanitize_ocean_f32(p.swell, 0.65, 0.0, 1.0);
+        let def = OceanParams::default();
+        let ws = sanitize_ocean_f32(p.wind_speed, def.wind_speed, 1.0, 25.0);
+        let wd = sanitize_ocean_angle_deg(p.wind_dir_deg, def.wind_dir_deg);
+        let sw = sanitize_ocean_f32(p.swell, def.swell, 0.0, 1.0);
         Self {
             wind_speed_q: (ws * 1000.0).round() as u32,
             wind_dir_q: (wd * 100.0).round() as u32,
@@ -408,13 +410,14 @@ pub(crate) fn sanitize_ocean_angle_deg(v: f32, fallback: f32) -> f32 {
 ///   where `mode_flags = 1.0` when `CuFft` is active (`cascades_ptr != 0`), else `0.0`.
 #[inline]
 pub(crate) fn pack_ocean_uniforms(params: OceanParams, cascades_ptr: u64) -> ([f32; 4], [f32; 4]) {
-    let wind_speed = sanitize_ocean_f32(params.wind_speed, 9.5, 1.0, 25.0);
-    let wind_dir_deg = sanitize_ocean_angle_deg(params.wind_dir_deg, 245.0);
+    let def = OceanParams::default();
+    let wind_speed = sanitize_ocean_f32(params.wind_speed, def.wind_speed, 1.0, 25.0);
+    let wind_dir_deg = sanitize_ocean_angle_deg(params.wind_dir_deg, def.wind_dir_deg);
     let wind_dir_rad = wind_dir_deg.to_radians();
-    let choppiness = sanitize_ocean_f32(params.choppiness, 1.15, 0.0, 2.0);
-    let swell = sanitize_ocean_f32(params.swell, 0.65, 0.0, 1.0);
-    let foam = sanitize_ocean_f32(params.foam, 1.0, 0.0, 2.0);
-    let clarity = sanitize_ocean_f32(params.clarity, 1.0, 0.25, 3.0);
+    let choppiness = sanitize_ocean_f32(params.choppiness, def.choppiness, 0.0, 2.0);
+    let swell = sanitize_ocean_f32(params.swell, def.swell, 0.0, 1.0);
+    let foam = sanitize_ocean_f32(params.foam, def.foam, 0.0, 2.0);
+    let clarity = sanitize_ocean_f32(params.clarity, def.clarity, 0.25, 3.0);
     let use_cufft = params.mode == OceanMode::CuFft && cascades_ptr != 0;
     (
         [wind_speed, wind_dir_rad, choppiness, swell],
@@ -552,10 +555,11 @@ impl CudaOcean {
             return Ok(0);
         }
 
-        let wind_speed = sanitize_ocean_f32(params.wind_speed, 9.5, 1.0, 25.0);
-        let wind_dir_rad = sanitize_ocean_angle_deg(params.wind_dir_deg, 245.0).to_radians();
-        let choppiness = sanitize_ocean_f32(params.choppiness, 1.15, 0.0, 2.0);
-        let swell = sanitize_ocean_f32(params.swell, 0.65, 0.0, 1.0);
+        let def = OceanParams::default();
+        let wind_speed = sanitize_ocean_f32(params.wind_speed, def.wind_speed, 1.0, 25.0);
+        let wind_dir_rad = sanitize_ocean_angle_deg(params.wind_dir_deg, def.wind_dir_deg).to_radians();
+        let choppiness = sanitize_ocean_f32(params.choppiness, def.choppiness, 0.0, 2.0);
+        let swell = sanitize_ocean_f32(params.swell, def.swell, 0.0, 1.0);
         let safe_time = if time_s.is_finite() { time_s } else { 0.0 };
 
         let spec_key = SpectrumKey::from_params(params);
@@ -676,12 +680,12 @@ mod tests {
     fn pack_ocean_uniforms_sanitizes_and_encodes_mode_flag() {
         let p = OceanParams::default();
         let (a, b) = pack_ocean_uniforms(p, 0x1000);
-        assert!((a[0] - 9.5).abs() < 1e-5);
-        assert!((a[1] - 245.0_f32.to_radians()).abs() < 1e-5);
-        assert!((a[2] - 1.15).abs() < 1e-5);
-        assert!((a[3] - 0.65).abs() < 1e-5);
-        assert!((b[0] - 1.0).abs() < 1e-5);
-        assert!((b[1] - 1.0).abs() < 1e-5);
+        assert!((a[0] - p.wind_speed).abs() < 1e-5);
+        assert!((a[1] - p.wind_dir_deg.to_radians()).abs() < 1e-5);
+        assert!((a[2] - p.choppiness).abs() < 1e-5);
+        assert!((a[3] - p.swell).abs() < 1e-5);
+        assert!((b[0] - p.foam).abs() < 1e-5);
+        assert!((b[1] - p.clarity).abs() < 1e-5);
         assert!((b[2] - 256.0).abs() < 1e-5);
         assert_eq!(b[3], 1.0);
 
@@ -700,13 +704,23 @@ mod tests {
             clarity: 0.01,
         };
         let (aa, ba) = pack_ocean_uniforms(p_ana, 0x1000);
-        assert!((aa[0] - 9.5).abs() < 1e-5);
+        assert!((aa[0] - p.wind_speed).abs() < 1e-5);
         assert!((aa[1] - 315.0_f32.to_radians()).abs() < 1e-5);
         assert!((aa[2] - 2.0).abs() < 1e-5);
         assert!((aa[3] - 0.0).abs() < 1e-5);
-        assert!((ba[0] - 1.0).abs() < 1e-5);
+        assert!((ba[0] - p.foam).abs() < 1e-5);
         assert!((ba[1] - 0.25).abs() < 1e-5);
         assert_eq!(ba[3], 0.0);
+
+        // Sea-state presets are sanitized and strictly ordered in wind energy.
+        let h = crate::app_events::OceanPreset::Harbor.params(OceanMode::CuFft);
+        let c = crate::app_events::OceanPreset::Coastal.params(OceanMode::CuFft);
+        let o = crate::app_events::OceanPreset::OpenSea.params(OceanMode::CuFft);
+        assert_eq!(h, h.sanitized());
+        assert_eq!(c, c.sanitized());
+        assert_eq!(o, o.sanitized());
+        assert!(h.wind_speed < c.wind_speed && c.wind_speed < o.wind_speed);
+        assert!(h.foam < c.foam && c.foam < o.foam);
     }
 
     #[test]

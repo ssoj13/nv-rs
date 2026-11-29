@@ -142,6 +142,104 @@ pub const DLSS_QUALITY_MODES: [DlssQualityMode; 5] = [
     DlssQualityMode { id: 5, label: "DLAA", ngx: ngx::DlssPerfQuality::Dlaa },
 ];
 
+/// Steps `current` forward (`delta > 0`) or backward (`delta < 0`) through `all`, visiting only
+/// items for which `is_available` returns `true` and wrapping around cleanly even when unavailable
+/// entries sit in the middle of the list.
+///
+/// Returns `current` unchanged when `delta == 0`, `all` is empty, or no entry is available.
+pub fn step_available<T: Copy + PartialEq>(
+    all: &[T],
+    current: T,
+    delta: i32,
+    is_available: impl Fn(T) -> bool,
+) -> T {
+    if delta == 0 || all.is_empty() {
+        return current;
+    }
+    let len = all.len() as i32;
+    let dir = delta.signum();
+    let steps = delta.unsigned_abs() as usize;
+    let mut idx = all
+        .iter()
+        .position(|&v| v == current)
+        .map(|i| i as i32)
+        .unwrap_or(if dir > 0 { len - 1 } else { 0 });
+    let mut resolved = current;
+    for _ in 0..steps {
+        let mut found = false;
+        for _ in 0..all.len() {
+            idx = (idx + dir).rem_euclid(len);
+            let cand = all[idx as usize];
+            if is_available(cand) {
+                resolved = cand;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return current;
+        }
+    }
+    resolved
+}
+
+/// Active AI denoising / upscaling mode (SSOT over `DemoSettings::{denoiser_on, dlss_on, dlss_rr_on}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AiMode {
+    /// Raw path tracing without AI denoising or upscaling.
+    #[default]
+    Off,
+    /// OptiX built-in AI denoiser.
+    Optix,
+    /// NVIDIA DLSS Super Resolution upscaler (`nvngx_dlss.dll`).
+    DlssSr,
+    /// NVIDIA DLSS Ray Reconstruction denoiser + upscaler (`nvngx_dlssd.dll`).
+    DlssRr,
+}
+
+/// Runtime availability of optional NGX AI modes on the active GPU/driver/runtime.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AiCapabilities {
+    /// `true` when DLSS Super Resolution (`SuperSampling.Available`) is usable.
+    pub dlss_sr: bool,
+    /// `true` when DLSS Ray Reconstruction (`SuperSamplingDenoising.Available`) is usable.
+    pub dlss_rr: bool,
+}
+
+impl AiCapabilities {
+    /// Returns `true` if `mode` can be activated on this host (`Off` and `Optix` are always supported).
+    #[inline]
+    pub const fn supports(self, mode: AiMode) -> bool {
+        match mode {
+            AiMode::Off | AiMode::Optix => true,
+            AiMode::DlssSr => self.dlss_sr,
+            AiMode::DlssRr => self.dlss_rr,
+        }
+    }
+}
+
+impl AiMode {
+    /// Canonical UI cycle order for the `AI` button.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Optix, Self::DlssSr, Self::DlssRr];
+
+    /// Short UI button label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Optix => "OptiX",
+            Self::DlssSr => "DLSS SR",
+            Self::DlssRr => "DLSS RR",
+        }
+    }
+
+    /// Steps to the next (`delta > 0`) or previous (`delta < 0`) mode supported by `caps`.
+    #[inline]
+    pub fn step(self, delta: i32, caps: AiCapabilities) -> Self {
+        step_available(&Self::ALL, self, delta, |m| caps.supports(m))
+    }
+}
+
 /// Index of `Quality` in [`DLSS_QUALITY_MODES`], used for an unknown persisted id.
 pub const DLSS_QUALITY_DEFAULT_IDX: usize = 3;
 
@@ -1197,6 +1295,29 @@ pub const TIME_SCALE_MAX: f32 = 2.0;
 pub const SHUTTER_SUBFRAMES_MAX: u32 = 4;
 
 impl DemoSettings {
+    /// Resolves the active [`AiMode`] from the mutually exclusive persisted flags
+    /// (`dlss_rr_on` > `dlss_on` > `denoiser_on` > `Off`).
+    #[inline]
+    pub const fn ai_mode(&self) -> AiMode {
+        if self.dlss_rr_on {
+            AiMode::DlssRr
+        } else if self.dlss_on {
+            AiMode::DlssSr
+        } else if self.denoiser_on {
+            AiMode::Optix
+        } else {
+            AiMode::Off
+        }
+    }
+
+    /// Applies `mode` onto the persisted boolean flags, enforcing strict mutual exclusion.
+    #[inline]
+    pub fn set_ai_mode(&mut self, mode: AiMode) {
+        self.denoiser_on = mode == AiMode::Optix;
+        self.dlss_on = mode == AiMode::DlssSr;
+        self.dlss_rr_on = mode == AiMode::DlssRr;
+    }
+
     /// `time_scale` clamped to `TIME_SCALE_MIN..=TIME_SCALE_MAX` (a hand-edited config cannot stall
     /// or race the simulation).
     #[inline]
@@ -9877,5 +9998,57 @@ mod tests {
             assert!((actual.up[i] - expected.up[i]).abs() < 1e-5);
         }
         assert!((actual.tan_half_fov - expected.tan_half_fov).abs() < 1e-5);
+    }
+
+    #[test]
+    fn ai_mode_cycle_skips_unavailable_middle_and_tail_slots_in_both_directions() {
+        let cases: &[(AiCapabilities, &[AiMode])] = &[
+            (
+                AiCapabilities { dlss_sr: false, dlss_rr: false },
+                &[AiMode::Off, AiMode::Optix],
+            ),
+            (
+                AiCapabilities { dlss_sr: true, dlss_rr: false },
+                &[AiMode::Off, AiMode::Optix, AiMode::DlssSr],
+            ),
+            (
+                AiCapabilities { dlss_sr: false, dlss_rr: true },
+                &[AiMode::Off, AiMode::Optix, AiMode::DlssRr],
+            ),
+            (
+                AiCapabilities { dlss_sr: true, dlss_rr: true },
+                &[AiMode::Off, AiMode::Optix, AiMode::DlssSr, AiMode::DlssRr],
+            ),
+        ];
+
+        for &(caps, expected) in cases {
+            let mut cur = expected[0];
+            for (i, &want) in expected.iter().enumerate() {
+                assert_eq!(cur, want, "forward step {i} for {caps:?}");
+                cur = cur.step(1, caps);
+            }
+            assert_eq!(cur, expected[0], "forward wrap for {caps:?}");
+
+            for (i, &want) in expected.iter().enumerate().rev() {
+                cur = cur.step(-1, caps);
+                assert_eq!(cur, want, "backward step {i} for {caps:?}");
+            }
+        }
+
+        // Stepping from an unavailable middle slot recovers cleanly in both directions.
+        let rr_only = AiCapabilities { dlss_sr: false, dlss_rr: true };
+        assert_eq!(AiMode::DlssSr.step(1, rr_only), AiMode::DlssRr);
+        assert_eq!(AiMode::DlssSr.step(-1, rr_only), AiMode::Optix);
+
+        // `DemoSettings::set_ai_mode` enforces strict mutual exclusion across the 3 flags.
+        let mut s = DemoSettings::default();
+        for mode in AiMode::ALL {
+            s.set_ai_mode(mode);
+            assert_eq!(s.ai_mode(), mode);
+            let on_count = usize::from(s.denoiser_on)
+                + usize::from(s.dlss_on)
+                + usize::from(s.dlss_rr_on);
+            assert_eq!(on_count, usize::from(mode != AiMode::Off));
+        }
     }
 }

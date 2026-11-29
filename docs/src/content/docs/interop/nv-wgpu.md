@@ -18,6 +18,14 @@ sidebar:
 
 Device identity helpers (`wgpu_gpu_identity`, `wgpu_vulkan_uuid`, `wgpu_dx12_luid`) ensure `wgpu` and CUDA never silently run on different GPUs (`Error::DeviceMismatch`, `Error::NoMatchingCudaDevice`).
 
+## Device-Lost Tracking and Panic-Free Waits
+
+Every `InteropContext` constructor registers `wgpu::Device::set_device_lost_callback` and tracks loss atomically:
+
+- `InteropContext::is_device_lost()` / `device_lost_message()` — report whether the paired `wgpu::Device` has been lost (e.g. Windows TDR / `VK_ERROR_DEVICE_LOST`) along with the recorded driver reason.
+- `InteropContext::wait_submission(index, timeout, what)` — bounded, panic-free submission wait that short-circuits when the device is already lost and converts `wgpu 30`'s fatal `Device::poll` panic into `Err(Error::Vulkan { code: ERROR_DEVICE_LOST })`.
+- `Drop` guards (`SharedBuffer`, `SharedTexture`, `InteropSemaphore`) route through the same panic-free wait and skip polling while `std::thread::panicking()`, preventing double-panic aborts after a GPU reset.
+
 ## Shared Buffers (`buffer`)
 
 `InteropContext::create_buffer(&SharedBufferDescriptor)` (or `SharedBuffer::create`) allocates an exportable `wgpu::Buffer` and imports it into CUDA as `ExternalMemory` + `cuda_core::RawDeviceBuffer`:

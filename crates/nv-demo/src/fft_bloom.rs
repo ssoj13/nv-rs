@@ -25,9 +25,9 @@ use std::sync::Arc;
 const FFT_SCRATCH_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// CUDA C++ kernels compiled at runtime via NVRTC for the FFT bloom pipeline.
+///
+/// Kept strictly headerless (no `#include`) because NVRTC compiles with empty `include_dirs`.
 const FFT_BLOOM_CU: &str = r#"
-#include <math.h>
-
 static __forceinline__ __device__ float sanitize_radiance(float v) {
     unsigned int bits = __float_as_uint(v);
     if ((bits & 0x7F800000u) == 0x7F800000u || !isfinite(v)) {
@@ -835,5 +835,41 @@ mod tests {
         assert_eq!(sanitize_threshold(f32::NEG_INFINITY), 1.0);
         assert_eq!(sanitize_threshold(-2.5), 0.0);
         assert_eq!(sanitize_threshold(1.25), 1.25);
+    }
+
+    #[test]
+    fn fft_bloom_cuda_source_is_headerless() {
+        assert!(
+            !FFT_BLOOM_CU.contains("#include"),
+            "FFT_BLOOM_CU must stay headerless so NVRTC compiles cleanly with empty include_dirs"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs the NVRTC runtime library"]
+    fn fft_bloom_cuda_source_compiles_via_nvrtc_with_empty_includes() {
+        let mut prog = nvrtc::Program::new(FFT_BLOOM_CU, Some("fft_bloom.cu"), &[])
+            .expect("nvrtc::Program::new(FFT_BLOOM_CU)");
+        let opts = nvrtc::CompileOptions::new()
+            .arch("compute_75")
+            .std("c++17")
+            .math_mode(nvrtc::MathMode::Fast);
+        prog.compile(&opts)
+            .expect("FFT_BLOOM_CU must compile via NVRTC with empty include_dirs");
+        let ptx = prog.ptx().expect("FFT_BLOOM_CU PTX retrieval");
+        let ptx_text = String::from_utf8_lossy(&ptx);
+        for entry in [
+            "bright_pass_extract",
+            "generate_aperture_psf",
+            "compute_psf_norm",
+            "normalize_psf_spectrum",
+            "freq_mul_psf",
+            "composite_bloom",
+        ] {
+            assert!(
+                ptx_text.contains(entry),
+                "compiled fft_bloom PTX missing entry point {entry}"
+            );
+        }
     }
 }

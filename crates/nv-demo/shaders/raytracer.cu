@@ -9,7 +9,7 @@
 // - Emissive pulsing neon accent ring.
 // - Dual-GAS Opacity Micro-Map (OMM) perforated satin-gold filigree halo with matching `__anyhit__omm`.
 // - OptiX 9 Shader Execution Reordering (`optixTraverse` / `optixReorder` / `optixInvoke`).
-// - 8 procedural HDR skies, thin-lens Depth of Field, per-instance classic motion vectors, and
+// - 5 procedural HDR skies, thin-lens Depth of Field, per-instance classic motion vectors, and
 //   full AOV outputs (Beauty, Albedo, Normal, Depth, Motion, Diffuse/Specular Albedo) for OptiX
 //   AI Denoiser and NGX DLSS SR / RR.
 
@@ -404,7 +404,7 @@ static __noinline__ __device__ float floor_height(float x, float z, float scale,
     return macro * 0.55f + micro * 0.14f - scratches * 0.42f * scratch_amt;
 }
 
-// --- Procedural Skies (0=Day, 1=Sunset, 2=Studio, 3=Nebula, 4=CyberGrid, 5=Mountains, 6=City, 7=Colony) ---
+// --- Procedural Skies (0=Day, 1=Sunset, 2=Studio, 3=Nebula, 4=CyberGrid) ---
 
 static __forceinline__ __device__ float sky_hash3(float3 p) {
     float3 q = make_float3(

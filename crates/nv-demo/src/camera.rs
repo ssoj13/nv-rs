@@ -6,7 +6,7 @@
 //! zoom, `RMB` + `WASD`/`QE` free-fly, `RMB` + wheel speed tuning) using only public `glam` with
 //! zero external camera crate dependencies.
 //! **How.** Stores world-space `eye`, `target`, vertical field of view (`fov_y_deg`), and
-//! `move_speed`; derives a right-handed Y-up basis with pole guards and row-major
+//! `move_speed`; derives a right-handed Y-up basis with pole guards and column-major
 //! `world_to_view` / `view_to_clip` matrices for NGX DLSS-RR.
 //! **Uses.** `glam`.
 //! **Used by.** `main.rs`, `renderer.rs`, `ui.rs`.

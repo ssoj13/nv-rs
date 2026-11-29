@@ -28,7 +28,7 @@ mod ui;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,6 +57,8 @@ const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const UI_FRAME_BUDGET: Duration = Duration::from_nanos(16_666_667);
 const RENDERS_DIR: &str = "renders";
 const MAX_VIDEO_FRAMES_IN_FLIGHT: usize = 3;
+const VIDEO_BACKPRESSURE_WAIT: Duration = Duration::from_millis(8);
+static EXPORT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // --- Optional NGX DLSS SR & RR Passes (`#[cfg(feature = "ngx")]`) ---
 
@@ -698,33 +700,57 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct OwnedDeviceBuf {
     cuda: Arc<cuda_core::Context>,
     ptr: u64,
+    capacity: usize,
 }
 
 impl OwnedDeviceBuf {
-    fn alloc_copy(
-        cuda: &Arc<cuda_core::Context>,
-        src_ptr: u64,
-        bytes: usize,
-    ) -> Result<Self, String> {
+    fn alloc(cuda: &Arc<cuda_core::Context>, bytes: usize) -> Result<Self, String> {
         cuda.bind_to_thread()
             .map_err(|e| format!("CUDA bind failed: {e}"))?;
+        let alloc_bytes = bytes.max(4);
         let mut ptr: u64 = 0;
         // SAFETY: `cuda` is bound and `ptr` receives a fresh device allocation.
-        let rc = unsafe { cuda_bindings::cuMemAlloc_v2(&mut ptr, bytes.max(4)) };
+        let rc = unsafe { cuda_bindings::cuMemAlloc_v2(&mut ptr, alloc_bytes) };
         if rc != cuda_bindings::cudaError_enum_CUDA_SUCCESS || ptr == 0 {
-            return Err(format!("cuMemAlloc_v2({bytes}) failed ({rc:?})"));
-        }
-        // SAFETY: `src_ptr` and `ptr` are valid CUDA device allocations of at least `bytes` bytes.
-        let cp = unsafe { cuda_bindings::cuMemcpyDtoD_v2(ptr, src_ptr, bytes) };
-        if cp != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-            // SAFETY: `ptr` was allocated above on `cuda`.
-            let _ = unsafe { cuda_bindings::cuMemFree_v2(ptr) };
-            return Err(format!("cuMemcpyDtoD_v2 failed ({cp:?})"));
+            return Err(format!("cuMemAlloc_v2({alloc_bytes}) failed ({rc:?})"));
         }
         Ok(Self {
             cuda: Arc::clone(cuda),
             ptr,
+            capacity: alloc_bytes,
         })
+    }
+
+    fn copy_from_on_stream(
+        &self,
+        stream: &cuda_core::Stream,
+        src_ptr: u64,
+        bytes: usize,
+    ) -> Result<(), String> {
+        if src_ptr == 0 || bytes == 0 {
+            return Err("CUDA D2D copy source pointer or size is zero".to_string());
+        }
+        if bytes > self.capacity {
+            return Err(format!(
+                "CUDA D2D copy size ({bytes}) exceeds buffer capacity ({})",
+                self.capacity
+            ));
+        }
+        self.cuda
+            .bind_to_thread()
+            .map_err(|e| format!("CUDA bind failed: {e}"))?;
+        // SAFETY: `src_ptr` and `self.ptr` are valid CUDA device allocations of at least `bytes`
+        // bytes on `self.cuda`, ordered on the dedicated non-blocking `stream` and synchronized
+        // before handing `self` across threads to `ExportWorker`.
+        let cp = unsafe {
+            cuda_bindings::cuMemcpyDtoDAsync_v2(self.ptr, src_ptr, bytes, stream.cu_stream())
+        };
+        if cp != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+            return Err(format!("cuMemcpyDtoDAsync_v2 failed ({cp:?})"));
+        }
+        stream
+            .synchronize()
+            .map_err(|e| format!("export copy_stream synchronize failed: {e}"))
     }
 }
 
@@ -732,9 +758,19 @@ impl Drop for OwnedDeviceBuf {
     fn drop(&mut self) {
         if self.ptr != 0 && self.cuda.bind_to_thread().is_ok() {
             // SAFETY: `self.ptr` was allocated with `cuMemAlloc_v2` on `self.cuda`.
-            let _ = unsafe { cuda_bindings::cuMemFree_v2(self.ptr) };
+            let rc = unsafe { cuda_bindings::cuMemFree_v2(self.ptr) };
+            if rc != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+                eprintln!("nv-demo: OwnedDeviceBuf cuMemFree_v2 failed ({rc:?})");
+            }
             self.ptr = 0;
         }
+    }
+}
+
+fn return_buf_to_pool(pool: &Mutex<Vec<OwnedDeviceBuf>>, buf: OwnedDeviceBuf) {
+    let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() <= MAX_VIDEO_FRAMES_IN_FLIGHT {
+        guard.push(buf);
     }
 }
 
@@ -763,38 +799,59 @@ enum ExportJob {
         profile: VideoProfile,
         fmt: SourcePixelFormat,
         path: PathBuf,
+        gen_id: u64,
     },
     VideoFrame {
         dev: OwnedDeviceBuf,
         pitch_px: u32,
         duration_secs: f64,
+        gen_id: u64,
     },
-    FinishVideo,
+    FinishVideo {
+        gen_id: u64,
+    },
     Shutdown,
 }
 
 struct ExportWorker {
     cuda: Arc<cuda_core::Context>,
+    copy_stream: Arc<cuda_core::Stream>,
+    device_pool: Arc<Mutex<Vec<OwnedDeviceBuf>>>,
     tx: mpsc::Sender<ExportJob>,
     status_rx: mpsc::Receiver<String>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
     recorded_frames: Arc<AtomicU64>,
+    dropped_frames: Arc<AtomicU64>,
+    video_failed: Arc<AtomicBool>,
+    video_gen: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
 
 impl ExportWorker {
     fn spawn(cuda: Arc<cuda_core::Context>) -> Result<Self, String> {
+        let copy_stream = cuda
+            .new_stream()
+            .map_err(|e| format!("failed to create export copy stream: {e}"))?;
+        let device_pool = Arc::new(Mutex::new(Vec::with_capacity(MAX_VIDEO_FRAMES_IN_FLIGHT + 1)));
         let (tx, rx) = mpsc::channel::<ExportJob>();
         let (status_tx, status_rx) = mpsc::channel::<String>();
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
         let recorded_frames = Arc::new(AtomicU64::new(0));
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let video_failed = Arc::new(AtomicBool::new(false));
         let cuda_w = Arc::clone(&cuda);
+        let pool_w = Arc::clone(&device_pool);
         let in_flight_w = Arc::clone(&in_flight);
         let rec_frames_w = Arc::clone(&recorded_frames);
+        let dropped_w = Arc::clone(&dropped_frames);
+        let video_failed_w = Arc::clone(&video_failed);
         let join = thread::Builder::new()
             .name("nv-demo-export".to_string())
             .spawn(move || {
-                let mut recorder: Option<(VideoRecorder, PathBuf)> = None;
+                let jpeg_stream = cuda_w
+                    .new_stream()
+                    .unwrap_or_else(|_| cuda_w.default_stream());
+                let mut recorder: Option<(VideoRecorder, PathBuf, u64)> = None;
                 let mut png_scratch = Vec::new();
                 while let Ok(job) = rx.recv() {
                     match job {
@@ -823,14 +880,35 @@ impl ExportWorker {
                             path,
                             quality,
                         } => {
-                            let stream = cuda_w.default_stream();
                             let res = if fmt == SourcePixelFormat::Rgba8 && pitch_px == w {
-                                save_jpeg_from_rgba8(&cuda_w, &stream, dev.ptr, w, h, &path, quality)
+                                save_jpeg_from_rgba8(
+                                    &cuda_w,
+                                    &jpeg_stream,
+                                    dev.ptr,
+                                    w,
+                                    h,
+                                    &path,
+                                    quality,
+                                )
                             } else {
                                 save_jpeg_from_pitched(
-                                    &cuda_w, &stream, dev.ptr, w, h, pitch_px, fmt, &path, quality,
+                                    &cuda_w,
+                                    &jpeg_stream,
+                                    dev.ptr,
+                                    w,
+                                    h,
+                                    pitch_px,
+                                    fmt,
+                                    &path,
+                                    quality,
                                 )
                             };
+                            if res.is_err()
+                                && let Err(sync_err) = jpeg_stream.synchronize()
+                            {
+                                eprintln!("nv-demo: jpeg_stream sync after error failed: {sync_err}");
+                            }
+                            return_buf_to_pool(&pool_w, dev);
                             let msg = match res {
                                 Ok(()) => format!("Saved {}", path.display()),
                                 Err(e) => format!("nvJPEG export failed: {e}"),
@@ -844,14 +922,16 @@ impl ExportWorker {
                             profile,
                             fmt,
                             path,
+                            gen_id,
                         } => {
                             rec_frames_w.store(0, Ordering::Relaxed);
                             match VideoRecorder::start_with_format(&cuda_w, w, h, fps, profile, fmt, &path) {
                                 Ok(rec) => {
                                     let _ = status_tx.send(format!("Recording {}", path.display()));
-                                    recorder = Some((rec, path));
+                                    recorder = Some((rec, path, gen_id));
                                 }
                                 Err(e) => {
+                                    video_failed_w.store(true, Ordering::Release);
                                     let _ = status_tx.send(format!("NVENC start failed: {e}"));
                                     recorder = None;
                                 }
@@ -861,26 +941,38 @@ impl ExportWorker {
                             dev,
                             pitch_px,
                             duration_secs,
+                            gen_id,
                         } => {
-                            if let Some((ref mut rec, _)) = recorder {
+                            if let Some((ref mut rec, _, rec_gen)) = recorder
+                                && rec_gen == gen_id
+                            {
                                 match rec.push_frame(dev.ptr, pitch_px, duration_secs) {
                                     Ok(()) => {
                                         rec_frames_w.store(rec.frame_count(), Ordering::Relaxed);
                                     }
                                     Err(e) => {
+                                        video_failed_w.store(true, Ordering::Release);
                                         let _ = status_tx.send(format!("NVENC encode failed: {e}"));
                                         recorder = None;
                                     }
                                 }
                             }
+                            return_buf_to_pool(&pool_w, dev);
                             let (lock, cv) = &*in_flight_w;
                             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                             *guard = guard.saturating_sub(1);
                             cv.notify_one();
                         }
-                        ExportJob::FinishVideo => {
-                            if let Some((rec, path)) = recorder.take() {
+                        ExportJob::FinishVideo { gen_id } => {
+                            if recorder.as_ref().is_some_and(|(_, _, g)| *g == gen_id)
+                                && let Some((rec, path, _)) = recorder.take()
+                            {
+                                let dropped = dropped_w.swap(0, Ordering::Relaxed);
                                 let msg = match rec.finish() {
+                                    Ok(n) if dropped > 0 => format!(
+                                        "Saved {} ({n} frames, {dropped} dropped)",
+                                        path.display()
+                                    ),
                                     Ok(n) => format!("Saved {} ({n} frames)", path.display()),
                                     Err(e) => format!("MP4 finish failed: {e}"),
                                 };
@@ -889,8 +981,13 @@ impl ExportWorker {
                             rec_frames_w.store(0, Ordering::Relaxed);
                         }
                         ExportJob::Shutdown => {
-                            if let Some((rec, _)) = recorder.take() {
-                                let _ = rec.finish();
+                            if let Some((rec, path, _)) = recorder.take()
+                                && let Err(e) = rec.finish()
+                            {
+                                eprintln!(
+                                    "nv-demo: MP4 finish on shutdown failed for '{}': {e}",
+                                    path.display()
+                                );
                             }
                             break;
                         }
@@ -900,12 +997,39 @@ impl ExportWorker {
             .map_err(|e| format!("failed to spawn export thread: {e}"))?;
         Ok(Self {
             cuda,
+            copy_stream,
+            device_pool,
             tx,
             status_rx,
             in_flight,
             recorded_frames,
+            dropped_frames,
+            video_failed,
+            video_gen: AtomicU64::new(0),
             join: Some(join),
         })
+    }
+
+    fn acquire_copy_buf(&self, src_ptr: u64, byte_len: usize) -> Result<OwnedDeviceBuf, String> {
+        let mut pooled = None;
+        {
+            let mut guard = self.device_pool.lock().unwrap_or_else(|p| p.into_inner());
+            while let Some(buf) = guard.pop() {
+                if buf.capacity >= byte_len {
+                    pooled = Some(buf);
+                    break;
+                }
+            }
+        }
+        let buf = match pooled {
+            Some(b) => b,
+            None => OwnedDeviceBuf::alloc(&self.cuda, byte_len)?,
+        };
+        if let Err(e) = buf.copy_from_on_stream(&self.copy_stream, src_ptr, byte_len) {
+            return_buf_to_pool(&self.device_pool, buf);
+            return Err(e);
+        }
+        Ok(buf)
     }
 
     fn enqueue_png(
@@ -918,7 +1042,7 @@ impl ExportWorker {
         path: PathBuf,
     ) -> Result<(), String> {
         let byte_len = (pitch_px as usize) * (h as usize) * (fmt.bytes_per_pixel() as usize);
-        let raw = readback_device_bytes(&self.cuda, dev_ptr, byte_len)?;
+        let raw = readback_device_bytes(&self.cuda, &self.copy_stream, dev_ptr, byte_len)?;
         self.tx
             .send(ExportJob::SavePng {
                 raw,
@@ -942,7 +1066,7 @@ impl ExportWorker {
     ) -> Result<(), String> {
         let (w, h) = dims;
         let byte_len = (pitch_px as usize) * (h as usize) * (fmt.bytes_per_pixel() as usize);
-        let dev = OwnedDeviceBuf::alloc_copy(&self.cuda, dev_ptr, byte_len)?;
+        let dev = self.acquire_copy_buf(dev_ptr, byte_len)?;
         self.tx
             .send(ExportJob::SaveJpeg {
                 dev,
@@ -964,7 +1088,14 @@ impl ExportWorker {
         profile: VideoProfile,
         fmt: SourcePixelFormat,
         path: PathBuf,
-    ) {
+    ) -> u64 {
+        let gen_id = self
+            .video_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.video_failed.store(false, Ordering::Release);
+        self.recorded_frames.store(0, Ordering::Relaxed);
+        self.dropped_frames.store(0, Ordering::Relaxed);
         let _ = self.tx.send(ExportJob::StartVideo {
             w,
             h,
@@ -972,7 +1103,9 @@ impl ExportWorker {
             profile,
             fmt,
             path,
+            gen_id,
         });
+        gen_id
     }
 
     fn push_video_frame(
@@ -982,35 +1115,47 @@ impl ExportWorker {
         pitch_px: u32,
         fmt: SourcePixelFormat,
         duration_secs: f64,
+        gen_id: u64,
     ) -> Result<bool, String> {
-        let (lock, _) = &*self.in_flight;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (lock, cv) = &*self.in_flight;
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut guard, _) = cv
+            .wait_timeout_while(guard, VIDEO_BACKPRESSURE_WAIT, |n| {
+                *n >= MAX_VIDEO_FRAMES_IN_FLIGHT
+            })
+            .unwrap_or_else(|p| p.into_inner());
         if *guard >= MAX_VIDEO_FRAMES_IN_FLIGHT {
+            self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             return Ok(false);
         }
         *guard += 1;
         drop(guard);
         let byte_len = (pitch_px as usize) * (h as usize) * (fmt.bytes_per_pixel() as usize);
-        let dev = match OwnedDeviceBuf::alloc_copy(&self.cuda, dev_ptr, byte_len) {
+        let dev = match self.acquire_copy_buf(dev_ptr, byte_len) {
             Ok(d) => d,
             Err(e) => {
                 let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
                 *g = g.saturating_sub(1);
+                cv.notify_one();
                 return Err(e);
             }
         };
-        self.tx
-            .send(ExportJob::VideoFrame {
-                dev,
-                pitch_px,
-                duration_secs,
-            })
-            .map_err(|e| format!("export channel closed: {e}"))?;
+        if let Err(e) = self.tx.send(ExportJob::VideoFrame {
+            dev,
+            pitch_px,
+            duration_secs,
+            gen_id,
+        }) {
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *g = g.saturating_sub(1);
+            cv.notify_one();
+            return Err(format!("export channel closed: {e}"));
+        }
         Ok(true)
     }
 
-    fn finish_video(&self) {
-        let _ = self.tx.send(ExportJob::FinishVideo);
+    fn finish_video(&self, gen_id: u64) {
+        let _ = self.tx.send(ExportJob::FinishVideo { gen_id });
     }
 
     fn poll_status(&self) -> Option<String> {
@@ -1020,14 +1165,24 @@ impl ExportWorker {
     fn recorded_frames(&self) -> u64 {
         self.recorded_frames.load(Ordering::Relaxed)
     }
+
+    fn take_video_failed(&self) -> bool {
+        self.video_failed.swap(false, Ordering::AcqRel)
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(ExportJob::Shutdown);
+        if let Some(j) = self.join.take()
+            && j.join().is_err()
+        {
+            eprintln!("nv-demo: export worker thread panicked during shutdown");
+        }
+    }
 }
 
 impl Drop for ExportWorker {
     fn drop(&mut self) {
-        let _ = self.tx.send(ExportJob::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -1049,6 +1204,7 @@ fn encode_png_atomic(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), Str
 
 fn readback_device_bytes(
     cuda: &Arc<cuda_core::Context>,
+    stream: &cuda_core::Stream,
     dev_ptr: u64,
     byte_len: usize,
 ) -> Result<Vec<u8>, String> {
@@ -1058,19 +1214,31 @@ fn readback_device_bytes(
     cuda.bind_to_thread()
         .map_err(|e| format!("CUDA bind failed: {e}"))?;
     let mut host = vec![0u8; byte_len];
-    // SAFETY: `dev_ptr` points to a valid CUDA allocation of at least `byte_len` bytes.
-    let rc = unsafe { cuda_bindings::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), dev_ptr, byte_len) };
+    // SAFETY: `dev_ptr` points to a valid CUDA allocation of at least `byte_len` bytes, and
+    // `stream.synchronize()` completes before returning `host`.
+    let rc = unsafe {
+        cuda_bindings::cuMemcpyDtoHAsync_v2(
+            host.as_mut_ptr().cast(),
+            dev_ptr,
+            byte_len,
+            stream.cu_stream(),
+        )
+    };
     if rc != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-        return Err(format!("cuMemcpyDtoH_v2 failed ({rc:?})"));
+        return Err(format!("cuMemcpyDtoHAsync_v2 failed ({rc:?})"));
     }
+    stream
+        .synchronize()
+        .map_err(|e| format!("CUDA readback stream sync failed: {e}"))?;
     Ok(host)
 }
 
 fn output_file_path(ext: &str) -> PathBuf {
-    let secs = SystemTime::now()
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    PathBuf::from(RENDERS_DIR).join(format!("nv-demo-{secs}.{ext}"))
+        .map_or(0, |d| d.as_millis());
+    let seq = EXPORT_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    PathBuf::from(RENDERS_DIR).join(format!("nv-demo-{millis}-{seq:03}.{ext}"))
 }
 
 // --- Shared Interop Render Targets ---
@@ -1087,7 +1255,9 @@ struct RenderTargets {
     rr_specular: Option<[SharedBuffer; 2]>,
     rr_normal: Option<[SharedBuffer; 2]>,
     display_ldr: wgpu::Texture,
+    display_ldr_view: wgpu::TextureView,
     display_hdr: Option<wgpu::Texture>,
+    display_hdr_view: Option<wgpu::TextureView>,
 }
 
 impl RenderTargets {
@@ -1155,7 +1325,11 @@ impl RenderTargets {
             })
         };
         let display_ldr = make_tex(wgpu::TextureFormat::Rgba8Unorm, "viewport-ldr");
+        let display_ldr_view = display_ldr.create_view(&wgpu::TextureViewDescriptor::default());
         let display_hdr = need_hdr.then(|| make_tex(wgpu::TextureFormat::Rgba16Float, "viewport-hdr"));
+        let display_hdr_view = display_hdr
+            .as_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
 
         Ok(Self {
             width,
@@ -1169,7 +1343,9 @@ impl RenderTargets {
             rr_specular,
             rr_normal,
             display_ldr,
+            display_ldr_view,
             display_hdr,
+            display_hdr_view,
         })
     }
 
@@ -1313,11 +1489,80 @@ fn copy_buf_to_tex(
 // --- Main Application State ---
 
 struct ActiveRecording {
+    gen_id: u64,
     width: u32,
     height: u32,
     profile: VideoProfile,
     fmt: SourcePixelFormat,
     last_frame_at: Option<Instant>,
+}
+
+/// Identifies which GPU texture view is currently bound to `egui`'s viewport texture slot so
+/// bind groups are only updated when the active viewport texture actually changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundViewportTex {
+    TargetsLdr(u64),
+    TargetsHdr(u64),
+    #[cfg(feature = "ngx")]
+    DlssSr(u64),
+    #[cfg(feature = "ngx")]
+    DlssRrLdr(u64),
+    #[cfg(feature = "ngx")]
+    DlssRrHdr(u64),
+}
+
+/// Returns `(run_ldr, run_hdr)` tonemap dispatches required for DLSS-RR on the current frame.
+///
+/// When recording HDR10 PQ10 on an SDR monitor (`!display_hdr_on && record_hdr_pq`), both LDR
+/// (for viewport presentation) and HDR (for PQ10 NVENC capture) must be produced.
+#[cfg(any(feature = "ngx", test))]
+#[inline]
+fn dlss_rr_tonemap_targets(display_hdr_on: bool, record_hdr_pq: bool) -> (bool, bool) {
+    (!display_hdr_on, display_hdr_on || record_hdr_pq)
+}
+
+/// Returns `true` when HDR10 PQ10 MP4 recording is supported for the active AI/AOV pipeline.
+///
+/// DLSS-SR outputs 8-bit `Rgba8Unorm` only and cannot supply `ScrgbF16` frames.
+#[inline]
+fn can_start_pq10_recording(ai_mode: AiMode, aov_mode: u32) -> bool {
+    !(aov_mode == 0 && ai_mode == AiMode::DlssSr)
+}
+
+/// Returns `true` only when Vulkan is healthy and the submission fence completed cleanly,
+/// permitting the slot to be returned to the CUDA render worker.
+#[inline]
+fn should_return_buffer_after_wait(device_lost: bool, wait_ok: bool) -> bool {
+    !device_lost && wait_ok
+}
+
+fn bind_egui_viewport_tex(
+    device: &wgpu::Device,
+    egui_renderer: &mut egui_wgpu::Renderer,
+    viewport_tex_id: egui::TextureId,
+    egui_renderer_hdr: Option<(&mut egui_wgpu::Renderer, egui::TextureId)>,
+    bound: &mut Option<BoundViewportTex>,
+    key: BoundViewportTex,
+    view: &wgpu::TextureView,
+) {
+    if *bound == Some(key) {
+        return;
+    }
+    egui_renderer.update_egui_texture_from_wgpu_texture(
+        device,
+        view,
+        wgpu::FilterMode::Linear,
+        viewport_tex_id,
+    );
+    if let Some((hdr_r, hdr_id)) = egui_renderer_hdr {
+        hdr_r.update_egui_texture_from_wgpu_texture(
+            device,
+            view,
+            wgpu::FilterMode::Linear,
+            hdr_id,
+        );
+    }
+    *bound = Some(key);
 }
 
 // Drop order matters: worker threads must join before shared CUDA/Vulkan buffers, NGX session,
@@ -1327,6 +1572,7 @@ struct DemoApp {
     export_worker: ExportWorker,
 
     capture_staging: Option<TexReadback>,
+    retired_targets: Vec<RenderTargets>,
     targets: RenderTargets,
     #[cfg(feature = "ngx")]
     dlss_sr: Option<ngx_passes::DlssSrPass>,
@@ -1351,6 +1597,13 @@ struct DemoApp {
 
     ai_caps: AiCapabilities,
     viewport_tex_id: egui::TextureId,
+    viewport_tex_id_hdr: Option<egui::TextureId>,
+    bound_viewport_tex: Option<BoundViewportTex>,
+    targets_gen: u64,
+    #[cfg(feature = "ngx")]
+    dlss_sr_gen: u64,
+    #[cfg(feature = "ngx")]
+    dlss_rr_gen: u64,
     front_buf_idx: Option<usize>,
     buf_vulkan_sub: [Option<wgpu::SubmissionIndex>; 2],
 
@@ -1386,7 +1639,13 @@ impl DemoApp {
         let size = window.inner_size();
 
         #[cfg(feature = "ngx")]
-        let ngx_exts = ngx::NgxVulkan::required_extensions().ok();
+        let ngx_exts = match ngx::NgxVulkan::required_extensions() {
+            Ok(exts) => Some(exts),
+            Err(e) => {
+                eprintln!("nv-demo: NGX Vulkan required_extensions unavailable ({e})");
+                None
+            }
+        };
 
         let plain_instance = || {
             wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -1398,7 +1657,13 @@ impl DemoApp {
         #[cfg(feature = "ngx")]
         let instance = if let Some(ref exts) = ngx_exts {
             let strs: Vec<&str> = exts.instance_extensions.iter().map(String::as_str).collect();
-            nv_wgpu::create_vulkan_instance_with_extensions(&strs).unwrap_or_else(|_| plain_instance())
+            match nv_wgpu::create_vulkan_instance_with_extensions(&strs) {
+                Ok(inst) => inst,
+                Err(e) => {
+                    eprintln!("nv-demo: Vulkan instance with NGX extensions failed ({e}); using standard instance");
+                    plain_instance()
+                }
+            }
         } else {
             plain_instance()
         };
@@ -1466,7 +1731,13 @@ impl DemoApp {
                     };
                     // SAFETY: `ngx_vulkan` is declared before `interop` in `DemoApp`, so it drops
                     // before the Vulkan instance/device in `interop`.
-                    unsafe { ngx::NgxVulkan::init(&pid, &data_path, handles) }.ok()
+                    match unsafe { ngx::NgxVulkan::init(&pid, &data_path, handles) } {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            eprintln!("nv-demo: NGX Vulkan init unavailable ({e})");
+                            None
+                        }
+                    }
                 }
                 _ => None,
             }
@@ -1476,14 +1747,20 @@ impl DemoApp {
 
         #[cfg(feature = "ngx")]
         let ai_caps = AiCapabilities {
-            dlss_sr: ngx_vulkan
-                .as_ref()
-                .and_then(|v| v.dlss_sr_availability().ok())
-                .is_some_and(|a| a.available),
-            dlss_rr: ngx_vulkan
-                .as_ref()
-                .and_then(|v| v.dlss_rr_availability().ok())
-                .is_some_and(|a| a.available),
+            dlss_sr: ngx_vulkan.as_ref().is_some_and(|v| match v.dlss_sr_availability() {
+                Ok(a) => a.available,
+                Err(e) => {
+                    eprintln!("nv-demo: DLSS-SR availability probe failed ({e})");
+                    false
+                }
+            }),
+            dlss_rr: ngx_vulkan.as_ref().is_some_and(|v| match v.dlss_rr_availability() {
+                Ok(a) => a.available,
+                Err(e) => {
+                    eprintln!("nv-demo: DLSS-RR availability probe failed ({e})");
+                    false
+                }
+            }),
         };
         #[cfg(not(feature = "ngx"))]
         let ai_caps = AiCapabilities::default();
@@ -1537,21 +1814,18 @@ impl DemoApp {
         let settings = DemoSettings::default();
         let camera = OrbitFlyCamera::default();
         let targets = RenderTargets::allocate(&interop, DEFAULT_W, DEFAULT_H, false, false)?;
-        let initial_view = targets
-            .display_ldr
-            .create_view(&wgpu::TextureViewDescriptor::default());
         let viewport_tex_id = egui_renderer.register_native_texture(
             interop.device(),
-            &initial_view,
+            &targets.display_ldr_view,
             wgpu::FilterMode::Linear,
         );
-        if let Some(ref mut hdr_r) = egui_renderer_hdr {
-            let _ = hdr_r.register_native_texture(
+        let viewport_tex_id_hdr = egui_renderer_hdr.as_mut().map(|hdr_r| {
+            hdr_r.register_native_texture(
                 interop.device(),
-                &initial_view,
+                &targets.display_ldr_view,
                 wgpu::FilterMode::Linear,
-            );
-        }
+            )
+        });
 
         let render_handle = RenderHandle::spawn(
             Arc::clone(interop.cuda_context()),
@@ -1563,7 +1837,19 @@ impl DemoApp {
         )?;
         let export_worker = ExportWorker::spawn(Arc::clone(interop.cuda_context()))?;
 
-        let nvml_dev = nvml::Nvml::init().ok().and_then(|n| n.device_by_index(0).ok());
+        let nvml_dev = match nvml::Nvml::init() {
+            Ok(n) => match n.device_by_index(0) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("nv-demo: NVML device 0 unavailable ({e})");
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("nv-demo: NVML telemetry unavailable ({e})");
+                None
+            }
+        };
         let mut profiler = Profiler::new(Some(interop.cuda_context()));
         let gpu_telemetry = profiler.read_telemetry(nvml_dev.as_ref());
 
@@ -1587,8 +1873,16 @@ impl DemoApp {
             egui_winit,
             egui_renderer,
             egui_renderer_hdr,
+            retired_targets: Vec::new(),
             targets,
             viewport_tex_id,
+            viewport_tex_id_hdr,
+            bound_viewport_tex: Some(BoundViewportTex::TargetsLdr(0)),
+            targets_gen: 0,
+            #[cfg(feature = "ngx")]
+            dlss_sr_gen: 0,
+            #[cfg(feature = "ngx")]
+            dlss_rr_gen: 0,
             front_buf_idx: None,
             buf_vulkan_sub: [None, None],
             capture_staging: None,
@@ -1619,24 +1913,8 @@ impl DemoApp {
         })
     }
 
-    fn update_egui_viewport_view(&mut self, view: &wgpu::TextureView) {
-        self.egui_renderer.update_egui_texture_from_wgpu_texture(
-            self.interop.device(),
-            view,
-            wgpu::FilterMode::Linear,
-            self.viewport_tex_id,
-        );
-        if let Some(ref mut hdr_r) = self.egui_renderer_hdr {
-            hdr_r.update_egui_texture_from_wgpu_texture(
-                self.interop.device(),
-                view,
-                wgpu::FilterMode::Linear,
-                self.viewport_tex_id,
-            );
-        }
-    }
-
     fn wait_and_return_buffer(&mut self, idx: usize) {
+        let mut wait_ok = true;
         if let Some(sub) = self.buf_vulkan_sub[idx].take()
             && !self.interop.is_device_lost()
             && let Err(e) = self
@@ -1644,8 +1922,14 @@ impl DemoApp {
                 .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "ReturnBuffer Vulkan fence")
         {
             self.status_msg = format!("GPU sync warning: {e}");
+            wait_ok = false;
         }
-        self.render_handle.send(WorkerCmd::ReturnBuffer(idx));
+        if should_return_buffer_after_wait(self.interop.is_device_lost(), wait_ok) {
+            self.render_handle.send(WorkerCmd::ReturnBuffer {
+                idx,
+                gen_id: self.targets_gen,
+            });
+        }
     }
 
     fn reconfigure_surface_if_needed(&mut self, width: u32, height: u32) {
@@ -1666,6 +1950,9 @@ impl DemoApp {
     }
 
     fn ensure_targets(&mut self) {
+        if self.interop.is_device_lost() {
+            return;
+        }
         let out_w = (self.viewport_size_px.0.round() as u32).clamp(256, 3840) & !1;
         let out_h = (self.viewport_size_px.1.round() as u32).clamp(144, 2160) & !1;
         let (want_w, want_h) = if self.settings.dlss_active() {
@@ -1689,28 +1976,52 @@ impl DemoApp {
             || self.targets.hdr.is_some() != need_hdr
             || self.targets.rr_color.is_some() != need_rr
         {
-            if let Some(prev) = self.front_buf_idx.take() {
-                self.wait_and_return_buffer(prev);
-            }
+            // Drain any in-flight Vulkan copies on the old buffers WITHOUT returning them to CUDA.
             for idx in 0..2 {
                 if let Some(sub) = self.buf_vulkan_sub[idx].take()
-                    && !self.interop.is_device_lost()
+                    && let Err(e) =
+                        self.interop
+                            .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "resize target fence")
                 {
-                    let _ = self
-                        .interop
-                        .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "resize target fence");
+                    self.status_msg = format!("Target resize deferred (GPU sync): {e}");
+                    return;
                 }
             }
             match RenderTargets::allocate(&self.interop, want_w, want_h, need_hdr, need_rr) {
-                Ok(t) => {
-                    self.targets = t;
-                    let view = self
-                        .targets
-                        .display_ldr
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    self.update_egui_viewport_view(&view);
-                    self.render_handle
-                        .send(WorkerCmd::SetTargets(self.targets.ptrs()));
+                Ok(new_t) => {
+                    let new_gen = self.targets_gen.wrapping_add(1);
+                    // Synchronous handshake: drop old `RenderTargets` only after the OptiX worker
+                    // finishes any in-flight render on the old device pointers and acknowledges.
+                    match self.render_handle.set_targets(new_t.ptrs(), new_gen) {
+                        Ok(()) => {
+                            self.targets_gen = new_gen;
+                            self.front_buf_idx = None;
+                            self.targets = new_t;
+                            self.retired_targets.clear();
+                        }
+                        Err(e) => {
+                            // Keep old buffers alive until `DemoApp::drop` joins the worker so
+                            // neither generation can suffer a GPU use-after-free.
+                            self.status_msg = format!("Target swap warning: {e}");
+                            self.targets_gen = new_gen;
+                            self.front_buf_idx = None;
+                            let old = std::mem::replace(&mut self.targets, new_t);
+                            self.retired_targets.push(old);
+                        }
+                    }
+                    let hdr_egui = self
+                        .egui_renderer_hdr
+                        .as_mut()
+                        .zip(self.viewport_tex_id_hdr);
+                    bind_egui_viewport_tex(
+                        self.interop.device(),
+                        &mut self.egui_renderer,
+                        self.viewport_tex_id,
+                        hdr_egui,
+                        &mut self.bound_viewport_tex,
+                        BoundViewportTex::TargetsLdr(self.targets_gen),
+                        &self.targets.display_ldr_view,
+                    );
                 }
                 Err(e) => {
                     self.status_msg = format!("Target alloc failed: {e}");
@@ -1729,6 +2040,16 @@ impl DemoApp {
                         || p.quality != self.settings.dlss_quality
                 });
                 if rebuild {
+                    if self.dlss_sr.is_some()
+                        && let Err(e) = self.interop.wait_submission(
+                            None,
+                            GPU_WAIT_TIMEOUT,
+                            "DLSS-SR rebuild drain",
+                        )
+                    {
+                        self.status_msg = format!("DLSS-SR rebuild deferred (GPU sync): {e}");
+                        return;
+                    }
                     self.dlss_sr = match ngx_passes::DlssSrPass::new(
                         &self.interop,
                         ngx_vk,
@@ -1738,7 +2059,10 @@ impl DemoApp {
                         out_h,
                         self.settings.dlss_quality,
                     ) {
-                        Ok(p) => Some(p),
+                        Ok(p) => {
+                            self.dlss_sr_gen = self.dlss_sr_gen.wrapping_add(1);
+                            Some(p)
+                        }
                         Err(e) => {
                             self.status_msg = format!("DLSS-SR init failed ({e}); using OptiX");
                             self.settings.ai_mode = AiMode::Optix;
@@ -1746,8 +2070,15 @@ impl DemoApp {
                         }
                     };
                 }
-            } else {
-                self.dlss_sr = None;
+            } else if self.dlss_sr.is_some() {
+                if let Err(e) =
+                    self.interop
+                        .wait_submission(None, GPU_WAIT_TIMEOUT, "DLSS-SR teardown drain")
+                {
+                    self.status_msg = format!("DLSS-SR teardown warning: {e}");
+                } else {
+                    self.dlss_sr = None;
+                }
             }
 
             if self.settings.ai_mode == AiMode::DlssRr && self.settings.aov_mode == 0 {
@@ -1759,6 +2090,16 @@ impl DemoApp {
                         || p.quality != self.settings.dlss_quality
                 });
                 if rebuild {
+                    if self.dlss_rr.is_some()
+                        && let Err(e) = self.interop.wait_submission(
+                            None,
+                            GPU_WAIT_TIMEOUT,
+                            "DLSS-RR rebuild drain",
+                        )
+                    {
+                        self.status_msg = format!("DLSS-RR rebuild deferred (GPU sync): {e}");
+                        return;
+                    }
                     self.dlss_rr = match ngx_passes::DlssRrPass::new(
                         &self.interop,
                         ngx_vk,
@@ -1769,7 +2110,10 @@ impl DemoApp {
                         out_h,
                         self.settings.dlss_quality,
                     ) {
-                        Ok(p) => Some(p),
+                        Ok(p) => {
+                            self.dlss_rr_gen = self.dlss_rr_gen.wrapping_add(1);
+                            Some(p)
+                        }
                         Err(e) => {
                             self.status_msg = format!("DLSS-RR init failed ({e}); using OptiX");
                             self.settings.ai_mode = AiMode::Optix;
@@ -1777,8 +2121,15 @@ impl DemoApp {
                         }
                     };
                 }
-            } else {
-                self.dlss_rr = None;
+            } else if self.dlss_rr.is_some() {
+                if let Err(e) =
+                    self.interop
+                        .wait_submission(None, GPU_WAIT_TIMEOUT, "DLSS-RR teardown drain")
+                {
+                    self.status_msg = format!("DLSS-RR teardown warning: {e}");
+                } else {
+                    self.dlss_rr = None;
+                }
             }
         }
     }
@@ -1803,7 +2154,6 @@ impl DemoApp {
     }
 
     fn active_viewport_dims(&self) -> (u32, u32) {
-        let hdr_on = self.settings.hdr_display && self.hdr_supported;
         #[cfg(feature = "ngx")]
         if self.settings.aov_mode == 0 {
             if self.settings.ai_mode == AiMode::DlssRr
@@ -1817,18 +2167,19 @@ impl DemoApp {
                 return (sr.out_w, sr.out_h);
             }
         }
-        let _ = hdr_on;
         (self.targets.width, self.targets.height)
     }
 
-    fn copy_active_viewport_to_cuda(&mut self) -> Result<(u64, u32, SourcePixelFormat, u32, u32), String> {
-        let hdr_on = self.settings.hdr_display && self.hdr_supported;
+    fn copy_active_viewport_to_cuda(
+        &mut self,
+        prefer_hdr: bool,
+    ) -> Result<(u64, u32, SourcePixelFormat, u32, u32), String> {
         #[cfg(feature = "ngx")]
         if self.settings.aov_mode == 0 {
             if self.settings.ai_mode == AiMode::DlssRr
                 && let Some(ref rr) = self.dlss_rr
             {
-                let tex = if hdr_on { &rr.display_hdr } else { &rr.display_ldr };
+                let tex = if prefer_hdr { &rr.display_hdr } else { &rr.display_ldr };
                 let (ptr, pitch, fmt) =
                     copy_texture_to_cuda(&self.interop, &mut self.capture_staging, tex, rr.out_w, rr.out_h)?;
                 return Ok((ptr, pitch, fmt, rr.out_w, rr.out_h));
@@ -1846,7 +2197,7 @@ impl DemoApp {
                 return Ok((ptr, pitch, fmt, sr.out_w, sr.out_h));
             }
         }
-        let (tex, w, h) = if hdr_on
+        let (tex, w, h) = if prefer_hdr
             && let Some(ref tex) = self.targets.display_hdr
         {
             (tex, self.targets.width, self.targets.height)
@@ -1864,8 +2215,9 @@ impl DemoApp {
             return;
         }
         let path = output_file_path(if as_jpeg { "jpg" } else { "png" });
+        let prefer_hdr = self.settings.hdr_display && self.hdr_supported;
         let res = self
-            .copy_active_viewport_to_cuda()
+            .copy_active_viewport_to_cuda(prefer_hdr)
             .and_then(|(ptr, pitch_px, fmt, w, h)| {
                 if as_jpeg {
                     self.export_worker
@@ -1882,9 +2234,21 @@ impl DemoApp {
     }
 
     fn toggle_recording(&mut self) {
-        if self.recording.take().is_some() {
-            self.export_worker.finish_video();
+        if let Some(rec) = self.recording.take() {
+            self.export_worker.finish_video(rec.gen_id);
             self.status_msg = "Finalizing MP4...".to_string();
+            return;
+        }
+        if self.interop.is_device_lost() {
+            self.status_msg = "Cannot record: Vulkan device lost".to_string();
+            return;
+        }
+        if self.settings.video_hdr_pq
+            && !can_start_pq10_recording(self.settings.ai_mode, self.settings.aov_mode)
+        {
+            self.status_msg =
+                "HDR10 PQ10 MP4 requires OptiX, Off, or DLSS-RR (DLSS-SR outputs 8-bit SDR)"
+                    .to_string();
             return;
         }
         let (w, h) = self.active_viewport_dims();
@@ -1903,9 +2267,16 @@ impl DemoApp {
             SourcePixelFormat::Rgba8
         };
         let path = output_file_path("mp4");
-        self.export_worker
-            .start_video(ew, eh, self.settings.video_fps.clamp(24, 60), profile, fmt, path);
+        let gen_id = self.export_worker.start_video(
+            ew,
+            eh,
+            self.settings.video_fps.clamp(24, 60),
+            profile,
+            fmt,
+            path,
+        );
         self.recording = Some(ActiveRecording {
+            gen_id,
             width: ew,
             height: eh,
             profile,
@@ -1966,8 +2337,11 @@ impl DemoApp {
         while let Some(msg) = self.export_worker.poll_status() {
             self.status_msg = msg;
         }
+        if self.export_worker.take_video_failed() {
+            self.recording = None;
+        }
 
-        // Drain render worker events, keeping the newest finished buffer.
+        // Drain render worker events, keeping the newest finished buffer of the active generation.
         let mut new_frame = None;
         while let Some(evt) = self.render_handle.try_recv() {
             match evt {
@@ -1981,6 +2355,10 @@ impl DemoApp {
                     );
                 }
                 WorkerEvent::Frame(rep) => {
+                    if rep.gen_id != self.targets_gen {
+                        // Drop stale frames emitted before the latest `SetTargets` handshake.
+                        continue;
+                    }
                     if let Some(prev) = self.front_buf_idx.replace(rep.buf_idx) {
                         self.wait_and_return_buffer(prev);
                     }
@@ -2043,14 +2421,21 @@ impl DemoApp {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("nv-demo-frame"),
             });
+        let mut has_gpu_work = false;
 
         // Copy newly rendered CUDA shared buffer into wgpu display / DLSS textures.
         if let Some(rep) = new_frame
+            && rep.gen_id == self.targets_gen
             && rep.width == self.targets.width
             && rep.height == self.targets.height
         {
             let b = rep.buf_idx;
             let hdr_on = self.settings.hdr_display && self.hdr_supported;
+            #[cfg(feature = "ngx")]
+            let record_hdr_pq = self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.profile == VideoProfile::Hdr10Pq);
 
             #[cfg(feature = "ngx")]
             let mut used_dlss = false;
@@ -2076,50 +2461,71 @@ impl DemoApp {
                 copy_buf_to_tex(&mut encoder, &s[b], rr.specular_in.wgpu_texture(), rep.width, rep.height, 8);
                 copy_buf_to_tex(&mut encoder, &n[b], rr.normals_in.wgpu_texture(), rep.width, rep.height, 8);
                 let sub = self.interop.queue().submit(Some(encoder.finish()));
-                let _ = self.interop.wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-RR upload");
                 encoder = self
                     .interop
                     .device()
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("nv-demo-post-dlss-rr"),
                     });
-                let (w2v, v2c) = self
-                    .camera
-                    .frame()
-                    .dlss_rr_matrices(rr.out_w as f32 / rr.out_h.max(1) as f32);
-                if let Err(e) = rr.evaluate(&self.interop, rep.jitter, w2v, v2c) {
-                    self.status_msg = format!("DLSS-RR eval failed ({e}); using OptiX");
-                    self.settings.ai_mode = AiMode::Optix;
-                } else {
-                    let bg = if hdr_on { &rr.hdr_bg } else { &rr.ldr_bg };
-                    self.hdr_tonemap.dispatch(
-                        self.interop.queue(),
-                        &mut encoder,
-                        bg,
-                        self.settings.exposure,
-                        (rr.out_w, rr.out_h),
-                        hdr_on,
-                    );
-                    let view = if hdr_on {
-                        &rr.display_hdr_view
-                    } else {
-                        &rr.display_ldr_view
-                    };
-                    self.egui_renderer.update_egui_texture_from_wgpu_texture(
-                        self.interop.device(),
-                        view,
-                        wgpu::FilterMode::Linear,
-                        self.viewport_tex_id,
-                    );
-                    if let Some(ref mut hdr_r) = self.egui_renderer_hdr {
-                        hdr_r.update_egui_texture_from_wgpu_texture(
-                            self.interop.device(),
-                            view,
-                            wgpu::FilterMode::Linear,
-                            self.viewport_tex_id,
-                        );
+                if let Err(e) =
+                    self.interop
+                        .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-RR upload")
+                {
+                    self.status_msg = format!("DLSS-RR upload sync failed ({e}); using OptiX");
+                    if !self.interop.is_device_lost() {
+                        self.settings.ai_mode = AiMode::Optix;
                     }
-                    used_dlss = true;
+                } else {
+                    let render_aspect = rep.width as f32 / rep.height.max(1) as f32;
+                    let (w2v, v2c) = rep.camera.dlss_rr_matrices(render_aspect);
+                    if let Err(e) = rr.evaluate(&self.interop, rep.jitter, w2v, v2c) {
+                        self.status_msg = format!("DLSS-RR eval failed ({e}); using OptiX");
+                        if !self.interop.is_device_lost() {
+                            self.settings.ai_mode = AiMode::Optix;
+                        }
+                    } else {
+                        let (run_ldr, run_hdr) = dlss_rr_tonemap_targets(hdr_on, record_hdr_pq);
+                        if run_ldr {
+                            self.hdr_tonemap.dispatch(
+                                self.interop.queue(),
+                                &mut encoder,
+                                &rr.ldr_bg,
+                                self.settings.exposure,
+                                (rr.out_w, rr.out_h),
+                                false,
+                            );
+                        }
+                        if run_hdr {
+                            self.hdr_tonemap.dispatch(
+                                self.interop.queue(),
+                                &mut encoder,
+                                &rr.hdr_bg,
+                                self.settings.exposure,
+                                (rr.out_w, rr.out_h),
+                                true,
+                            );
+                        }
+                        has_gpu_work = true;
+                        let (key, view) = if hdr_on {
+                            (BoundViewportTex::DlssRrHdr(self.dlss_rr_gen), &rr.display_hdr_view)
+                        } else {
+                            (BoundViewportTex::DlssRrLdr(self.dlss_rr_gen), &rr.display_ldr_view)
+                        };
+                        let hdr_egui = self
+                            .egui_renderer_hdr
+                            .as_mut()
+                            .zip(self.viewport_tex_id_hdr);
+                        bind_egui_viewport_tex(
+                            self.interop.device(),
+                            &mut self.egui_renderer,
+                            self.viewport_tex_id,
+                            hdr_egui,
+                            &mut self.bound_viewport_tex,
+                            key,
+                            view,
+                        );
+                        used_dlss = true;
+                    }
                 }
             } else if self.settings.aov_mode == 0
                 && self.settings.ai_mode == AiMode::DlssSr
@@ -2130,43 +2536,66 @@ impl DemoApp {
                 copy_buf_to_tex(&mut encoder, &self.targets.depth[b], sr.depth_in.wgpu_texture(), rep.width, rep.height, 4);
                 copy_buf_to_tex(&mut encoder, &self.targets.motion[b], sr.motion_in.wgpu_texture(), rep.width, rep.height, 8);
                 let sub = self.interop.queue().submit(Some(encoder.finish()));
-                let _ = self.interop.wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-SR upload");
                 encoder = self
                     .interop
                     .device()
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("nv-demo-post-dlss-sr"),
                     });
-                if let Err(e) = sr.evaluate(&self.interop, rep.jitter, self.settings.dlss_sharpness) {
-                    self.status_msg = format!("DLSS-SR eval failed ({e}); using OptiX");
-                    self.settings.ai_mode = AiMode::Optix;
-                } else {
-                    self.egui_renderer.update_egui_texture_from_wgpu_texture(
-                        self.interop.device(),
-                        &sr.output_view,
-                        wgpu::FilterMode::Linear,
-                        self.viewport_tex_id,
-                    );
-                    if let Some(ref mut hdr_r) = self.egui_renderer_hdr {
-                        hdr_r.update_egui_texture_from_wgpu_texture(
-                            self.interop.device(),
-                            &sr.output_view,
-                            wgpu::FilterMode::Linear,
-                            self.viewport_tex_id,
-                        );
+                if let Err(e) =
+                    self.interop
+                        .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-SR upload")
+                {
+                    self.status_msg = format!("DLSS-SR upload sync failed ({e}); using OptiX");
+                    if !self.interop.is_device_lost() {
+                        self.settings.ai_mode = AiMode::Optix;
                     }
+                } else if let Err(e) = sr.evaluate(&self.interop, rep.jitter, self.settings.dlss_sharpness) {
+                    self.status_msg = format!("DLSS-SR eval failed ({e}); using OptiX");
+                    if !self.interop.is_device_lost() {
+                        self.settings.ai_mode = AiMode::Optix;
+                    }
+                } else {
+                    let hdr_egui = self
+                        .egui_renderer_hdr
+                        .as_mut()
+                        .zip(self.viewport_tex_id_hdr);
+                    bind_egui_viewport_tex(
+                        self.interop.device(),
+                        &mut self.egui_renderer,
+                        self.viewport_tex_id,
+                        hdr_egui,
+                        &mut self.bound_viewport_tex,
+                        BoundViewportTex::DlssSr(self.dlss_sr_gen),
+                        &sr.output_view,
+                    );
                     used_dlss = true;
                 }
             }
 
-            if !used_dlss {
+            if !used_dlss && !self.interop.is_device_lost() {
                 if hdr_on
-                    && let (Some(hdr_bufs), Some(hdr_tex)) =
-                        (&self.targets.hdr, &self.targets.display_hdr)
+                    && let (Some(hdr_bufs), Some(hdr_tex), Some(hdr_view)) = (
+                        &self.targets.hdr,
+                        &self.targets.display_hdr,
+                        &self.targets.display_hdr_view,
+                    )
                 {
                     copy_buf_to_tex(&mut encoder, &hdr_bufs[b], hdr_tex, rep.width, rep.height, 8);
-                    let view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    self.update_egui_viewport_view(&view);
+                    has_gpu_work = true;
+                    let hdr_egui = self
+                        .egui_renderer_hdr
+                        .as_mut()
+                        .zip(self.viewport_tex_id_hdr);
+                    bind_egui_viewport_tex(
+                        self.interop.device(),
+                        &mut self.egui_renderer,
+                        self.viewport_tex_id,
+                        hdr_egui,
+                        &mut self.bound_viewport_tex,
+                        BoundViewportTex::TargetsHdr(self.targets_gen),
+                        hdr_view,
+                    );
                 } else {
                     copy_buf_to_tex(
                         &mut encoder,
@@ -2176,13 +2605,26 @@ impl DemoApp {
                         rep.height,
                         4,
                     );
-                    let view = self
-                        .targets
-                        .display_ldr
-                        .create_view(&wgpu::TextureViewDescriptor::default());
-                    self.update_egui_viewport_view(&view);
+                    has_gpu_work = true;
+                    let hdr_egui = self
+                        .egui_renderer_hdr
+                        .as_mut()
+                        .zip(self.viewport_tex_id_hdr);
+                    bind_egui_viewport_tex(
+                        self.interop.device(),
+                        &mut self.egui_renderer,
+                        self.viewport_tex_id,
+                        hdr_egui,
+                        &mut self.bound_viewport_tex,
+                        BoundViewportTex::TargetsLdr(self.targets_gen),
+                        &self.targets.display_ldr_view,
+                    );
                 }
             }
+        }
+
+        if self.interop.is_device_lost() {
+            return;
         }
 
         // Run egui frame
@@ -2209,7 +2651,12 @@ impl DemoApp {
             gpu: &self.gpu_telemetry,
             timings: &self.profiler.timings,
         };
-        let tex_id = self.viewport_tex_id;
+        let hdr_active = self.surface_config.format == wgpu::TextureFormat::Rgba16Float;
+        let tex_id = if hdr_active {
+            self.viewport_tex_id_hdr.unwrap_or(self.viewport_tex_id)
+        } else {
+            self.viewport_tex_id
+        };
         let ppp = self.window.scale_factor() as f32;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
             actions.merge(draw_top_bar(ui, &mut self.settings, &tel));
@@ -2241,6 +2688,12 @@ impl DemoApp {
                     t
                 } else {
                     drop(t);
+                    if has_gpu_work {
+                        let sub = self.interop.queue().submit(Some(encoder.finish()));
+                        if let Some(idx) = self.front_buf_idx {
+                            self.buf_vulkan_sub[idx] = Some(sub);
+                        }
+                    }
                     self.surface
                         .configure(self.interop.device(), &self.surface_config);
                     return;
@@ -2255,19 +2708,39 @@ impl DemoApp {
                     t
                 } else {
                     drop(t);
+                    if has_gpu_work {
+                        let sub = self.interop.queue().submit(Some(encoder.finish()));
+                        if let Some(idx) = self.front_buf_idx {
+                            self.buf_vulkan_sub[idx] = Some(sub);
+                        }
+                    }
                     self.surface
                         .configure(self.interop.device(), &self.surface_config);
                     return;
                 }
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                if has_gpu_work {
+                    let sub = self.interop.queue().submit(Some(encoder.finish()));
+                    if let Some(idx) = self.front_buf_idx {
+                        self.buf_vulkan_sub[idx] = Some(sub);
+                    }
+                }
                 self.surface
                     .configure(self.interop.device(), &self.surface_config);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                if has_gpu_work {
+                    let sub = self.interop.queue().submit(Some(encoder.finish()));
+                    if let Some(idx) = self.front_buf_idx {
+                        self.buf_vulkan_sub[idx] = Some(sub);
+                    }
+                }
+                return;
+            }
         };
         let surface_view = surface_tex
             .texture
@@ -2293,7 +2766,6 @@ impl DemoApp {
                 }
             }
         }
-        let hdr_active = self.surface_config.format == wgpu::TextureFormat::Rgba16Float;
         let active_egui = if hdr_active {
             self.egui_renderer_hdr
                 .as_mut()
@@ -2349,6 +2821,7 @@ impl DemoApp {
         if let Some(rep) = new_frame
             && let Some(mut rec) = self.recording.take()
         {
+            let prefer_hdr = rec.profile == VideoProfile::Hdr10Pq;
             let (ptr_res, stop_reason) = if let Some(src_ptr) = self.direct_record_ptr(rep.buf_idx, &rec) {
                 (Ok((src_ptr, self.targets.width, rec.fmt)), None)
             } else {
@@ -2360,14 +2833,14 @@ impl DemoApp {
                     )
                 } else {
                     (
-                        self.copy_active_viewport_to_cuda()
+                        self.copy_active_viewport_to_cuda(prefer_hdr)
                             .map(|(ptr, pitch, fmt, _, _)| (ptr, pitch, fmt)),
                         None,
                     )
                 }
             };
             if let Some(reason) = stop_reason {
-                self.export_worker.finish_video();
+                self.export_worker.finish_video(rec.gen_id);
                 self.status_msg = reason;
             } else {
                 match ptr_res {
@@ -2378,10 +2851,14 @@ impl DemoApp {
                             .map_or(1.0 / f64::from(self.settings.video_fps.max(1)), |prev| {
                                 (t_now - prev).as_secs_f64().clamp(1.0 / 240.0, 0.5)
                             });
-                        match self
-                            .export_worker
-                            .push_video_frame(ptr, rec.height, pitch_px, fmt, dur)
-                        {
+                        match self.export_worker.push_video_frame(
+                            ptr,
+                            rec.height,
+                            pitch_px,
+                            fmt,
+                            dur,
+                            rec.gen_id,
+                        ) {
                             Ok(accepted) => {
                                 if accepted {
                                     rec.last_frame_at = Some(t_now);
@@ -2389,17 +2866,17 @@ impl DemoApp {
                                 self.recording = Some(rec);
                             }
                             Err(e) => {
-                                self.export_worker.finish_video();
+                                self.export_worker.finish_video(rec.gen_id);
                                 self.status_msg = format!("MP4 frame failed: {e}");
                             }
                         }
                     }
                     Ok(_) => {
-                        self.export_worker.finish_video();
+                        self.export_worker.finish_video(rec.gen_id);
                         self.status_msg = "Recording stopped (format changed)".to_string();
                     }
                     Err(e) => {
-                        self.export_worker.finish_video();
+                        self.export_worker.finish_video(rec.gen_id);
                         self.status_msg = format!("MP4 capture failed: {e}");
                     }
                 }
@@ -2429,10 +2906,23 @@ impl DemoApp {
 
 impl Drop for DemoApp {
     fn drop(&mut self) {
+        if let Some(rec) = self.recording.take() {
+            self.export_worker.finish_video(rec.gen_id);
+        }
         if let Some(idx) = self.front_buf_idx.take() {
             self.wait_and_return_buffer(idx);
         }
+        // Stop background CUDA/OptiX & NVENC workers before draining Vulkan and freeing targets.
         self.render_handle.shutdown();
+        self.export_worker.shutdown();
+        if !std::thread::panicking()
+            && !self.interop.is_device_lost()
+            && let Err(e) =
+                self.interop
+                    .wait_submission(None, GPU_WAIT_TIMEOUT, "DemoApp::drop Vulkan drain")
+        {
+            eprintln!("nv-demo: DemoApp::drop Vulkan drain warning: {e}");
+        }
     }
 }
 
@@ -2490,6 +2980,13 @@ impl ApplicationHandler for AppHost {
                 if sz.width > 0 && sz.height > 0 {
                     app.reconfigure_surface_if_needed(sz.width, sz.height);
                 }
+            }
+            WindowEvent::Focused(false) => {
+                app.keys_held.clear();
+                app.lmb_down = false;
+                app.mmb_down = false;
+                app.rmb_down = false;
+                app.last_cursor = None;
             }
             WindowEvent::KeyboardInput { event: key_evt, .. } => {
                 if let PhysicalKey::Code(code) = key_evt.physical_key {
@@ -2609,5 +3106,44 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut host) {
         eprintln!("nv-demo event loop error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_file_path_is_unique_across_rapid_calls() {
+        let a = output_file_path("png");
+        let b = output_file_path("png");
+        assert_ne!(a, b);
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(b.extension().and_then(|e| e.to_str()), Some("png"));
+    }
+
+    #[test]
+    fn dlss_rr_tonemap_targets_dispatches_hdr_for_pq10_on_sdr_display() {
+        assert_eq!(dlss_rr_tonemap_targets(false, false), (true, false));
+        assert_eq!(dlss_rr_tonemap_targets(false, true), (true, true));
+        assert_eq!(dlss_rr_tonemap_targets(true, false), (false, true));
+        assert_eq!(dlss_rr_tonemap_targets(true, true), (false, true));
+    }
+
+    #[test]
+    fn pq10_recording_rejects_dlss_sr_beauty_only() {
+        assert!(!can_start_pq10_recording(AiMode::DlssSr, 0));
+        assert!(can_start_pq10_recording(AiMode::DlssSr, 1));
+        assert!(can_start_pq10_recording(AiMode::DlssRr, 0));
+        assert!(can_start_pq10_recording(AiMode::Optix, 0));
+        assert!(can_start_pq10_recording(AiMode::Off, 0));
+    }
+
+    #[test]
+    fn return_buffer_gate_blocks_on_device_lost_or_wait_failure() {
+        assert!(should_return_buffer_after_wait(false, true));
+        assert!(!should_return_buffer_after_wait(true, true));
+        assert!(!should_return_buffer_after_wait(false, false));
+        assert!(!should_return_buffer_after_wait(true, false));
     }
 }

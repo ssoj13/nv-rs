@@ -18,7 +18,7 @@
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use cuda_bindings as cu;
@@ -67,6 +67,11 @@ const OPTIX_INST_DISABLE_ANYHIT: u32 = optix::INSTANCE_FLAG_DISABLE_ANYHIT;
 const PIPELINE_MAX_TRACE_DEPTH: u32 = 1;
 const PIPELINE_MAX_GRAPH_DEPTH: u32 = 2;
 const IDENTITY_3X4: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+/// `raytracer.cu` writes backward motion (`prev_px - curr_px`, matching DLSS `mv_scale = +1.0`),
+/// while OptiX `TemporalAov` expects forward flow (`curr - prev`), so negate both axes.
+const OPTIX_TEMPORAL_FLOW_MUL: [f32; 2] = [-1.0, -1.0];
+/// Upper bound to wait for the OptiX render worker to acknowledge a target swap.
+const TARGET_SWAP_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// UI labels for the 3 Hero SDF Fractal formulas.
 pub const FRACTAL_LABELS: [&str; 3] = ["Mandelbulb", "Mandelbox", "KIFS Octahedron"];
@@ -688,12 +693,17 @@ pub struct RenderState {
 pub struct FrameReport {
     /// Shared buffer index (`0` or `1`) that now holds the newly rendered frame.
     pub buf_idx: usize,
+    /// Monotonic target generation identifier matching the `SharedBufferPtrs` written into.
+    pub gen_id: u64,
     /// Rendered width in pixels.
     pub width: u32,
     /// Rendered height in pixels.
     pub height: u32,
     /// Current progressive accumulation count.
     pub accum_count: u32,
+    /// Exact camera frame used to render this frame (for DLSS-RR matrix parity).
+    #[cfg(feature = "ngx")]
+    pub camera: CameraFrame,
     /// Sub-pixel Halton jitter applied to this frame (`[0, 0]` when unjittered).
     #[cfg(feature = "ngx")]
     pub jitter: [f32; 2],
@@ -709,13 +719,27 @@ pub struct FrameReport {
 
 /// Control commands sent from the UI thread to the render worker.
 pub enum WorkerCmd {
-    /// Replaces the double-buffered shared output targets (resize / HDR / DLSS-RR toggle).
-    SetTargets(SharedBufferPtrs),
+    /// Synchronously replaces the double-buffered shared output targets (resize / HDR / DLSS-RR
+    /// toggle). The worker signals `ack_tx` only after all in-flight GPU work on the old targets
+    /// has synchronized and the worker has switched to `ptrs`.
+    SetTargets {
+        /// New double-buffered shared device pointers.
+        ptrs: SharedBufferPtrs,
+        /// Monotonic target generation identifier.
+        gen_id: u64,
+        /// Acknowledgement channel signaled once `ptrs` is active on the worker.
+        ack_tx: mpsc::SyncSender<()>,
+    },
     /// Returns buffer slot `0` or `1` after Vulkan has finished copying from it.
-    ReturnBuffer(usize),
+    ReturnBuffer {
+        /// Buffer slot index (`0` or `1`).
+        idx: usize,
+        /// Target generation identifier matching the returned slot.
+        gen_id: u64,
+    },
     /// Hot-reloads `shaders/raytracer.cu` from disk via NVRTC.
     ReloadShader,
-    /// Resets progressive accumulation immediately.
+    /// Resets progressive accumulation and temporal denoiser history immediately.
     ResetAccum,
     /// Shuts down the render worker cleanly.
     Shutdown,
@@ -1474,6 +1498,85 @@ fn build_optix_pipeline(
     Ok((pipeline, sbt))
 }
 
+/// Builds [`DenoiserParams`] matching `raytracer.cu`'s backward motion vector sign
+/// (`prev_px - curr_px`), negating both flow axes when OptiX `TemporalAov` is active.
+#[inline]
+pub(crate) fn optix_denoiser_params(is_temporal: bool) -> DenoiserParams {
+    DenoiserParams {
+        blend: 0.0,
+        flow_mul: if is_temporal {
+            OPTIX_TEMPORAL_FLOW_MUL
+        } else {
+            [0.0, 0.0]
+        },
+    }
+}
+
+/// Returns `true` when changing from `prev` to `cur` constitutes a discontinuous scene/mode cut
+/// that requires resetting temporal OptiX denoiser history and previous camera reprojection.
+#[inline]
+pub(crate) fn settings_need_temporal_cut(prev: &DemoSettings, cur: &DemoSettings) -> bool {
+    prev.fractal_kind != cur.fractal_kind
+        || prev.sky_mode != cur.sky_mode
+        || prev.omm_mode != cur.omm_mode
+        || prev.sat_on != cur.sat_on
+        || prev.neon_on != cur.neon_on
+        || prev.glass_analytic != cur.glass_analytic
+        || prev.ai_mode != cur.ai_mode
+        || prev.aov_mode != cur.aov_mode
+        || prev.temporal_denoiser != cur.temporal_denoiser
+}
+
+/// Returns `true` when `FftBloomPass` should execute on the current beauty frame.
+///
+/// Skips bloom on raw DLSS-RR pre-denoise input and during denoised vs. raw `split_compare`
+/// so both sides of the split divider are compared apples-to-apples without bloom bias.
+#[inline]
+pub(crate) fn should_run_bloom(settings: &DemoSettings, denoised_ran: bool, has_bloom: bool) -> bool {
+    has_bloom
+        && settings.bloom_on
+        && settings.aov_mode == 0
+        && settings.ai_mode != AiMode::DlssRr
+        && !(settings.split_compare && denoised_ran)
+}
+
+/// Structural child-GAS identity of the classic IAS.
+///
+/// Any change in child GAS type (e.g. `omm_mode` `1 <-> 2`, `glass_analytic` custom primitives vs.
+/// triangle mesh, mesh subdivision, or instance visibility) requires a full `OPTIX_BUILD_OPERATION_BUILD`
+/// instead of an in-place `UPDATE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IasTopologyKey {
+    sat_count: usize,
+    glass_analytic: bool,
+    glass_mesh_segs: (u32, u32),
+    neon_on: bool,
+    omm_mode: u32,
+}
+
+impl IasTopologyKey {
+    pub(crate) fn from_settings(settings: &DemoSettings) -> Self {
+        let sat_count = if settings.sat_on && settings.sat_count > 0 {
+            (settings.sat_count as usize).min(MAX_SATELLITES)
+        } else {
+            0
+        };
+        let glass_analytic = sat_count > 0 && settings.glass_analytic;
+        let glass_mesh_segs = if sat_count > 0 && !settings.glass_analytic {
+            (settings.sat_u_segs, settings.sat_v_segs)
+        } else {
+            (0, 0)
+        };
+        Self {
+            sat_count,
+            glass_analytic,
+            glass_mesh_segs,
+            neon_on: settings.neon_on,
+            omm_mode: settings.omm_mode,
+        }
+    }
+}
+
 fn create_denoiser(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Arc<Stream>,
@@ -1533,7 +1636,10 @@ impl Drop for TonemapKernel {
     fn drop(&mut self) {
         if !self.module.is_null() && self.cuda.bind_to_thread().is_ok() {
             // SAFETY: `self.module` was loaded via `cuModuleLoadData` on `self.cuda`.
-            let _ = unsafe { cu::cuModuleUnload(self.module) };
+            let rc = unsafe { cu::cuModuleUnload(self.module) };
+            if rc != cu::cudaError_enum_CUDA_SUCCESS {
+                eprintln!("nv-demo: TonemapKernel cuModuleUnload failed ({rc:?})");
+            }
             self.module = std::ptr::null_mut();
         }
     }
@@ -1657,6 +1763,7 @@ pub struct OptixRig {
     gases: ClassicGases,
     d_instances: InstanceBuffer,
     ias: Option<Arc<Accel>>,
+    ias_topology: Option<IasTopologyKey>,
     host_instances: Vec<Instance>,
     params_buf: DeviceBuffer<u8>,
     classic_motion_buf: DeviceBuffer<u8>,
@@ -1669,6 +1776,7 @@ pub struct OptixRig {
     temporal_has_prev: bool,
     bloom: Option<FftBloomPass>,
     gpu_profiler: Option<GpuPassProfiler>,
+    init_warnings: Vec<String>,
     prev_camera: Option<CameraFrame>,
     prev_classic_xforms: ClassicXforms,
     frame_index: u32,
@@ -1768,14 +1876,25 @@ impl OptixRig {
             .map_err(|e| format!("classic_motion_buf alloc: {e}"))?;
         let launch_upload = LaunchUpload::new(cuda)?;
         let buffers = FrameBuffers::new(&stream, DEFAULT_W, DEFAULT_H)?;
+        let mut init_warnings = Vec::new();
         let bloom = match FftBloomPass::new(cuda) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("nv-demo: cuFFT bloom unavailable ({e})");
+                let msg = format!("cuFFT bloom unavailable ({e})");
+                eprintln!("nv-demo: {msg}");
+                init_warnings.push(msg);
                 None
             }
         };
-        let gpu_profiler = GpuPassProfiler::new(cuda).ok();
+        let gpu_profiler = match GpuPassProfiler::new(cuda) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let msg = format!("GPU pass profiler unavailable ({e})");
+                eprintln!("nv-demo: {msg}");
+                init_warnings.push(msg);
+                None
+            }
+        };
 
         Ok(Self {
             cuda: Arc::clone(cuda),
@@ -1789,6 +1908,7 @@ impl OptixRig {
             gases,
             d_instances,
             ias: None,
+            ias_topology: None,
             host_instances: Vec::with_capacity(CLASSIC_MOTION_SLOTS),
             params_buf,
             classic_motion_buf,
@@ -1801,6 +1921,7 @@ impl OptixRig {
             temporal_has_prev: false,
             bloom,
             gpu_profiler,
+            init_warnings,
             prev_camera: None,
             prev_classic_xforms: ClassicXforms::default(),
             frame_index: 0,
@@ -1811,6 +1932,22 @@ impl OptixRig {
     #[inline]
     pub const fn ser_supported(&self) -> bool {
         self.ser_supported
+    }
+
+    /// Returns any non-fatal subsystem initialization warnings (e.g. cuFFT bloom / profiler) so
+    /// the UI surfaces them visibly instead of failing silently.
+    #[inline]
+    pub fn init_warnings(&self) -> &[String] {
+        &self.init_warnings
+    }
+
+    /// Resets temporal OptiX denoiser history and previous camera reprojection on cuts/resets.
+    pub fn reset_temporal_history(&mut self) {
+        if let Some(ref mut d) = self.denoiser {
+            d.reset();
+        }
+        self.temporal_has_prev = false;
+        self.prev_camera = None;
     }
 
     /// Recompiles `shaders/raytracer.cu` from disk via NVRTC and atomically swaps the live pipeline.
@@ -1826,6 +1963,7 @@ impl OptixRig {
             .map_err(|e| format!("stream sync before shader swap: {e}"))?;
         self.pipeline = pipeline;
         self.sbt = sbt;
+        self.reset_temporal_history();
         Ok(())
     }
 
@@ -1863,6 +2001,7 @@ impl OptixRig {
             )?;
             self.gases.glass_mesh_segs = (settings.sat_u_segs, settings.sat_v_segs);
             self.ias = None;
+            self.ias_topology = None;
         }
 
         let fractal_xform = fractal_instance_transform(
@@ -1875,7 +2014,7 @@ impl OptixRig {
             settings.obj_scale,
         );
 
-        let prev_len = self.host_instances.len();
+        let topo_key = IasTopologyKey::from_settings(settings);
         self.host_instances.clear();
 
         let mut i0 = Instance::new(&self.gases.floor);
@@ -1957,7 +2096,7 @@ impl OptixRig {
             inst.id |= (slot as u32) << CLASSIC_SLOT_SHIFT;
         }
         let xforms = ClassicXforms::capture(&self.host_instances);
-        let force_rebuild = self.ias.is_none() || self.host_instances.len() != prev_len;
+        let force_rebuild = self.ias.is_none() || self.ias_topology != Some(topo_key);
 
         self.d_instances
             .upload_all(&self.stream, &self.host_instances)
@@ -1980,6 +2119,7 @@ impl OptixRig {
             )
         }
         .map_err(|e| format!("IAS build failed: {e}"))?;
+        self.ias_topology = Some(topo_key);
         Ok(xforms)
     }
 
@@ -2207,6 +2347,11 @@ impl OptixRig {
                 settings.temporal_denoiser,
             ) {
                 self.denoiser_requested_temporal = settings.temporal_denoiser;
+                if self.denoiser.is_some()
+                    && let Err(sync_err) = self.stream.synchronize()
+                {
+                    eprintln!("nv-demo: stream sync before denoiser recreate: {sync_err}");
+                }
                 self.denoiser = None;
                 self.temporal_has_prev = false;
                 match create_denoiser(
@@ -2231,88 +2376,146 @@ impl OptixRig {
                     }
                 }
             }
-            if let Some(ref mut denoiser) = self.denoiser {
+            if self.denoiser.is_some() {
                 let _nvtx = crate::nvtx::NvtxRange::new(c"OptiX Denoise", crate::nvtx::COLOR_DENOISE);
-                let flow = if self.denoiser_is_temporal {
-                    Some(
-                        Image::new(&self.buffers.motion_f32, width, height)
-                            .map_err(|e| format!("denoiser flow image: {e}"))?,
-                    )
-                } else {
-                    None
-                };
-                let guides = Guides {
-                    albedo: Some(
-                        Image::new(&self.buffers.albedo_f32, width, height)
-                            .map_err(|e| format!("denoiser albedo image: {e}"))?,
-                    ),
-                    normal: Some(
-                        Image::new(&self.buffers.normal_f32, width, height)
-                            .map_err(|e| format!("denoiser normal image: {e}"))?,
-                    ),
-                    flow,
-                    ..Default::default()
-                };
-                let previous = if self.denoiser_is_temporal {
-                    let prev_buf = if self.temporal_has_prev {
-                        &self.buffers.prev_denoised_f32
-                    } else {
-                        &self.buffers.color_f32
-                    };
-                    Some(
-                        Image::new(prev_buf, width, height)
-                            .map_err(|e| format!("denoiser previous image: {e}"))?,
-                    )
-                } else {
-                    None
-                };
-                let layer = Layer {
-                    input: Image::new(&self.buffers.color_f32, width, height)
-                        .map_err(|e| format!("denoiser input image: {e}"))?,
-                    output: Image::new(&self.buffers.denoised_f32, width, height)
-                        .map_err(|e| format!("denoiser output image: {e}"))?,
-                    previous,
-                    aov: AovType::Beauty,
-                };
-                // SAFETY: all guide/input/output buffers remain alive through `self.stream.synchronize()`.
-                unsafe { denoiser.invoke(&self.stream, &guides, &[layer], DenoiserParams::default()) }
-                    .map_err(|e| format!("OptiX denoiser invoke failed: {e}"))?;
-                if self.denoiser_is_temporal {
-                    // SAFETY: both buffers have identical size on `self.stream`.
-                    let rc = unsafe {
-                        cu::cuMemcpyDtoDAsync_v2(
-                            self.buffers.prev_denoised_f32.cu_deviceptr(),
-                            self.buffers.denoised_f32.cu_deviceptr(),
-                            self.buffers.denoised_f32.num_bytes(),
-                            self.stream.cu_stream(),
+                let is_temporal = self.denoiser_is_temporal;
+                let has_prev = self.temporal_has_prev;
+                let invoke_res: Result<(), String> = (|| {
+                    let denoiser = self
+                        .denoiser
+                        .as_mut()
+                        .ok_or_else(|| "denoiser missing".to_string())?;
+                    let flow = if is_temporal {
+                        Some(
+                            Image::new(&self.buffers.motion_f32, width, height)
+                                .map_err(|e| format!("denoiser flow image: {e}"))?,
                         )
+                    } else {
+                        None
                     };
-                    self.temporal_has_prev = rc == cu::cudaError_enum_CUDA_SUCCESS;
+                    let guides = Guides {
+                        albedo: Some(
+                            Image::new(&self.buffers.albedo_f32, width, height)
+                                .map_err(|e| format!("denoiser albedo image: {e}"))?,
+                        ),
+                        normal: Some(
+                            Image::new(&self.buffers.normal_f32, width, height)
+                                .map_err(|e| format!("denoiser normal image: {e}"))?,
+                        ),
+                        flow,
+                        ..Default::default()
+                    };
+                    let previous = if is_temporal {
+                        let prev_buf = if has_prev {
+                            &self.buffers.prev_denoised_f32
+                        } else {
+                            &self.buffers.color_f32
+                        };
+                        Some(
+                            Image::new(prev_buf, width, height)
+                                .map_err(|e| format!("denoiser previous image: {e}"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let layer = Layer {
+                        input: Image::new(&self.buffers.color_f32, width, height)
+                            .map_err(|e| format!("denoiser input image: {e}"))?,
+                        output: Image::new(&self.buffers.denoised_f32, width, height)
+                            .map_err(|e| format!("denoiser output image: {e}"))?,
+                        previous,
+                        aov: AovType::Beauty,
+                    };
+                    let d_params = optix_denoiser_params(is_temporal);
+                    // SAFETY: all guide/input/output buffers remain alive through `self.stream.synchronize()`.
+                    unsafe { denoiser.invoke(&self.stream, &guides, &[layer], d_params) }
+                        .map_err(|e| format!("OptiX denoiser invoke failed: {e}"))?;
+                    Ok(())
+                })();
+                match invoke_res {
+                    Ok(()) => {
+                        if self.denoiser_is_temporal {
+                            // SAFETY: both buffers have identical size on `self.stream`.
+                            let rc = unsafe {
+                                cu::cuMemcpyDtoDAsync_v2(
+                                    self.buffers.prev_denoised_f32.cu_deviceptr(),
+                                    self.buffers.denoised_f32.cu_deviceptr(),
+                                    self.buffers.denoised_f32.num_bytes(),
+                                    self.stream.cu_stream(),
+                                )
+                            };
+                            if rc == cu::cudaError_enum_CUDA_SUCCESS {
+                                self.temporal_has_prev = true;
+                            } else {
+                                self.temporal_has_prev = false;
+                                if let Some(ref mut d) = self.denoiser {
+                                    d.reset();
+                                }
+                                *status_out = Some(format!(
+                                    "OptiX temporal history copy failed ({rc:?}); reset temporal history"
+                                ));
+                            }
+                        }
+                        display_src_ptr = self.buffers.denoised_f32.cu_deviceptr();
+                        denoised_ran = true;
+                    }
+                    Err(e) => {
+                        if let Err(sync_err) = self.stream.synchronize() {
+                            eprintln!("nv-demo: stream sync before dropping failed denoiser: {sync_err}");
+                        }
+                        self.denoiser = None;
+                        self.denoiser_is_temporal = false;
+                        self.denoiser_failed = true;
+                        self.temporal_has_prev = false;
+                        *status_out = Some(format!("{e}; continuing undenoised"));
+                    }
                 }
-                display_src_ptr = self.buffers.denoised_f32.cu_deviceptr();
-                denoised_ran = true;
             }
+        } else {
+            // Leaving OptiX beauty denoising invalidates temporal history so returning later
+            // starts a clean sequence instead of feeding stale frames.
+            if let Some(ref mut d) = self.denoiser {
+                d.reset();
+            }
+            self.temporal_has_prev = false;
         }
         if let (Some(prof), Some(slot)) = (self.gpu_profiler.as_ref(), prof_slot) {
             prof.mark_denoise_end(slot, &self.stream);
         }
 
-        // 3. cuFFT 2D Diffraction Bloom (Beauty pass, skip raw DLSS-RR pre-denoise input)
-        if settings.bloom_on
-            && settings.aov_mode == 0
-            && settings.ai_mode != AiMode::DlssRr
-            && let Some(ref mut bloom) = self.bloom
-        {
-            let _nvtx = crate::nvtx::NvtxRange::new(c"cuFFT Bloom", crate::nvtx::COLOR_BLOOM);
-            bloom.apply(
-                &self.stream,
-                display_src_ptr,
-                width,
-                height,
-                settings.bloom_threshold,
-                settings.bloom_intensity,
-                settings.bloom_blades,
-            )?;
+        // 3. cuFFT 2D Diffraction Bloom (Beauty pass, skip raw DLSS-RR pre-denoise & split A/B)
+        if should_run_bloom(settings, denoised_ran, self.bloom.is_some()) {
+            if !denoised_ran {
+                // Never mutate `color_f32` in-place: `raytracer.cu` reads it on progressive
+                // accumulation (`accum_count > 0`), so copy to `denoised_f32` before blooming.
+                // SAFETY: `color_f32` and `denoised_f32` have identical sizes on `self.stream`.
+                let rc = unsafe {
+                    cu::cuMemcpyDtoDAsync_v2(
+                        self.buffers.denoised_f32.cu_deviceptr(),
+                        self.buffers.color_f32.cu_deviceptr(),
+                        self.buffers.color_f32.num_bytes(),
+                        self.stream.cu_stream(),
+                    )
+                };
+                if rc != cu::cudaError_enum_CUDA_SUCCESS {
+                    return Err(format!(
+                        "bloom source copy cuMemcpyDtoDAsync_v2 failed ({rc:?})"
+                    ));
+                }
+                display_src_ptr = self.buffers.denoised_f32.cu_deviceptr();
+            }
+            if let Some(ref mut bloom) = self.bloom {
+                let _nvtx = crate::nvtx::NvtxRange::new(c"cuFFT Bloom", crate::nvtx::COLOR_BLOOM);
+                bloom.apply(
+                    &self.stream,
+                    display_src_ptr,
+                    width,
+                    height,
+                    settings.bloom_threshold,
+                    settings.bloom_intensity,
+                    settings.bloom_blades,
+                )?;
+            }
         }
         if let (Some(prof), Some(slot)) = (self.gpu_profiler.as_ref(), prof_slot) {
             prof.mark_bloom_end(slot, &self.stream);
@@ -2521,7 +2724,25 @@ impl OptixRig {
 struct SharedState {
     latest: RenderState,
     available_bufs: [bool; 2],
+    targets_gen: u64,
+    pending_cmds: usize,
     shutdown: bool,
+}
+
+impl SharedState {
+    fn return_buffer(&mut self, idx: usize, gen_id: u64) -> bool {
+        if gen_id == self.targets_gen && idx < 2 {
+            self.available_bufs[idx] = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn adopt_targets_gen(&mut self, gen_id: u64) {
+        self.targets_gen = gen_id;
+        self.available_bufs = [true, true];
+    }
 }
 
 /// Handle controlling the background OptiX 9 rendering thread.
@@ -2543,6 +2764,8 @@ impl RenderHandle {
             Mutex::new(SharedState {
                 latest: initial_state,
                 available_bufs: [true, true],
+                targets_gen: 0,
+                pending_cmds: 0,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -2573,25 +2796,50 @@ impl RenderHandle {
         cv.notify_one();
     }
 
+    /// Synchronously swaps double-buffered shared target pointers on the worker thread.
+    ///
+    /// Waits until the worker finishes any in-flight GPU frame on the previous targets,
+    /// synchronizes CUDA, adopts `ptrs` under `gen_id`, resets buffer availability, and sends its
+    /// acknowledgement, preventing GPU UAF when dropping the old `SharedBuffer`s.
+    pub fn set_targets(&self, ptrs: SharedBufferPtrs, gen_id: u64) -> Result<(), String> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.send(WorkerCmd::SetTargets {
+            ptrs,
+            gen_id,
+            ack_tx,
+        });
+        match ack_rx.recv_timeout(TARGET_SWAP_ACK_TIMEOUT) {
+            Ok(()) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("render worker exited before acknowledging target swap".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("timed out waiting for render worker target swap ack".to_string())
+            }
+        }
+    }
+
     /// Enqueues a discrete command (`SetTargets`, `ReturnBuffer`, `ReloadShader`, `ResetAccum`, `Shutdown`).
     pub fn send(&self, cmd: WorkerCmd) {
-        if let WorkerCmd::ReturnBuffer(idx) = cmd {
+        if let WorkerCmd::ReturnBuffer { idx, gen_id } = cmd {
             let (lock, cv) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if idx < 2 {
-                guard.available_bufs[idx] = true;
+            if guard.return_buffer(idx, gen_id) {
+                cv.notify_one();
             }
-            cv.notify_one();
             return;
         }
-        if matches!(cmd, WorkerCmd::Shutdown) {
-            let (lock, cv) = &*self.shared;
-            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let is_shutdown = matches!(cmd, WorkerCmd::Shutdown);
+        let sent = self.cmd_tx.send(cmd).is_ok();
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if is_shutdown {
             guard.shutdown = true;
-            cv.notify_one();
         }
-        let _ = self.cmd_tx.send(cmd);
-        self.shared.1.notify_one();
+        if sent {
+            guard.pending_cmds = guard.pending_cmds.saturating_add(1);
+        }
+        cv.notify_one();
     }
 
     /// Non-blocking poll for worker events (`Ready`, `Frame`, `Status`, `Fatal`).
@@ -2602,8 +2850,10 @@ impl RenderHandle {
     /// Requests a clean worker shutdown and joins the thread.
     pub fn shutdown(&mut self) {
         self.send(WorkerCmd::Shutdown);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        if let Some(j) = self.join.take()
+            && j.join().is_err()
+        {
+            eprintln!("nv-demo: OptiX render worker thread panicked during shutdown");
         }
     }
 }
@@ -2635,7 +2885,14 @@ fn worker_loop(
     let _ = evt_tx.send(WorkerEvent::Ready {
         ser_supported: rig.ser_supported(),
     });
+    if !rig.init_warnings().is_empty() {
+        let _ = evt_tx.send(WorkerEvent::Status(format!(
+            "Init warning: {}",
+            rig.init_warnings().join(" | ")
+        )));
+    }
 
+    let mut targets_gen: u64 = 0;
     let mut last_state = initial;
     let mut accum_count: u32 = 0;
     let mut next_buf: usize = 0;
@@ -2647,54 +2904,87 @@ fn worker_loop(
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                WorkerCmd::SetTargets(new_targets) => {
-                    targets = new_targets;
+                WorkerCmd::SetTargets {
+                    ptrs,
+                    gen_id,
+                    ack_tx,
+                } => {
+                    targets = ptrs;
+                    targets_gen = gen_id;
                     accum_count = 0;
+                    next_buf = 0;
+                    rig.reset_temporal_history();
+                    {
+                        let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.adopt_targets_gen(gen_id);
+                        guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
+                    }
+                    let _ = ack_tx.send(());
                 }
-                WorkerCmd::ReturnBuffer(idx) => {
+                WorkerCmd::ReturnBuffer { idx, gen_id } => {
                     let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
-                    if idx < 2 {
-                        guard.available_bufs[idx] = true;
+                    guard.return_buffer(idx, gen_id);
+                    guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
+                }
+                WorkerCmd::ReloadShader => {
+                    {
+                        let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
+                    }
+                    match rig.reload_shader() {
+                        Ok(()) => {
+                            accum_count = 0;
+                            let _ = evt_tx.send(WorkerEvent::Status(
+                                "Reloaded shaders/raytracer.cu via NVRTC".to_string(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ =
+                                evt_tx.send(WorkerEvent::Status(format!("Shader reload failed: {e}")));
+                        }
                     }
                 }
-                WorkerCmd::ReloadShader => match rig.reload_shader() {
-                    Ok(()) => {
-                        accum_count = 0;
-                        let _ = evt_tx.send(WorkerEvent::Status(
-                            "Reloaded shaders/raytracer.cu via NVRTC".to_string(),
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = evt_tx.send(WorkerEvent::Status(format!("Shader reload failed: {e}")));
-                    }
-                },
                 WorkerCmd::ResetAccum => {
+                    {
+                        let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
+                    }
                     accum_count = 0;
+                    rig.reset_temporal_history();
                 }
-                WorkerCmd::Shutdown => return,
+                WorkerCmd::Shutdown => {
+                    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
+                    return;
+                }
             }
         }
 
-        let (state, buf_idx) = {
+        let Some((state, buf_idx)) = ({
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 if guard.shutdown {
                     return;
                 }
+                if guard.pending_cmds > 0 {
+                    break None;
+                }
                 if guard.available_bufs[next_buf] {
                     guard.available_bufs[next_buf] = false;
                     let chosen = next_buf;
                     next_buf ^= 1;
-                    break (guard.latest, chosen);
+                    break Some((guard.latest, chosen));
                 }
                 if guard.available_bufs[next_buf ^ 1] {
                     let chosen = next_buf ^ 1;
                     guard.available_bufs[chosen] = false;
-                    break (guard.latest, chosen);
+                    break Some((guard.latest, chosen));
                 }
                 guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
             }
+        }) else {
+            continue;
         };
 
         let now = Instant::now();
@@ -2712,6 +3002,9 @@ fn worker_loop(
         if state.settings.sat_on && state.settings.sat_orbit && state.settings.sat_count > 0 {
             orbit_rad =
                 (orbit_rad + state.settings.sat_orbit_speed * dt).rem_euclid(std::f32::consts::TAU);
+        }
+        if settings_need_temporal_cut(&last_state.settings, &state.settings) {
+            rig.reset_temporal_history();
         }
         if state != last_state || animated || state.settings.dlss_active() {
             accum_count = 0;
@@ -2754,9 +3047,12 @@ fn worker_loop(
                 let frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
                 let _ = evt_tx.send(WorkerEvent::Frame(FrameReport {
                     buf_idx,
+                    gen_id: targets_gen,
                     width: targets.width,
                     height: targets.height,
                     accum_count,
+                    #[cfg(feature = "ngx")]
+                    camera: state.camera,
                     #[cfg(feature = "ngx")]
                     jitter,
                     pass_ms,
@@ -2818,6 +3114,122 @@ mod tests {
     }
 
     #[test]
+    fn optix_temporal_denoiser_negates_backward_motion_flow() {
+        let temporal = optix_denoiser_params(true);
+        assert_eq!(temporal.blend, 0.0);
+        assert_eq!(temporal.flow_mul, [-1.0, -1.0]);
+
+        let spatial = optix_denoiser_params(false);
+        assert_eq!(spatial.blend, 0.0);
+        assert_eq!(spatial.flow_mul, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn settings_temporal_cut_triggers_on_scene_and_mode_switches() {
+        let base = DemoSettings::default();
+        assert!(!settings_need_temporal_cut(&base, &base));
+
+        let mut exposure_only = base;
+        exposure_only.exposure = 2.0;
+        assert!(!settings_need_temporal_cut(&base, &exposure_only));
+
+        let mut formula_cut = base;
+        formula_cut.fractal_kind = 1;
+        assert!(settings_need_temporal_cut(&base, &formula_cut));
+
+        let mut mode_cut = base;
+        mode_cut.ai_mode = AiMode::Off;
+        assert!(settings_need_temporal_cut(&base, &mode_cut));
+
+        let mut omm_cut = base;
+        omm_cut.omm_mode = 2;
+        assert!(settings_need_temporal_cut(&base, &omm_cut));
+    }
+
+    #[test]
+    fn should_run_bloom_respects_dlss_rr_and_split_compare() {
+        let mut s = DemoSettings {
+            bloom_on: true,
+            aov_mode: 0,
+            ai_mode: AiMode::Off,
+            split_compare: false,
+            ..DemoSettings::default()
+        };
+        assert!(should_run_bloom(&s, false, true));
+        assert!(!should_run_bloom(&s, false, false));
+
+        s.ai_mode = AiMode::DlssRr;
+        assert!(!should_run_bloom(&s, false, true));
+
+        s.ai_mode = AiMode::Optix;
+        s.split_compare = true;
+        assert!(!should_run_bloom(&s, true, true));
+        assert!(should_run_bloom(&s, false, true));
+    }
+
+    #[test]
+    fn ias_topology_key_detects_same_count_child_gas_switches() {
+        let mut a = DemoSettings {
+            omm_mode: 1,
+            glass_analytic: true,
+            sat_on: true,
+            sat_count: 8,
+            ..DemoSettings::default()
+        };
+        let key_a = IasTopologyKey::from_settings(&a);
+
+        // Switching OMM 1 <-> 2 keeps the same instance count but swaps child GAS type.
+        a.omm_mode = 2;
+        assert_ne!(IasTopologyKey::from_settings(&a), key_a);
+
+        // Switching analytic custom-primitive spheres <-> triangle mesh spheres keeps count.
+        let mut b = DemoSettings {
+            omm_mode: 1,
+            glass_analytic: false,
+            sat_on: true,
+            sat_count: 8,
+            ..DemoSettings::default()
+        };
+        assert_ne!(IasTopologyKey::from_settings(&b), key_a);
+
+        // Changing non-topological params (exposure/rotation) preserves topology key.
+        b.rot_y = 45.0;
+        b.exposure = 1.8;
+        assert_eq!(
+            IasTopologyKey::from_settings(&b),
+            IasTopologyKey::from_settings(&DemoSettings {
+                omm_mode: 1,
+                glass_analytic: false,
+                sat_on: true,
+                sat_count: 8,
+                ..DemoSettings::default()
+            })
+        );
+    }
+
+    #[test]
+    fn shared_state_rejects_stale_generation_returns() {
+        let mut st = SharedState {
+            latest: RenderState {
+                settings: DemoSettings::default(),
+                camera: CameraFrame::default(),
+            },
+            available_bufs: [false, false],
+            targets_gen: 3,
+            pending_cmds: 0,
+            shutdown: false,
+        };
+        assert!(!st.return_buffer(0, 2));
+        assert_eq!(st.available_bufs, [false, false]);
+        assert!(st.return_buffer(0, 3));
+        assert_eq!(st.available_bufs, [true, false]);
+        assert!(!st.return_buffer(2, 3));
+        st.adopt_targets_gen(4);
+        assert_eq!(st.targets_gen, 4);
+        assert_eq!(st.available_bufs, [true, true]);
+    }
+
+    #[test]
     fn omm_filigree_bake_produces_opaque_transparent_and_unknown_states() {
         assert!(filigree_sdf(0.5, 0.01) < 0.0, "top/bottom border must be solid");
         let bytes = bake_filigree_omm_bytes(OMM_SUBDIV_LEVEL).expect("bake OMM at runtime level");
@@ -2876,6 +3288,11 @@ mod tests {
             ..DemoSettings::default()
         };
         let mut rig = OptixRig::new(&cuda, &settings).expect("OptixRig::new");
+        assert!(
+            rig.bloom.is_some(),
+            "FftBloomPass must initialize cleanly (warnings: {:?})",
+            rig.init_warnings()
+        );
         let cam = CameraFrame::default();
         let rgba = rig
             .render_single_rgba8(&settings, &cam, 256, 144)
@@ -2894,5 +3311,79 @@ mod tests {
         let first = pixels[0];
         let distinct = pixels.iter().any(|&px| px != first);
         assert!(distinct, "rendered frame must not be a uniform solid color");
+    }
+
+    #[test]
+    #[ignore = "needs RTX GPU with CUDA + OptiX 9 + cuFFT runtime"]
+    fn optix_bloom_under_ai_off_preserves_accumulation_without_blowout() {
+        let cuda = Arc::new(CudaContext::new(0).expect("CUDA context 0"));
+        let settings = DemoSettings {
+            ai_mode: AiMode::Off,
+            bloom_on: true,
+            bloom_threshold: 0.5,
+            bloom_intensity: 0.65,
+            auto_rotate: false,
+            sat_orbit: false,
+            spp: 1,
+            bounces: 3,
+            ..DemoSettings::default()
+        };
+        let mut rig = OptixRig::new(&cuda, &settings).expect("OptixRig::new");
+        assert!(
+            rig.bloom.is_some(),
+            "FftBloomPass must initialize cleanly (warnings: {:?})",
+            rig.init_warnings()
+        );
+        let cam = CameraFrame::default();
+        let (w, h) = (256u32, 144u32);
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let out_buf = DeviceBuffer::<u8>::zeroed(&rig.stream, byte_len).expect("out_buf");
+        let mut luma_first = 0.0f64;
+        let mut luma_last = 0.0f64;
+        let mut host = vec![0u8; byte_len];
+        for accum in 0u32..8 {
+            let mut status = None;
+            rig.render_into_ptrs(
+                &settings,
+                &cam,
+                w,
+                h,
+                accum,
+                0.0,
+                0.0,
+                0.0,
+                out_buf.cu_deviceptr(),
+                None,
+                0,
+                0,
+                None,
+                &mut status,
+            )
+            .expect("render_into_ptrs");
+            if accum == 0 || accum == 7 {
+                // SAFETY: `out_buf` is synchronized at end of `render_into_ptrs`.
+                let rc = unsafe {
+                    cu::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), out_buf.cu_deviceptr(), byte_len)
+                };
+                assert_eq!(rc, cu::cudaError_enum_CUDA_SUCCESS);
+                let (pixels, _) = host.as_chunks::<4>();
+                let mean = pixels
+                    .iter()
+                    .map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0)
+                    .sum::<f64>()
+                    / (pixels.len() as f64);
+                if accum == 0 {
+                    luma_first = mean;
+                } else {
+                    luma_last = mean;
+                }
+            }
+        }
+        // Without the `color_f32 -> denoised_f32` copy, in-place bloom feeds back every frame and
+        // drives mean luma toward 255; with the fix, static accumulation stays tightly stable.
+        assert!(
+            (luma_last - luma_first).abs() < 25.0 && luma_last < 235.0,
+            "bloom feedback blowout detected: frame 0 mean={luma_first:.2}, frame 7 mean={luma_last:.2}"
+        );
     }
 }

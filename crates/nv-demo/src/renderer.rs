@@ -1141,13 +1141,13 @@ impl Default for DemoSettings {
             rot_z: 0.0,
             bulb_power: 8.0,
             bulb_bailout: 8.0,
-            bulb_iter: 16,
+            bulb_iter: 24,
             bulb_julia: false,
             bulb_c: [-0.2, 0.6, 0.2],
-            bulb_theta_mult: 1.0,
+            bulb_theta_mult: 0.68,
             bulb_phi_mult: 1.0,
-            bulb_theta_phase: 0.0,
-            bulb_phi_phase: 0.0,
+            bulb_theta_phase: 15.0,
+            bulb_phi_phase: 40.0,
             box_scale: -2.0,
             box_fold: 1.0,
             box_min_r: 0.5,
@@ -1164,13 +1164,13 @@ impl Default for DemoSettings {
             kifs_bailout: 16.0,
             kifs_thickness: 0.05,
             kifs_z_bias: 0.5,
-            detail_eps: 0.0002,
-            fudge: 0.80,
-            norm_eps: 0.0002,
-            march_steps: 256,
-            bounces: 3,
-            metallic: 0.45,
-            trap_scale: 0.85,
+            detail_eps: 0.00004,
+            fudge: 1.0,
+            norm_eps: 0.00008,
+            march_steps: 512,
+            bounces: 4,
+            metallic: 0.96,
+            trap_scale: 0.30,
             palette_shift: 0.0,
             sun_intensity: 1.45,
             sun_azimuth: 32.0,
@@ -1184,7 +1184,7 @@ impl Default for DemoSettings {
             floor_scratch: 0.65,
             floor_scale: 1.5,
             floor_metallic: 0.85,
-            roughness: 0.18,
+            roughness: 0.28,
             exposure: 0.92,
             aperture: 0.0,
             focus_dist: 3.2,
@@ -1207,13 +1207,13 @@ impl Default for DemoSettings {
             auto_rotate: false,
             spin_speed: 0.45,
             sat_on: true,
-            sat_orbit: false,
-            sat_count: 1,
-            sat_seed: 42,
-            sat_size_min: 0.14,
-            sat_size_max: 0.42,
-            sat_orbit_min: 1.35,
-            sat_orbit_max: 2.85,
+            sat_orbit: true,
+            sat_count: 19,
+            sat_seed: 700,
+            sat_size_min: 0.060,
+            sat_size_max: 0.725,
+            sat_orbit_min: 3.25,
+            sat_orbit_max: 4.50,
             sat_height_min: -0.45,
             sat_height_max: 0.85,
             sat_speed_min: -1.20,
@@ -2808,6 +2808,28 @@ pub fn fractal_instance_transform(
     ]
 }
 
+/// Composes two row-major 3x4 affine transforms (`parent * child`).
+///
+/// Maps local points as `parent(child(x))` so satellite spheres inherit the exact
+/// Hero Fractal TRS matrix (`T * R_z * R_y * R_x * S`) in OptiX TLAS space.
+#[inline]
+pub fn compose_affine_3x4(parent: [f32; 12], child: [f32; 12]) -> [f32; 12] {
+    [
+        parent[0] * child[0] + parent[1] * child[4] + parent[2] * child[8],
+        parent[0] * child[1] + parent[1] * child[5] + parent[2] * child[9],
+        parent[0] * child[2] + parent[1] * child[6] + parent[2] * child[10],
+        parent[0] * child[3] + parent[1] * child[7] + parent[2] * child[11] + parent[3],
+        parent[4] * child[0] + parent[5] * child[4] + parent[6] * child[8],
+        parent[4] * child[1] + parent[5] * child[5] + parent[6] * child[9],
+        parent[4] * child[2] + parent[5] * child[6] + parent[6] * child[10],
+        parent[4] * child[3] + parent[5] * child[7] + parent[6] * child[11] + parent[7],
+        parent[8] * child[0] + parent[9] * child[4] + parent[10] * child[8],
+        parent[8] * child[1] + parent[9] * child[5] + parent[10] * child[9],
+        parent[8] * child[2] + parent[9] * child[6] + parent[10] * child[10],
+        parent[8] * child[3] + parent[9] * child[7] + parent[10] * child[11] + parent[11],
+    ]
+}
+
 /// Fractal shape fields of `LaunchParams`: every launch whose IAS can contain the fractal must
 /// carry them, or `__intersection__fractal` marches a different shape (GPU:D21).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3117,7 +3139,9 @@ fn build_ias_into(
                 inst.id = 2 | (hue_byte << 8);
                 inst.sbt_offset = sbt_off;
                 inst.flags = OPTIX_INST_DISABLE_ANYHIT;
-                inst.transform = [r, 0.0, 0.0, px, 0.0, r, 0.0, py, 0.0, 0.0, r, pz];
+                // Parent each orbiting sphere under the Hero Fractal TRS matrix.
+                let sat_local = [r, 0.0, 0.0, px, 0.0, r, 0.0, py, 0.0, 0.0, r, pz];
+                inst.transform = compose_affine_3x4(fractal_transform, sat_local);
                 instances.push(inst);
             }
         }
@@ -9733,6 +9757,51 @@ mod tests {
             (got - expected).length() < 1e-4,
             "got={got:?}, expected={expected:?}"
         );
+    }
+
+    #[test]
+    fn satellite_transform_inherits_fractal_trs_and_defaults_match() {
+        let sat_local = [0.4, 0.0, 0.0, 3.5, 0.0, 0.4, 0.0, 0.6, 0.0, 0.0, 0.4, -1.2];
+        let id = fractal_instance_transform([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0);
+        assert_eq!(compose_affine_3x4(id, sat_local), sat_local);
+
+        let parent = fractal_instance_transform([10.0, -4.0, 22.5], [20.0, 45.0, -35.0], 2.5);
+        let world = compose_affine_3x4(parent, sat_local);
+        let apply = |m: [f32; 12], p: glam::Vec3| {
+            glam::Vec3::new(
+                m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+                m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+                m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+            )
+        };
+        let p_sphere = glam::Vec3::new(0.6, -0.8, 0.0);
+        let got = apply(world, p_sphere);
+        let expected = apply(parent, apply(sat_local, p_sphere));
+        assert!(
+            (got - expected).length() < 1e-4,
+            "got={got:?}, expected={expected:?}"
+        );
+
+        let d = DemoSettings::default();
+        assert_eq!(d.bulb_iter, 24);
+        assert_eq!(d.bulb_theta_mult, 0.68);
+        assert_eq!(d.bulb_theta_phase, 15.0);
+        assert_eq!(d.bulb_phi_phase, 40.0);
+        assert_eq!(d.detail_eps, 0.00004);
+        assert_eq!(d.norm_eps, 0.00008);
+        assert_eq!(d.march_steps, 512);
+        assert_eq!(d.fudge, 1.0);
+        assert_eq!(d.bounces, 4);
+        assert_eq!(d.metallic, 0.96);
+        assert_eq!(d.roughness, 0.28);
+        assert_eq!(d.trap_scale, 0.30);
+        assert!(d.sat_orbit);
+        assert_eq!(d.sat_count, 19);
+        assert_eq!(d.sat_seed, 700);
+        assert_eq!(d.sat_size_min, 0.060);
+        assert_eq!(d.sat_size_max, 0.725);
+        assert_eq!(d.sat_orbit_min, 3.25);
+        assert_eq!(d.sat_orbit_max, 4.50);
     }
 
     #[test]

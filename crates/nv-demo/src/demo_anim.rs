@@ -283,6 +283,7 @@ mod tests {
     #[test]
     fn sine_oscillation_hits_plus_minus_ten_percent_and_clamps() {
         let base = DemoSettings {
+            metallic: 0.5,
             palette_shift: 0.95,
             ..Default::default()
         };
@@ -331,7 +332,10 @@ mod tests {
 
     #[test]
     fn toggle_play_activates_target_when_none_selected() {
-        let mut settings = DemoSettings::default();
+        let mut settings = DemoSettings {
+            sat_orbit: false,
+            ..Default::default()
+        };
         let mut anim = DemoAnimator::default();
         assert!(!anim.playing);
         assert!(!settings.auto_rotate);

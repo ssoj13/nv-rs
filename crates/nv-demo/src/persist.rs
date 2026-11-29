@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(loaded.window.width, 1440);
         assert_eq!(loaded.window.height, 720);
         assert_eq!(loaded.settings.sat_count, 9);
-        assert_eq!(loaded.settings.sat_seed, 42);
+        assert_eq!(loaded.settings.sat_seed, DemoSettings::default().sat_seed);
         assert_eq!(
             loaded.settings.capture_source,
             crate::renderer::CaptureSource::Viewport

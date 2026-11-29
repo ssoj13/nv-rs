@@ -1976,8 +1976,11 @@ impl UiContext<'_> {
             DisplayMode::Csg => aov_pass(self.settings.aov_mode).tag,
             DisplayMode::Wireframe => DisplayMode::Wireframe.tag(),
         };
-        let sat_orbiting =
-            self.settings.sat_on && self.settings.sat_orbit && self.settings.sat_count > 0;
+        let show_classic = self.settings.csg_mode == 0 || self.settings.csg_show_fractal;
+        let sat_orbiting = show_classic
+            && self.settings.sat_on
+            && self.settings.sat_orbit
+            && self.settings.sat_count > 0;
         let demo_running = self.demo_anim.is_running();
         let active_supports_traffic = self.settings.csg_mode > 0
             && self
@@ -2000,7 +2003,7 @@ impl UiContext<'_> {
             anim_tags[anim_tag_len] = "DEMO";
             anim_tag_len += 1;
         }
-        if self.settings.auto_rotate {
+        if show_classic && self.settings.auto_rotate {
             anim_tags[anim_tag_len] = "SPIN";
             anim_tag_len += 1;
         }

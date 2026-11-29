@@ -1821,6 +1821,7 @@ mod tests {
             scene_id: "gpu_test".to_string(),
             projection: "Pinhole".to_string(),
             profile: ExvProfile::Hybrid,
+            routing: crate::exv_export::ExvRouting::default(),
             beauty_denoised: false,
             instance_manifest: vec![("hero#42".to_string(), 42)],
         };

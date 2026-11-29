@@ -2,7 +2,8 @@
 //! antialiased raster pass, one shared filter, many providers.
 //!
 //! - **What**: overlays (wireframe contours, object axes with the selection's bounds, articulated
-//!   actor skeletons, and active flight track paths; camera frustums in later waves) are line segments and point markers with a
+//!   actor skeletons, active flight track paths, vehicle ADAS corridors, pedestrian safety zones,
+//!   and 3D camera frustums) are line segments and point markers with a
 //!   constant screen-space width, colour, dash pattern and depth mode, drawn over the finished
 //!   frame. Every frame the segment list is rebuilt on the device; nothing is read back.
 //! - **Why**: one renderer and one filter instead of one-off drawing code per feature, and no
@@ -245,17 +246,21 @@ pub enum OverlayKind {
     /// Pedestrian forward brake corridors, body footprints, vehicle OBB avoidance boundaries,
     /// and yield-stop tethers (`ovl_ped_safety`).
     PedSafety,
+    /// 3D camera frustum wireframes (near/far rectangles, 4 corner rays, up-triangle indicator)
+    /// for curated scene viewpoints and Flight Lab keyframe / preview shot cameras.
+    Frustum,
 }
 
 impl OverlayKind {
     /// Every kind, in toolbar order (one toggle each).
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Contours,
         Self::Axes,
         Self::Skeletons,
         Self::FlightPath,
         Self::Adas,
         Self::PedSafety,
+        Self::Frustum,
     ];
 
     /// Bit of this kind in [`OverlayFilter::kinds`] (a mask persists compactly and new kinds
@@ -268,6 +273,7 @@ impl OverlayKind {
             Self::FlightPath => 1 << 3,
             Self::Adas => 1 << 4,
             Self::PedSafety => 1 << 5,
+            Self::Frustum => 1 << 6,
         }
     }
 
@@ -282,6 +288,7 @@ impl OverlayKind {
             Self::PedSafety => {
                 "Pedestrian Safety Zones (forward brake corridor, vehicle OBB avoidance & yield tethers)"
             }
+            Self::Frustum => "Camera Frustums (curated viewpoints & Flight Lab keyframes)",
         }
     }
 }
@@ -990,6 +997,358 @@ impl OverlayProvider for FlightPathProvider<'_> {
     }
 }
 
+/// Eye-distance threshold (metres) below which a camera frustum is treated as coincident with the
+/// active viewer eye and skipped so it never clutters the user's own lens.
+pub const FRUSTUM_COINCIDENT_EYE_EPS_M: f32 = 0.35;
+
+/// Upper bound on cached frustums emitted by [`FrustumProvider`] (`64 * 15 = 960` segments, well
+/// inside the 16k CPU staging budget).
+const MAX_OVERLAY_FRUSTUMS: usize = 64;
+
+/// Default horizontal-to-vertical aspect ratio for curated scene viewpoint frustums (`16:9`).
+const VIEWPOINT_FRUSTUM_ASPECT: f32 = 16.0 / 9.0;
+
+/// Full-frame 35 mm aspect ratio (`36 / 24 = 1.5`) for Flight Lab manual keyframes and shots.
+const KEYFRAME_FRUSTUM_ASPECT: f32 = 1.5;
+
+/// Semantic role of a visualized camera frustum (drives stroke colour and width).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrustumRole {
+    /// Curated scene viewpoint (`csg_scene::SceneViewpoint`).
+    Viewpoint,
+    /// Flight Lab manual keyframe or preview shot camera.
+    Keyframe,
+}
+
+/// Pre-computed world-space camera frustum descriptor cached in [`FrustumOverlayData`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraFrustumSpec {
+    /// World-space camera eye position (metres).
+    pub eye: [f32; 3],
+    /// Unit forward direction (world space).
+    pub fwd: [f32; 3],
+    /// Unit right axis (world space).
+    pub right: [f32; 3],
+    /// Unit up axis (world space).
+    pub up: [f32; 3],
+    /// `tan(vfov / 2)` (strictly positive).
+    pub tan_half_fov: f32,
+    /// Horizontal-to-vertical aspect ratio (`width / height`).
+    pub aspect: f32,
+    /// Visual near-plane distance from `eye` in metres.
+    pub near_m: f32,
+    /// Visual far-plane distance from `eye` in metres.
+    pub far_m: f32,
+    /// Role selecting stroke style (curated viewpoint vs Flight Lab keyframe/shot).
+    pub role: FrustumRole,
+}
+
+impl CameraFrustumSpec {
+    /// Builds a frustum descriptor from a curated [`csg_scene::SceneViewpoint`].
+    #[must_use]
+    pub fn from_viewpoint(vp: &csg_scene::SceneViewpoint) -> Option<Self> {
+        let eye = glam::Vec3::new(vp.eye.x, vp.eye.y, vp.eye.z);
+        let target = glam::Vec3::new(vp.target.x, vp.target.y, vp.target.z);
+        if !eye.is_finite() || !target.is_finite() || !vp.vfov_deg.is_finite() {
+            return None;
+        }
+        let delta = target - eye;
+        let dist = delta.length();
+        if !dist.is_finite() || dist <= 1.0e-4 {
+            return None;
+        }
+        let fwd = delta / dist;
+        let world_up = if fwd.y.abs() > 0.995 {
+            glam::Vec3::Z
+        } else {
+            glam::Vec3::Y
+        };
+        let right = fwd.cross(world_up).normalize_or_zero();
+        if right.length_squared() < 1.0e-6 {
+            return None;
+        }
+        let up = right.cross(fwd).normalize_or_zero();
+        let vfov = vp.vfov_deg.clamp(15.0, 110.0).to_radians();
+        let far_m = (dist * 0.12).clamp(1.2, 6.0);
+        let near_m = (far_m * 0.22).clamp(0.25, 1.2);
+        Some(Self {
+            eye: eye.to_array(),
+            fwd: fwd.to_array(),
+            right: right.to_array(),
+            up: up.to_array(),
+            tan_half_fov: (0.5 * vfov).tan(),
+            aspect: VIEWPOINT_FRUSTUM_ASPECT,
+            near_m,
+            far_m,
+            role: FrustumRole::Viewpoint,
+        })
+    }
+
+    /// Builds a frustum descriptor from a [`camera::CameraPose`].
+    #[must_use]
+    pub fn from_pose(
+        pose: camera::CameraPose,
+        aspect: f32,
+        near_m: f32,
+        far_m: f32,
+        role: FrustumRole,
+    ) -> Option<Self> {
+        let eye = pose.eye;
+        let fwd = pose.forward();
+        let right = pose.right();
+        let up = pose.up();
+        if !eye.is_finite()
+            || !fwd.is_finite()
+            || !right.is_finite()
+            || !up.is_finite()
+            || !pose.fov_y.is_finite()
+            || !aspect.is_finite()
+            || aspect <= 1.0e-3
+            || !near_m.is_finite()
+            || !far_m.is_finite()
+            || near_m <= 0.0
+            || far_m <= near_m
+        {
+            return None;
+        }
+        let tan_half_fov = (0.5 * pose.fov_y.clamp(0.1, 2.8)).tan();
+        if !tan_half_fov.is_finite() || tan_half_fov <= 1.0e-4 {
+            return None;
+        }
+        Some(Self {
+            eye: eye.to_array(),
+            fwd: fwd.to_array(),
+            right: right.to_array(),
+            up: up.to_array(),
+            tan_half_fov,
+            aspect,
+            near_m,
+            far_m,
+            role,
+        })
+    }
+}
+
+/// World-space vertices of one 3D camera frustum wireframe (stack-only, zero heap allocations).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrustumWireframe {
+    /// Near plane corners `[top-left, top-right, bottom-right, bottom-left]`.
+    pub near: [[f32; 3]; 4],
+    /// Far plane corners `[top-left, top-right, bottom-right, bottom-left]`.
+    pub far: [[f32; 3]; 4],
+    /// Up-orientation triangle `[base-left, base-right, tip]` sitting above the far top edge.
+    pub up_tri: [[f32; 3]; 3],
+}
+
+/// Computes the world-space near/far rectangles and up-triangle indicator for `spec`.
+///
+/// Returns `None` if any basis component or frustum scalar is non-finite or degenerate.
+#[must_use]
+pub fn frustum_wireframe(spec: &CameraFrustumSpec) -> Option<FrustumWireframe> {
+    let finite3 = |v: [f32; 3]| v[0].is_finite() && v[1].is_finite() && v[2].is_finite();
+    if !finite3(spec.eye)
+        || !finite3(spec.fwd)
+        || !finite3(spec.right)
+        || !finite3(spec.up)
+        || !spec.tan_half_fov.is_finite()
+        || spec.tan_half_fov <= 1.0e-4
+        || !spec.aspect.is_finite()
+        || spec.aspect <= 1.0e-3
+        || !spec.near_m.is_finite()
+        || !spec.far_m.is_finite()
+        || spec.near_m <= 0.0
+        || spec.far_m <= spec.near_m
+    {
+        return None;
+    }
+    let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let mul = |a: [f32; 3], s: f32| [a[0] * s, a[1] * s, a[2] * s];
+
+    let plane = |dist: f32| -> ([[f32; 3]; 4], f32, f32) {
+        let h = dist * spec.tan_half_fov;
+        let w = h * spec.aspect;
+        let c = add(spec.eye, mul(spec.fwd, dist));
+        let rx = mul(spec.right, w);
+        let uy = mul(spec.up, h);
+        let tl = add(add(c, mul(rx, -1.0)), uy);
+        let tr = add(add(c, rx), uy);
+        let br = add(add(c, rx), mul(uy, -1.0));
+        let bl = add(add(c, mul(rx, -1.0)), mul(uy, -1.0));
+        ([tl, tr, br, bl], w, h)
+    };
+
+    let (near, _, _) = plane(spec.near_m);
+    let (far, fw, fh) = plane(spec.far_m);
+
+    // Classic DCC camera-up chevron sitting just above the top edge of the far rectangle.
+    let far_center = add(spec.eye, mul(spec.fwd, spec.far_m));
+    let base_y = fh * 1.08;
+    let tip_y = fh * 1.44;
+    let base_half_w = fw * 0.44;
+    let up_base_l = add(
+        add(far_center, mul(spec.right, -base_half_w)),
+        mul(spec.up, base_y),
+    );
+    let up_base_r = add(
+        add(far_center, mul(spec.right, base_half_w)),
+        mul(spec.up, base_y),
+    );
+    let up_tip = add(far_center, mul(spec.up, tip_y));
+
+    Some(FrustumWireframe {
+        near,
+        far,
+        up_tri: [up_base_l, up_base_r, up_tip],
+    })
+}
+
+/// Pre-computed camera frustum list cached between scene/Flight Lab edits so steady-state 60 Hz
+/// UI frames and render-thread overlay emissions perform zero heap allocations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrustumOverlayData {
+    /// World-space camera frustums to visualize when [`OverlayKind::Frustum`] is enabled.
+    pub frustums: Vec<CameraFrustumSpec>,
+}
+
+/// Builds a [`FrustumOverlayData`] snapshot from curated scene viewpoints, Flight Lab manual
+/// keyframes, and optional preview [`flight_navigator::fnav_plan::RailPlan`] shot start cameras.
+#[must_use]
+pub fn build_frustum_overlay_data(
+    viewpoints: &[csg_scene::SceneViewpoint],
+    keyframes: &[crate::flight::lab::ManualKeyframe],
+    plan: Option<&flight_navigator::fnav_plan::RailPlan>,
+) -> FrustumOverlayData {
+    let plan_shots = plan.map_or(0, |p| p.shots.len());
+    let cap = (viewpoints.len() + keyframes.len() + plan_shots).min(MAX_OVERLAY_FRUSTUMS);
+    let mut frustums = Vec::with_capacity(cap);
+
+    for vp in viewpoints {
+        if frustums.len() >= MAX_OVERLAY_FRUSTUMS {
+            break;
+        }
+        if let Some(spec) = CameraFrustumSpec::from_viewpoint(vp) {
+            frustums.push(spec);
+        }
+    }
+    for &kf in keyframes {
+        if frustums.len() >= MAX_OVERLAY_FRUSTUMS {
+            break;
+        }
+        let pose = kf.to_pose(0.05, 2000.0);
+        if let Some(spec) =
+            CameraFrustumSpec::from_pose(pose, KEYFRAME_FRUSTUM_ASPECT, 0.45, 2.4, FrustumRole::Keyframe)
+        {
+            frustums.push(spec);
+        }
+    }
+    if let Some(plan) = plan {
+        let dur = plan.track.duration_s();
+        if !plan.track.segments.is_empty() && dur.is_finite() && dur > 0.0 {
+            for shot in &plan.shots {
+                if frustums.len() >= MAX_OVERLAY_FRUSTUMS {
+                    break;
+                }
+                if !shot.start_s.is_finite() {
+                    continue;
+                }
+                let t = shot.start_s.clamp(0.0, dur);
+                let pose = plan.track.eval(t).state.to_camera_pose(0.05, 2000.0);
+                if let Some(spec) = CameraFrustumSpec::from_pose(
+                    pose,
+                    KEYFRAME_FRUSTUM_ASPECT,
+                    0.50,
+                    2.8,
+                    FrustumRole::Keyframe,
+                ) {
+                    frustums.push(spec);
+                }
+            }
+        }
+    }
+
+    FrustumOverlayData { frustums }
+}
+
+/// Zero-steady-state-allocation camera frustum wireframe provider for [`OverlayKind::Frustum`].
+///
+/// Emits near/far rectangles, 4 eye-to-far corner rays, and an up-orientation triangle for every
+/// cached [`CameraFrustumSpec`], skipping any camera practically coincident with the current
+/// viewer eye ([`FRUSTUM_COINCIDENT_EYE_EPS_M`]) so it never clutters the user's own lens.
+#[derive(Clone, Copy, Debug)]
+pub struct FrustumProvider<'a> {
+    /// Cached scene viewpoint and Flight Lab camera frustums.
+    pub data: &'a FrustumOverlayData,
+}
+
+impl OverlayProvider for FrustumProvider<'_> {
+    fn emit(&mut self, ctx: &OverlayCtx<'_>, out: &mut OverlayList) {
+        if !ctx.filter.shows(OverlayKind::Frustum) || self.data.frustums.is_empty() {
+            return;
+        }
+        let depth = DepthMode::FadeHidden;
+        let mut vp_style: Option<StyleId> = None;
+        let mut kf_style: Option<StyleId> = None;
+        let eps_sq = FRUSTUM_COINCIDENT_EYE_EPS_M * FRUSTUM_COINCIDENT_EYE_EPS_M;
+
+        for spec in &self.data.frustums {
+            let dx = spec.eye[0] - ctx.camera.eye[0];
+            let dy = spec.eye[1] - ctx.camera.eye[1];
+            let dz = spec.eye[2] - ctx.camera.eye[2];
+            if dx * dx + dy * dy + dz * dz < eps_sq {
+                continue;
+            }
+            let Some(wf) = frustum_wireframe(spec) else {
+                continue;
+            };
+            let style = match spec.role {
+                FrustumRole::Viewpoint => match vp_style {
+                    Some(st) => st,
+                    None => {
+                        let Some(st) = out.style([0.18, 0.82, 1.00, 0.92], 1.6, [0.0, 0.0], depth)
+                        else {
+                            return;
+                        };
+                        vp_style = Some(st);
+                        st
+                    }
+                },
+                FrustumRole::Keyframe => match kf_style {
+                    Some(st) => st,
+                    None => {
+                        let Some(st) = out.style([1.00, 0.72, 0.14, 0.96], 1.8, [0.0, 0.0], depth)
+                        else {
+                            return;
+                        };
+                        kf_style = Some(st);
+                        st
+                    }
+                },
+            };
+
+            out.polyline(SegmentClass::Bounds, Space::World, &wf.near, true, style, None);
+            out.polyline(SegmentClass::Bounds, Space::World, &wf.far, true, style, None);
+            for corner in wf.far {
+                out.polyline(
+                    SegmentClass::Bounds,
+                    Space::World,
+                    &[spec.eye, corner],
+                    false,
+                    style,
+                    None,
+                );
+            }
+            out.polyline(
+                SegmentClass::Bounds,
+                Space::World,
+                &wf.up_tri,
+                true,
+                style,
+                None,
+            );
+        }
+    }
+}
+
 /// Near limit (metres along the view axis) below which `ovl_axes` draws no axes: the triad
 /// length scales with the origin depth and would collapse to nothing (`OVL_AXES_NEAR`).
 #[cfg(test)]
@@ -1380,8 +1739,8 @@ mod tests {
     }
 
     #[test]
-    fn overlay_kinds_have_six_distinct_bits_and_labels() {
-        assert_eq!(OverlayKind::ALL.len(), 6);
+    fn overlay_kinds_have_seven_distinct_bits_and_labels() {
+        assert_eq!(OverlayKind::ALL.len(), 7);
         let mut mask = 0u32;
         for kind in OverlayKind::ALL {
             let bit = kind.bit();
@@ -1397,6 +1756,12 @@ mod tests {
         assert_eq!(OverlayKind::Adas.bit(), 1 << 4);
         assert_eq!(OverlayKind::PedSafety.bit(), 1 << 5);
         assert!(OverlayKind::PedSafety.label().contains("Pedestrian Safety"));
+        assert_eq!(OverlayKind::Frustum.bit(), 1 << 6);
+        assert!(OverlayKind::Frustum.label().contains("Frustum"));
+        assert!(
+            !OverlayFilter::default().shows(OverlayKind::Frustum),
+            "OverlayKind::Frustum must default to off"
+        );
     }
 
     #[test]
@@ -1578,5 +1943,123 @@ mod tests {
         assert_eq!(list.gpu_sources().len(), 1);
         assert!(matches!(list.gpu_sources()[0], GpuSource::PedSafety { .. }));
         assert_eq!(list.styles().len(), 5);
+    }
+
+    #[test]
+    fn frustum_wireframe_geometry_and_up_triangle_math() {
+        let spec = CameraFrustumSpec {
+            eye: [0.0, 2.0, 10.0],
+            fwd: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            tan_half_fov: 0.5,
+            aspect: 2.0,
+            near_m: 1.0,
+            far_m: 4.0,
+            role: FrustumRole::Viewpoint,
+        };
+        let wf = frustum_wireframe(&spec).expect("valid frustum");
+        // Near plane at z = 11: nh = 0.5, nw = 1.0.
+        assert_eq!(wf.near[0], [-1.0, 2.5, 11.0]); // TL
+        assert_eq!(wf.near[1], [1.0, 2.5, 11.0]); // TR
+        assert_eq!(wf.near[2], [1.0, 1.5, 11.0]); // BR
+        assert_eq!(wf.near[3], [-1.0, 1.5, 11.0]); // BL
+        // Far plane at z = 14: fh = 2.0, fw = 4.0.
+        assert_eq!(wf.far[0], [-4.0, 4.0, 14.0]); // TL
+        assert_eq!(wf.far[1], [4.0, 4.0, 14.0]); // TR
+        assert_eq!(wf.far[2], [4.0, 0.0, 14.0]); // BR
+        assert_eq!(wf.far[3], [-4.0, 0.0, 14.0]); // BL
+        // Up triangle sits strictly above the far top edge (y = 4.0) and centred on x = 0.
+        assert!(wf.up_tri[0][1] > 4.0 && wf.up_tri[1][1] > 4.0);
+        assert!(wf.up_tri[2][1] > wf.up_tri[0][1]);
+        assert!((wf.up_tri[2][0] - 0.0).abs() < 1e-6);
+        assert!((wf.up_tri[0][0] + wf.up_tri[1][0]).abs() < 1e-6);
+
+        // Degenerate specs return None.
+        assert!(frustum_wireframe(&CameraFrustumSpec { near_m: 0.0, ..spec }).is_none());
+        assert!(frustum_wireframe(&CameraFrustumSpec { far_m: 0.5, ..spec }).is_none());
+        assert!(frustum_wireframe(&CameraFrustumSpec { tan_half_fov: 0.0, ..spec }).is_none());
+        assert!(frustum_wireframe(&CameraFrustumSpec { aspect: f32::NAN, ..spec }).is_none());
+    }
+
+    #[test]
+    fn frustum_provider_skips_coincident_eye_and_zero_steady_state_allocs() {
+        let mut c = ctx(CameraProjection::Pinhole);
+        // Viewer eye is at [0, 0, 0] looking along +Z.
+        let coincident = CameraFrustumSpec {
+            eye: [0.0, 0.0, 0.1], // within FRUSTUM_COINCIDENT_EYE_EPS_M (0.35 m)
+            fwd: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            tan_half_fov: 0.5,
+            aspect: 16.0 / 9.0,
+            near_m: 0.5,
+            far_m: 2.0,
+            role: FrustumRole::Viewpoint,
+        };
+        let visible_vp = CameraFrustumSpec {
+            eye: [0.0, 0.0, 10.0],
+            role: FrustumRole::Viewpoint,
+            ..coincident
+        };
+        let visible_kf = CameraFrustumSpec {
+            eye: [3.0, 1.0, 14.0],
+            role: FrustumRole::Keyframe,
+            ..coincident
+        };
+        let data = FrustumOverlayData {
+            frustums: vec![coincident, visible_vp, visible_kf],
+        };
+
+        // Default filter has Frustum off -> emits nothing.
+        let mut list = OverlayList::default();
+        FrustumProvider { data: &data }.emit(&c, &mut list);
+        assert!(list.flatten(&c).is_empty());
+
+        c.filter.kinds |= OverlayKind::Frustum.bit();
+        let mut caps = None;
+        for _ in 0..3 {
+            list.clear();
+            FrustumProvider { data: &data }.emit(&c, &mut list);
+            assert_eq!(list.styles().len(), 2, "one viewpoint style + one keyframe style");
+            let segs = list.flatten(&c);
+            // 2 non-coincident frustums * (4 near + 4 far + 4 corner rays + 3 up-tri) = 30 segs.
+            assert_eq!(segs.len(), 30);
+            for seg in segs {
+                assert_eq!(seg.cls, SegmentClass::Bounds as u32);
+            }
+            let now = (
+                list.styles.capacity(),
+                list.verts.capacity(),
+                list.lines.capacity(),
+                list.segs.capacity(),
+            );
+            if let Some(prev) = caps {
+                assert_eq!(prev, now, "steady-state FrustumProvider must not allocate");
+            }
+            caps = Some(now);
+        }
+    }
+
+    #[test]
+    fn build_frustum_overlay_data_collects_viewpoints_and_keyframes() {
+        let vp = csg_scene::SceneViewpoint {
+            id: "hero".to_string(),
+            label: "Hero".to_string(),
+            eye: csg_core::math::Vec3::new(0.0, 10.0, -20.0),
+            target: csg_core::math::Vec3::new(0.0, 2.0, 0.0),
+            vfov_deg: 55.0,
+        };
+        let kf = crate::flight::lab::ManualKeyframe {
+            pos: [12.0, 6.0, 18.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            focal_mm: 35.0,
+        };
+        let data = build_frustum_overlay_data(&[vp], &[kf], None);
+        assert_eq!(data.frustums.len(), 2);
+        assert_eq!(data.frustums[0].role, FrustumRole::Viewpoint);
+        assert_eq!(data.frustums[1].role, FrustumRole::Keyframe);
+        assert!(frustum_wireframe(&data.frustums[0]).is_some());
+        assert!(frustum_wireframe(&data.frustums[1]).is_some());
     }
 }

@@ -1399,7 +1399,7 @@ py_err_mapper!(map_nvapi_err, "nvapi", nvapi::Error, {
     nvapi::Error::UnsupportedPlatform | nvapi::Error::InvalidInput(_) => {
         ErrorKind::InvalidArgument
     },
-    nvapi::Error::Status { .. } => ErrorKind::Cuda,
+    nvapi::Error::Status { .. } => ErrorKind::General,
 });
 
 #[cfg(target_os = "windows")]

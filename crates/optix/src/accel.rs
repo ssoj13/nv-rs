@@ -20,19 +20,24 @@
 //! **Lifetimes.** Input buffers are only read during a build; the result references nothing but
 //! its own buffer, except that an instance structure holds `Arc`s of the structures it instances
 //! and a triangle structure holds `Arc`s of the opacity micromap arrays it uses.
-//! **Ordering.** Output, compaction, instance and relocation buffers are allocated on the stream
-//! and freed with `cuMemFreeAsync` on it, so frees are ordered after the work on that stream that
-//! uses them (work on other streams is the caller's to order, see the `# Safety` sections). A
-//! [`Scratch`], [`DeviceInstances`] or [`InstanceBuffer`] belongs to one stream, which orders its
-//! reuse; streams are identified by their `CUstream` and context, not by the `Arc` holding them.
-//! An [`Accel`] records its build stream, and an instance structure must be built on the stream
-//! its acceleration-structure children were built on (checked when instances are uploaded).
-//! Compaction synchronizes the stream once (to read the compacted size back).
-//! **Persistent IAS.** [`InstanceBuffer`] stages uploads through one pinned host buffer and
-//! records an event after each copy out of it; the next upload waits on that event before it
-//! rewrites the staging bytes, which returns at once when the copy has already run.
+//! **Ordering.** Output, compaction (both the 8-byte emitted size word and the compacted copy),
+//! instance, and relocation buffers are allocated asynchronously on the stream
+//! (`uninitialized_async`) and freed with `cuMemFreeAsync` on it, so frees are ordered after the
+//! work on that stream that uses them (work on other streams is the caller's to order, see the
+//! `# Safety` sections). A [`Scratch`], [`DeviceInstances`] or [`InstanceBuffer`] belongs to one
+//! stream, which orders its reuse; streams are identified by their `CUstream` and context, not by
+//! the `Arc` holding them. An [`Accel`] records its build stream, and an instance structure must
+//! be built on the stream its acceleration-structure children were built on (checked when
+//! instances are uploaded). Because the emitted size word is allocated asynchronously without a
+//! pre-build memset or sync, compaction synchronizes the stream **once** (when reading the emitted
+//! compacted size back via `to_host_vec`), and peak budget checks count the output buffer twice
+//! (uncompacted + worst-case compacted) plus the 8-byte size word.
+//! **Persistent IAS.** [`InstanceBuffer`] stages uploads through one page-locked host buffer
+//! (`cuMemAllocHost_v2`) and records a `CUevent` after each copy out of it; the next upload waits
+//! on that event before it rewrites the staging bytes, which returns at once when the copy has
+//! already run.
 //! **Used by** `micromap` (shared helpers, [`RelocationInfo`]), `cluster` ([`VertexFormat`],
-//! [`Scratch`]), render-rs and the nv-rs OptiX tests.
+//! [`Scratch`]), `nv-demo`, `render-rs`, and the `optix` tests.
 
 use crate::micromap::{MicromapUse, OpacityMicromapArray};
 use crate::module::Primitive;

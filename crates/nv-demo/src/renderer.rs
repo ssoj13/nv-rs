@@ -53,7 +53,7 @@ use crate::cuda_crowd::{CrowdLodParams, CudaCrowdBackend, GpuScatterTarget};
 use crate::cuda_ocean::{CudaOcean, pack_ocean_uniforms};
 use crate::cuda_traffic::{CudaTrafficBackend, TrafficScatterBindingPod, TrafficScatterTarget};
 use crate::exv_export::{
-    ExvClipMetadata, ExvFrameBuffers, ExvProfile, ExvRecorder, build_exv_meta,
+    ExvClipMetadata, ExvFrameBuffers, ExvProfile, ExvRecorder, ExvRouting, build_exv_meta,
     hybrid_temp_mp4_path,
 };
 use crate::fft_bloom::FftBloomPass;
@@ -1021,6 +1021,10 @@ pub struct DemoSettings {
     /// Multi-AOV compressed `.exv` stream recording profile (`Compact`, `Hybrid`, `Lossless`, `Fast`).
     #[serde(default)]
     pub exv_profile: ExvProfile,
+    /// EXV Media Router configuration: enabled AOV/metadata layers (`ExvLayerMask`) and linear
+    /// Beauty source (`OptixDenoised` vs `RawLinear`).
+    #[serde(default)]
+    pub exv_routing: ExvRouting,
     pub record_fixed_fps: bool,
     /// Capture target for PNG/JPEG stills and MP4 video recording.
     pub capture_source: CaptureSource,
@@ -1244,6 +1248,7 @@ impl Default for DemoSettings {
             hdr_display: false,
             record_video_mode: 0,
             exv_profile: ExvProfile::default(),
+            exv_routing: ExvRouting::default(),
             record_fixed_fps: false,
             capture_source: CaptureSource::Viewport,
             cam_smooth_tau: 0.0,
@@ -1651,11 +1656,8 @@ const fn sdg_aovs_required(burst_active: bool, exv_active: bool) -> bool {
     burst_active || exv_active
 }
 
-/// Returns `true` when the OptiX AI denoiser pass is active for `settings` and `has_rr_ptrs`
-/// (beauty pass only, with DLSS SR/RR off and not in Wireframe mode).
-///
-/// Single source of truth shared between the per-frame render loop (`will_run_denoiser`) and
-/// `.exv` clip header metadata (`ExvClipMetadata::beauty_denoised`).
+/// Returns `true` when the OptiX AI denoiser pass is active for the interactive viewport display
+/// (`settings` and `has_rr_ptrs`: beauty pass only, with DLSS SR/RR off and not in Wireframe mode).
 #[inline]
 const fn will_run_optix_denoiser(settings: &DemoSettings, has_rr_ptrs: bool) -> bool {
     let launch_aov = settings.launch_aov_mode();
@@ -1663,6 +1665,27 @@ const fn will_run_optix_denoiser(settings: &DemoSettings, has_rr_ptrs: bool) -> 
     let rr_export = !wireframe && (settings.dlss_rr_on || has_rr_ptrs);
     let dlss_any = !wireframe && (settings.dlss_on || rr_export);
     settings.denoiser_on && !dlss_any && launch_aov == 0
+}
+
+/// Returns `true` when the OptiX AI denoiser should run on this frame — either for the viewport
+/// display ([`will_run_optix_denoiser`]) or to produce clean denoised linear Beauty for an `.exv`
+/// frame being captured (`recording_exv_this_frame && settings.exv_routing.beauty_source.is_denoised()`),
+/// regardless of whether the viewport AI display mode is `Off`, `OptiX`, `DLSS SR`, or `DLSS RR`.
+///
+/// Single source of truth shared between the per-frame render loop (`will_run_denoiser`) and
+/// `.exv` clip header metadata (`ExvClipMetadata::beauty_denoised`). Never runs on non-Beauty
+/// AOVs or Wireframe passes (where `albedo_f32`/`normal_f32` hold non-PBR guide data).
+#[inline]
+const fn should_run_optix_denoiser_for_frame(
+    settings: &DemoSettings,
+    has_rr_ptrs: bool,
+    recording_exv_this_frame: bool,
+) -> bool {
+    if settings.launch_aov_mode() != 0 {
+        return false;
+    }
+    will_run_optix_denoiser(settings, has_rr_ptrs)
+        || (recording_exv_this_frame && settings.exv_routing.beauty_source.is_denoised())
 }
 
 /// Returns `true` when DLSS sub-pixel jitter runs this frame. Jitter restarts accumulation every
@@ -4275,6 +4298,8 @@ struct OverlayFrame<'a> {
     wire_line_px: f32,
     /// Cached sampled flight path overlay data (`None` when disabled or no track is active).
     flight_path: Option<&'a crate::overlay::FlightPathOverlayData>,
+    /// Cached scene viewpoint and Flight Lab camera frustums (`None` when disabled or empty).
+    frustum_overlay: Option<&'a crate::overlay::FrustumOverlayData>,
 }
 
 /// The overlay pass (`overlay.rs`): providers fill `list`, CPU primitives, styles and the camera
@@ -4319,6 +4344,10 @@ fn run_overlay(
     if let Some(data) = f.flight_path {
         let mut flight = ov::FlightPathProvider { data };
         flight.emit(&ctx, list);
+    }
+    if let Some(data) = f.frustum_overlay {
+        let mut frustums = ov::FrustumProvider { data };
+        frustums.emit(&ctx, list);
     }
     let n_cpu = list.flatten(&ctx).len().min(OVERLAY_CPU_SEG_MAX);
     if n_cpu == 0 && list.gpu_sources().is_empty() {
@@ -5856,43 +5885,84 @@ fn select_exv_beauty_ptr(rig: &OptixRig, denoiser_ran: bool) -> u64 {
     }
 }
 
-/// Reads back all 16 multi-AOV channels into a pooled [`ExvFrameBuffers`] slot (zero steady-state
-/// heap allocations; shares core readback with SDG OpenEXR bursts).
+/// Reads back ONLY the GPU AOV buffers enabled by `routing` into a pooled [`ExvFrameBuffers`]
+/// slot (zero steady-state heap allocations; disabled layers skip GPU-to-host copies entirely).
 fn readback_exv_frame(
     rig: &OptixRig,
     beauty_ptr: u64,
     dims: (u32, u32),
+    routing: ExvRouting,
     dst: &mut ExvFrameBuffers,
 ) -> Result<(), String> {
     let n = (dims.0 as usize)
         .checked_mul(dims.1 as usize)
         .ok_or_else(|| "EXV pixel count overflow".to_string())?;
-    readback_sdg_core_aovs(
-        rig,
-        beauty_ptr,
-        n,
-        SdgCoreAovTargets {
-            color_rgba: &mut dst.color_rgba,
-            depth_f32: &mut dst.depth,
-            motion_xy: &mut dst.motion,
-            semantic_u32: &mut dst.semantic_id,
-            instance_u32: &mut dst.instance_id,
-        },
-    )?;
-    copy_d2h_typed(
-        &mut dst.albedo_rgba,
-        rig.albedo_f32.cu_deviceptr(),
-        n,
-        [0.0; 4],
-        "albedo_f32",
-    )?;
-    copy_d2h_typed(
-        &mut dst.normal_rough,
-        rig.normal_f32.cu_deviceptr(),
-        n,
-        [0.0; 4],
-        "normal_f32",
-    )?;
+    let r = routing.sanitized();
+    copy_d2h_typed(&mut dst.color_rgba, beauty_ptr, n, [0.0; 4], "beauty_f32")?;
+    if r.needs_albedo_gpu() {
+        copy_d2h_typed(
+            &mut dst.albedo_rgba,
+            rig.albedo_f32.cu_deviceptr(),
+            n,
+            [0.0; 4],
+            "albedo_f32",
+        )?;
+    }
+    if r.needs_normal_rough_gpu() {
+        copy_d2h_typed(
+            &mut dst.normal_rough,
+            rig.normal_f32.cu_deviceptr(),
+            n,
+            [0.0; 4],
+            "normal_f32",
+        )?;
+    }
+    if r.needs_depth_gpu() {
+        let depth_buf = rig
+            .depth_f32
+            .as_ref()
+            .ok_or_else(|| "EXV depth_f32 device buffer not initialized".to_string())?;
+        copy_d2h_typed(&mut dst.depth, depth_buf.cu_deviceptr(), n, 0.0, "depth_f32")?;
+    }
+    if r.needs_motion_gpu() {
+        let motion_buf = rig
+            .motion_f32
+            .as_ref()
+            .ok_or_else(|| "EXV motion_f32 device buffer not initialized".to_string())?;
+        copy_d2h_typed(
+            &mut dst.motion,
+            motion_buf.cu_deviceptr(),
+            n,
+            [0.0; 2],
+            "motion_f32",
+        )?;
+    }
+    if r.needs_semantic_gpu() {
+        let sem_buf = rig
+            .semantic_u32
+            .as_ref()
+            .ok_or_else(|| "EXV semantic_u32 device buffer not initialized".to_string())?;
+        copy_d2h_typed(
+            &mut dst.semantic_id,
+            sem_buf.cu_deviceptr(),
+            n,
+            0,
+            "semantic_u32",
+        )?;
+    }
+    if r.needs_instance_gpu() {
+        let inst_buf = rig
+            .instance_u32
+            .as_ref()
+            .ok_or_else(|| "EXV instance_u32 device buffer not initialized".to_string())?;
+        copy_d2h_typed(
+            &mut dst.instance_id,
+            inst_buf.cu_deviceptr(),
+            n,
+            0,
+            "instance_u32",
+        )?;
+    }
     dst.sdg_frame = None;
     dst.sdg_occluder = None;
     Ok(())
@@ -5943,16 +6013,59 @@ struct ActiveHybridVideo {
     tmp_mp4_path: PathBuf,
 }
 
+/// Lazily allocates or recreates the OptiX AI denoiser on `rig` when missing or when
+/// `want_temporal` changed; failed requests are cached in `rig.denoiser_failed` until resize or
+/// temporal mode change.
+fn ensure_optix_denoiser(
+    rig: &mut OptixRig,
+    bus: &AppBus,
+    width: u32,
+    height: u32,
+    want_temporal: bool,
+) {
+    if !denoiser_needs_create(
+        rig.denoiser.is_some(),
+        rig.denoiser_failed,
+        rig.denoiser_requested_temporal,
+        want_temporal,
+    ) {
+        return;
+    }
+    // Release the old denoiser's VRAM before allocating its replacement.
+    rig.denoiser = None;
+    rig.denoiser_requested_temporal = want_temporal;
+    rig.temporal_has_prev = false;
+    match create_denoiser(&rig._optix_ctx, &rig.stream, width, height, want_temporal) {
+        Ok((d, is_t, downgrade)) => {
+            rig.denoiser = Some(d);
+            rig.denoiser_is_temporal = is_t;
+            rig.denoiser_failed = false;
+            if let Some(msg) = downgrade {
+                bus.emit_render_event(RenderEvent::StatusMessage(msg));
+            }
+        }
+        Err(e) => {
+            rig.denoiser_is_temporal = false;
+            rig.denoiser_failed = true;
+            bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                "OptiX denoiser unavailable: {e}"
+            )));
+        }
+    }
+}
+
 /// Active multi-AOV `.exv` recording session on the render thread (combining [`ExvRecorder`],
 /// optional NVENC [`ActiveHybridVideo`] for [`ExvProfile::Hybrid`], and per-frame SDG sidecar
 /// extraction settings).
 struct ActiveExvSession {
     recorder: ExvRecorder,
     hybrid_video: Option<ActiveHybridVideo>,
+    routing: ExvRouting,
     occluder: SdgOccluderBackend,
     fps: u32,
     last_frame_at: Option<Instant>,
     sdg_fallback_reported: bool,
+    beauty_denoised: bool,
 }
 
 /// Removes a temporary hybrid `.mp4` file if present, logging real I/O errors without panicking.
@@ -5978,6 +6091,7 @@ fn exv_telemetry_from(session: Option<&ActiveExvSession>) -> ExvRecordTelemetry 
                 submitted_frames: st.frames_submitted,
                 encoded_frames: st.frames_encoded,
                 bytes_written: st.bytes_written,
+                beauty_denoised: s.beauty_denoised,
             }
         }
         None => ExvRecordTelemetry::default(),
@@ -6293,6 +6407,7 @@ pub fn spawn_render_thread(
             let mut possess_auto_level = init_snap.possess_auto_level;
             let mut possess_zoom_offset = init_snap.possess_zoom_offset;
             let mut flight_path_overlay = init_snap.flight_path_overlay.clone();
+            let mut frustum_overlay = init_snap.frustum_overlay.clone();
             let mut possess_damper = crate::flight::CameraDamper::default();
             possess_damper.snap(camera_frame_to_core_pose(camera));
             let mut possess_blend_rem: f32 = 0.0;
@@ -6547,6 +6662,7 @@ pub fn spawn_render_thread(
                         RenderControl::StartExvRecord {
                             path,
                             profile,
+                            routing,
                             fps,
                             occluder,
                         } => {
@@ -6555,6 +6671,7 @@ pub fn spawn_render_thread(
                                 &bus,
                                 Some("restarting EXV recording"),
                             );
+                            let routing = routing.sanitized();
                             let eff_fps = (*fps).max(1);
                             let hybrid_video = if profile.is_hybrid() {
                                 let tmp_mp4 = hybrid_temp_mp4_path(path);
@@ -6594,35 +6711,67 @@ pub fn spawn_render_thread(
                                     id
                                 }
                             };
+                            let mut exv_start_settings = settings;
+                            exv_start_settings.exv_routing = routing;
+                            let want_exv_denoise = routing.beauty_source.is_denoised()
+                                && should_run_optix_denoiser_for_frame(
+                                    &exv_start_settings,
+                                    rr_ptrs.is_some(),
+                                    true,
+                                );
+                            if want_exv_denoise {
+                                ensure_optix_denoiser(
+                                    &mut rig,
+                                    &bus,
+                                    cur_w,
+                                    cur_h,
+                                    settings.temporal_denoise,
+                                );
+                            }
+                            let beauty_denoised = want_exv_denoise && !rig.denoiser_failed;
+                            let instance_manifest = if routing.needs_instance_gpu() {
+                                build_csg_instance_manifest(&rig, show_classic)
+                            } else {
+                                Vec::new()
+                            };
                             let clip_meta = ExvClipMetadata {
                                 fps: (eff_fps, 1),
                                 scene_id,
                                 projection: settings.camera_projection.label().to_string(),
                                 profile: *profile,
-                                beauty_denoised: will_run_optix_denoiser(
-                                    &settings,
-                                    rr_ptrs.is_some(),
-                                ) && !rig.denoiser_failed,
-                                instance_manifest: build_csg_instance_manifest(&rig, show_classic),
+                                routing,
+                                beauty_denoised,
+                                instance_manifest,
                             };
                             match build_exv_meta(cur_w, cur_h, &clip_meta).and_then(|meta| {
-                                ExvRecorder::start(path.clone(), cur_w, cur_h, *profile, meta)
+                                ExvRecorder::start_with_routing(
+                                    path.clone(),
+                                    cur_w,
+                                    cur_h,
+                                    *profile,
+                                    routing,
+                                    meta,
+                                )
                             }) {
                                 Ok(recorder) => {
                                     let sess = ActiveExvSession {
                                         recorder,
                                         hybrid_video,
+                                        routing,
                                         occluder: *occluder,
                                         fps: eff_fps,
                                         last_frame_at: None,
                                         sdg_fallback_reported: false,
+                                        beauty_denoised,
                                     };
                                     let st = exv_telemetry_from(Some(&sess));
                                     exv_session = Some(sess);
                                     bus.emit_render_event(RenderEvent::ExvRecordState(st));
                                     bus.emit_render_event(RenderEvent::StatusMessage(format!(
-                                        "Recording EXV ({}) -> {}",
+                                        "Recording EXV ({}, {} {}ch) -> {}",
                                         profile.label(),
+                                        routing.preset().label(),
+                                        routing.channel_count(),
                                         path.display()
                                     )));
                                 }
@@ -7058,6 +7207,7 @@ pub fn spawn_render_thread(
                     tmp.hdr_display = settings.hdr_display;
                     tmp.record_video_mode = settings.record_video_mode;
                     tmp.exv_profile = settings.exv_profile;
+                    tmp.exv_routing = settings.exv_routing;
                     tmp.record_fixed_fps = settings.record_fixed_fps;
                     tmp.capture_source = settings.capture_source;
                     tmp.cam_smooth_tau = settings.cam_smooth_tau;
@@ -7097,6 +7247,7 @@ pub fn spawn_render_thread(
                     possess_auto_level = snap.possess_auto_level;
                     possess_zoom_offset = snap.possess_zoom_offset;
                     flight_path_overlay = snap.flight_path_overlay.clone();
+                    frustum_overlay = snap.frustum_overlay.clone();
                     pause_fractal_spin = snap.pause_fractal_spin;
                 }
 
@@ -8520,7 +8671,15 @@ pub fn spawn_render_thread(
                 let wireframe = launch_aov == crate::wireframe::AOV_WIREFRAME;
                 let rr_export = !wireframe && (settings.dlss_rr_on || rr_ptrs.is_some());
                 let dlss_any = !wireframe && (settings.dlss_on || rr_export);
-                let will_run_denoiser = will_run_optix_denoiser(&settings, rr_ptrs.is_some());
+                let recording_exv_this_frame = exv_session.is_some() && publish_frame;
+                let will_run_display_denoiser =
+                    will_run_optix_denoiser(&settings, rr_ptrs.is_some());
+                let will_run_denoiser = should_run_optix_denoiser_for_frame(
+                    &settings,
+                    rr_ptrs.is_some(),
+                    recording_exv_this_frame,
+                );
+                let will_run_exv_only_denoiser = will_run_denoiser && !will_run_display_denoiser;
                 let will_run_bloom = settings.bloom_on && !rr_export && launch_aov == 0;
                 if will_run_bloom
                     && !prev_will_run_bloom
@@ -8533,42 +8692,10 @@ pub fn spawn_render_thread(
                 prev_will_run_bloom = will_run_bloom;
                 let n_px = (cur_w * cur_h) as usize;
 
-                // Lazily allocate / recreate OptiX AI denoiser only when enabled.
-                if will_run_denoiser
-                    && denoiser_needs_create(
-                        rig.denoiser.is_some(),
-                        rig.denoiser_failed,
-                        rig.denoiser_requested_temporal,
-                        settings.temporal_denoise,
-                    )
-                {
-                    // Release the old denoiser's VRAM before allocating its replacement.
-                    rig.denoiser = None;
-                    rig.denoiser_requested_temporal = settings.temporal_denoise;
-                    rig.temporal_has_prev = false;
-                    match create_denoiser(
-                        &rig._optix_ctx,
-                        &rig.stream,
-                        cur_w,
-                        cur_h,
-                        settings.temporal_denoise,
-                    ) {
-                        Ok((d, is_t, downgrade)) => {
-                            rig.denoiser = Some(d);
-                            rig.denoiser_is_temporal = is_t;
-                            rig.denoiser_failed = false;
-                            if let Some(msg) = downgrade {
-                                bus.emit_render_event(RenderEvent::StatusMessage(msg));
-                            }
-                        }
-                        Err(e) => {
-                            rig.denoiser_is_temporal = false;
-                            rig.denoiser_failed = true;
-                            bus.emit_render_event(RenderEvent::StatusMessage(format!(
-                                "OptiX denoiser unavailable: {e}"
-                            )));
-                        }
-                    }
+                // Lazily allocate / recreate OptiX AI denoiser only when display or EXV capture
+                // needs it (zero overhead when idle under Off / DLSS SR / DLSS RR).
+                if will_run_denoiser {
+                    ensure_optix_denoiser(&mut rig, &bus, cur_w, cur_h, settings.temporal_denoise);
                 }
                 if temporal_history_cut {
                     rig.temporal_has_prev = false;
@@ -8576,19 +8703,28 @@ pub fn spawn_render_thread(
                     overlay_history_cut = true;
                 }
 
-                let need_sdg_aovs = sdg_aovs_required(active_burst.is_some(), exv_session.is_some());
+                let exv_routing_active = exv_session.as_ref().map(|s| s.routing);
+                let need_exv_depth = exv_routing_active.is_some_and(ExvRouting::needs_depth_gpu);
+                let need_exv_motion = exv_routing_active.is_some_and(ExvRouting::needs_motion_gpu);
+                let need_exv_sdg_ids =
+                    exv_routing_active.is_some_and(ExvRouting::needs_sdg_ids_gpu);
+                let need_sdg_ids = sdg_aovs_required(active_burst.is_some(), need_exv_sdg_ids);
                 let needs = LazyAovNeeds {
                     // The overlay's temporal stabilisation reprojects with the motion vectors.
                     motion: dlss_any
                         || (will_run_denoiser && rig.denoiser_is_temporal)
-                        || need_sdg_aovs
+                        || active_burst.is_some()
+                        || need_exv_motion
                         || (settings.overlay.enabled && settings.overlay.temporal),
                     // The overlay depth test reads the primary-hit depth.
-                    depth: dlss_any || need_sdg_aovs || settings.overlay.enabled,
+                    depth: dlss_any
+                        || active_burst.is_some()
+                        || need_exv_depth
+                        || settings.overlay.enabled,
                     rr_albedo: rr_export,
                     denoised: will_run_denoiser || will_run_bloom,
                     prev_denoised: will_run_denoiser && rig.denoiser_is_temporal,
-                    sdg_ids: need_sdg_aovs,
+                    sdg_ids: need_sdg_ids,
                     wire: wireframe,
                 };
                 if !rig.lazy_alloc_failed
@@ -8659,7 +8795,7 @@ pub fn spawn_render_thread(
                     fast_preview_reduced = true;
                 }
 
-                let (out_semantic_u32_ptr, out_instance_u32_ptr) = if need_sdg_aovs {
+                let (out_semantic_u32_ptr, out_instance_u32_ptr) = if need_sdg_ids {
                     // Allocated by `ensure_lazy_aovs`; a missing buffer makes SDG burst / EXV
                     // readback fail with a message instead of writing empty IDs.
                     (
@@ -8993,16 +9129,20 @@ pub fn spawn_render_thread(
                 }
 
                 let mut final_f32_ptr = rig.color_f32.cu_deviceptr();
-                // Bloom runs in place: only a frame that really wrote `denoised_f32` may hand it
-                // over directly, otherwise bloom must copy first so it never edits the
-                // accumulation buffer `color_f32`.
+                // Bloom runs in place on `denoised_f32`. When the OptiX denoiser runs solely for
+                // `.exv` Beauty capture while bloom is also active on the viewport (`Off` /
+                // `DLSS SR`), defer the EXV denoise until after tonemap so bloom never overwrites
+                // the denoised `.exv` buffer and the viewport display stays untouched.
+                let defer_exv_denoise_after_tonemap = will_run_exv_only_denoiser && will_run_bloom;
                 let mut denoiser_ran = false;
-                if will_run_denoiser {
+                if will_run_denoiser && !defer_exv_denoise_after_tonemap {
                     let _nvtx =
                         crate::nvtx::NvtxRange::new(c"OptiX Denoise", crate::nvtx::COLOR_DENOISE);
                     match run_denoiser(&mut rig, cur_w, cur_h) {
                         Ok(Some(ptr)) => {
-                            final_f32_ptr = ptr;
+                            if will_run_display_denoiser {
+                                final_f32_ptr = ptr;
+                            }
                             denoiser_ran = true;
                         }
                         Ok(None) => {}
@@ -9024,7 +9164,7 @@ pub fn spawn_render_thread(
                     let _nvtx =
                         crate::nvtx::NvtxRange::new(c"cuFFT Bloom", crate::nvtx::COLOR_BLOOM);
                     if let Ok(ref mut bloom) = rig.bloom {
-                        let bloom_ready = if denoiser_ran {
+                        let bloom_ready = if will_run_display_denoiser && denoiser_ran {
                             true
                         } else if let Some(ref denoised_buf) = rig.denoised_f32 {
                             // SAFETY: `color_f32` and `denoised_buf` have identical byte size on `rig.stream`.
@@ -9192,6 +9332,26 @@ pub fn spawn_render_thread(
                             }
                         }
                     }
+                    if defer_exv_denoise_after_tonemap {
+                        let _nvtx = crate::nvtx::NvtxRange::new(
+                            c"OptiX Denoise (EXV)",
+                            crate::nvtx::COLOR_DENOISE,
+                        );
+                        match run_denoiser(&mut rig, cur_w, cur_h) {
+                            Ok(Some(_)) => {
+                                denoiser_ran = true;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                rig.denoiser = None;
+                                rig.denoiser_failed = true;
+                                rig.temporal_has_prev = false;
+                                bus.emit_render_event(RenderEvent::StatusMessage(format!(
+                                    "OptiX denoiser disabled for EXV: {e}"
+                                )));
+                            }
+                        }
+                    }
                     let overlay_shown = settings.overlay.enabled
                         && (settings.overlay.in_captures || !settings.capture_active);
                     // The display shows the DLSS output (RR owns it, or SR upscales the tonemapped
@@ -9252,6 +9412,7 @@ pub fn spawn_render_thread(
                             wire: wireframe && rig.wire_cls_u32.is_some(),
                             wire_line_px: settings.wire_line_px,
                             flight_path: flight_path_overlay.as_deref(),
+                            frustum_overlay: frustum_overlay.as_deref(),
                         };
                         overlay_history_cut = false;
                         match run_overlay(
@@ -9593,41 +9754,53 @@ pub fn spawn_render_thread(
                         };
                         match slot_res {
                             Ok(Some(mut slot)) => {
-                                let beauty_ptr = select_exv_beauty_ptr(&rig, denoiser_ran);
+                                let routing = session.routing;
+                                let use_denoised_for_exv =
+                                    routing.beauty_source.is_denoised() && denoiser_ran;
+                                session.beauty_denoised =
+                                    use_denoised_for_exv && rig.denoised_f32.is_some();
+                                let beauty_ptr =
+                                    select_exv_beauty_ptr(&rig, use_denoised_for_exv);
                                 let step_res = readback_exv_frame(
                                     &rig,
                                     beauty_ptr,
                                     (cur_w, cur_h),
+                                    routing,
                                     &mut slot.bufs,
                                 )
                                 .and_then(|()| {
-                                    let sdg_cam = CsgGpuHost::build_sdg_camera(
-                                        &active_camera,
-                                        settings.camera_projection,
-                                        cur_w,
-                                        cur_h,
-                                    );
-                                    let (sdg_frame, active_occ, fallback_reason) =
-                                        extract_sdg_frame_for_exv(
-                                            &mut rig,
-                                            sdg_cam,
-                                            rendered_frame_index,
-                                            traffic_time,
-                                            session.occluder,
-                                            &fractal,
-                                        )?;
-                                    if let Some(why) = fallback_reason
-                                        && !session.sdg_fallback_reported
-                                    {
-                                        session.sdg_fallback_reported = true;
-                                        bus.emit_render_event(RenderEvent::StatusMessage(
-                                            format!(
-                                                "EXV SDG metadata: OptiX occluder failed ({why}); using CPU"
-                                            ),
-                                        ));
+                                    if routing.needs_sdg_meta() {
+                                        let sdg_cam = CsgGpuHost::build_sdg_camera(
+                                            &active_camera,
+                                            settings.camera_projection,
+                                            cur_w,
+                                            cur_h,
+                                        );
+                                        let (sdg_frame, active_occ, fallback_reason) =
+                                            extract_sdg_frame_for_exv(
+                                                &mut rig,
+                                                sdg_cam,
+                                                rendered_frame_index,
+                                                traffic_time,
+                                                session.occluder,
+                                                &fractal,
+                                            )?;
+                                        if let Some(why) = fallback_reason
+                                            && !session.sdg_fallback_reported
+                                        {
+                                            session.sdg_fallback_reported = true;
+                                            bus.emit_render_event(RenderEvent::StatusMessage(
+                                                format!(
+                                                    "EXV SDG metadata: OptiX occluder failed ({why}); using CPU"
+                                                ),
+                                            ));
+                                        }
+                                        slot.bufs.sdg_frame = Some(sdg_frame);
+                                        slot.bufs.sdg_occluder = active_occ;
+                                    } else {
+                                        slot.bufs.sdg_frame = None;
+                                        slot.bufs.sdg_occluder = None;
                                     }
-                                    slot.bufs.sdg_frame = Some(sdg_frame);
-                                    slot.bufs.sdg_occluder = active_occ;
                                     if let Some(ref mut hv) = session.hybrid_video {
                                         let now_exv = Instant::now();
                                         let frame_dur = if in_shutter_mode {
@@ -9757,6 +9930,68 @@ mod tests {
 
         s.display_mode = crate::wireframe::DisplayMode::Wireframe;
         assert!(!will_run_optix_denoiser(&s, false));
+    }
+
+    #[test]
+    fn should_run_optix_denoiser_for_frame_covers_interactive_and_exv_modes() {
+        use crate::exv_export::ExvBeautySource;
+
+        // Default: `exv_routing.beauty_source = OptixDenoised`, `ai_mode = Off`.
+        let mut s = DemoSettings::default();
+        assert_eq!(s.exv_routing.beauty_source, ExvBeautySource::OptixDenoised);
+
+        // 1. Viewport AI = Off
+        s.set_ai_mode(AiMode::Off);
+        assert!(!should_run_optix_denoiser_for_frame(&s, false, false));
+        assert!(should_run_optix_denoiser_for_frame(&s, false, true));
+        s.exv_routing.beauty_source = ExvBeautySource::RawLinear;
+        assert!(!should_run_optix_denoiser_for_frame(&s, false, true));
+        s.exv_routing.beauty_source = ExvBeautySource::OptixDenoised;
+
+        // 2. Viewport AI = OptiX
+        s.set_ai_mode(AiMode::Optix);
+        assert!(should_run_optix_denoiser_for_frame(&s, false, false));
+        assert!(should_run_optix_denoiser_for_frame(&s, false, true));
+        // Even with `RawLinear`, viewport OptiX still runs for display (EXV reads `color_f32`).
+        s.exv_routing.beauty_source = ExvBeautySource::RawLinear;
+        assert!(should_run_optix_denoiser_for_frame(&s, false, true));
+        s.exv_routing.beauty_source = ExvBeautySource::OptixDenoised;
+
+        // 3. Viewport AI = DLSS SR
+        s.set_ai_mode(AiMode::DlssSr);
+        assert!(
+            !should_run_optix_denoiser_for_frame(&s, false, false),
+            "no extra denoiser work when not recording EXV under DLSS SR"
+        );
+        assert!(
+            should_run_optix_denoiser_for_frame(&s, false, true),
+            "EXV recording must denoise Beauty under DLSS SR when OptixDenoised"
+        );
+        s.exv_routing.beauty_source = ExvBeautySource::RawLinear;
+        assert!(!should_run_optix_denoiser_for_frame(&s, false, true));
+        s.exv_routing.beauty_source = ExvBeautySource::OptixDenoised;
+
+        // 4. Viewport AI = DLSS RR (both flag and active RR buffer ptrs)
+        s.set_ai_mode(AiMode::DlssRr);
+        assert!(
+            !should_run_optix_denoiser_for_frame(&s, true, false),
+            "no extra denoiser work when not recording EXV under DLSS RR"
+        );
+        assert!(
+            should_run_optix_denoiser_for_frame(&s, true, true),
+            "EXV recording must run OptiX AI denoiser for Beauty under DLSS RR"
+        );
+        assert!(should_run_optix_denoiser_for_frame(&s, false, true));
+        s.exv_routing.beauty_source = ExvBeautySource::RawLinear;
+        assert!(!should_run_optix_denoiser_for_frame(&s, true, true));
+        s.exv_routing.beauty_source = ExvBeautySource::OptixDenoised;
+
+        // 5. Non-Beauty AOVs and Wireframe never run OptiX denoiser even during EXV recording.
+        s.aov_mode = 1;
+        assert!(!should_run_optix_denoiser_for_frame(&s, true, true));
+        s.aov_mode = 0;
+        s.display_mode = crate::wireframe::DisplayMode::Wireframe;
+        assert!(!should_run_optix_denoiser_for_frame(&s, true, true));
     }
 
     #[test]

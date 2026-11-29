@@ -30,7 +30,7 @@ use csg_scene::{CameraMount, ProbeBackendKind, ViewScore};
 use serde::{Deserialize, Serialize};
 
 use crate::csg_scene_host::SceneLoadedMetadata;
-use crate::exv_export::ExvProfile;
+use crate::exv_export::{ExvProfile, ExvRouting};
 use crate::renderer::{CameraFrame, DemoSettings, DlssRrBufferPtrs, FrameReady, OverlayOutPtrs};
 use crate::sdg_export::{ActiveCrowdBackend, ActiveTrafficBackend, SdgOccluderBackend};
 
@@ -631,6 +631,10 @@ pub struct ExvRecordTelemetry {
     pub encoded_frames: u64,
     /// Total compressed bytes written to disk so far.
     pub bytes_written: u64,
+    /// `true` when linear Beauty (`R/G/B/A`) in the active `.exv` stream is denoised by the
+    /// OptiX AI Denoiser; `false` when raw path-traced `color_f32` is written (`RawLinear` selected
+    /// in EXV Media Router, non-beauty AOV/Wireframe active, or OptiX denoiser unavailable).
+    pub beauty_denoised: bool,
 }
 
 /// Window length for the moving-average build ETA estimator (`SMA-10`).
@@ -1033,6 +1037,7 @@ pub enum RenderControl {
     StartExvRecord {
         path: PathBuf,
         profile: ExvProfile,
+        routing: ExvRouting,
         fps: u32,
         occluder: SdgOccluderBackend,
     },
@@ -1175,6 +1180,9 @@ pub struct RenderStateSnapshot {
     /// Cached sampled flight path overlay data (`None` when the `FlightPath` overlay is off or no
     /// track is active), shared via `Arc` so 60 Hz UI snapshot publishes never resample or allocate.
     pub flight_path_overlay: Option<Arc<crate::overlay::FlightPathOverlayData>>,
+    /// Cached scene viewpoint and Flight Lab keyframe camera frustums (`None` when
+    /// `OverlayKind::Frustum` is off or no cameras exist), shared via `Arc` for zero 60 Hz churn.
+    pub frustum_overlay: Option<Arc<crate::overlay::FrustumOverlayData>>,
     /// True while the user is actively dragging the Hero Fractal with the 3D gizmo so `auto_rotate`
     /// pauses cleanly without fighting the manipulator.
     pub pause_fractal_spin: bool,
@@ -1375,6 +1383,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         };
         let bus = AppBus::new(initial);
@@ -1394,6 +1403,7 @@ mod tests {
                 possess_auto_level: true,
                 possess_zoom_offset: 0.0,
                 flight_path_overlay: None,
+            frustum_overlay: None,
                 pause_fractal_spin: false,
             });
         }
@@ -1418,6 +1428,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         };
         let bus = AppBus::new(initial);
@@ -1503,6 +1514,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         });
         let mut scratch = Vec::with_capacity(4);
@@ -1616,6 +1628,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         });
         assert!(bus.load_build_progress().is_none());
@@ -1873,6 +1886,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         });
         let mut scratch = Vec::with_capacity(4);
@@ -1910,6 +1924,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         });
         bus.emit_ui(UiCommand::ClearSceneCache);
@@ -1983,6 +1998,7 @@ mod tests {
             possess_auto_level: true,
             possess_zoom_offset: 0.0,
             flight_path_overlay: None,
+            frustum_overlay: None,
             pause_fractal_spin: false,
         });
         let path = PathBuf::from("renders/test_clip.exv");
@@ -1991,11 +2007,13 @@ mod tests {
             submitted_frames: 12,
             encoded_frames: 10,
             bytes_written: 1_048_576,
+            beauty_denoised: true,
         };
         bus.emit_ui(UiCommand::ToggleRecordExv);
         bus.send_render(RenderControl::StartExvRecord {
             path: path.clone(),
             profile: ExvProfile::Hybrid,
+            routing: ExvRouting::default(),
             fps: 60,
             occluder: SdgOccluderBackend::Auto,
         });
@@ -2014,9 +2032,10 @@ mod tests {
             Some(RenderControl::StartExvRecord {
                 path: p,
                 profile: ExvProfile::Hybrid,
+                routing,
                 fps: 60,
                 occluder: SdgOccluderBackend::Auto,
-            }) if p == &path
+            }) if p == &path && *routing == ExvRouting::default()
         ));
         assert!(matches!(
             downcast_event::<RenderControl>(&scratch[1]),

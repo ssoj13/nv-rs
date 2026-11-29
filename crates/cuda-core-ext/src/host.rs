@@ -14,11 +14,15 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// A slice page-locked for as long as this value lives.
+///
+/// Call [`Self::unregister`] to receive driver errors directly; [`Drop`] records any teardown
+/// failure on the owning [`Context`] instead of panicking.
 pub struct HostRegistration<'a, T> {
     ptr: *mut T,
     len: usize,
     device_ptr: Option<sys::CUdeviceptr>,
     ctx: Arc<Context>,
+    registered: bool,
     _borrow: PhantomData<&'a mut [T]>,
 }
 
@@ -40,13 +44,14 @@ impl<'a, T: DeviceCopy> HostRegistration<'a, T> {
             flags |= sys::CU_MEMHOSTREGISTER_DEVICEMAP;
         }
         // SAFETY: `data` is a live, exclusively borrowed host range of `bytes` bytes; it stays
-        // borrowed (so neither freed nor moved) until `Drop` unregisters it.
+        // borrowed (so neither freed nor moved) until `unregister` or `Drop` unregisters it.
         unsafe { sys::cuMemHostRegister_v2(data.as_mut_ptr().cast(), bytes, flags) }.result()?;
         let mut reg = Self {
             ptr: data.as_mut_ptr(),
             len: data.len(),
             device_ptr: None,
             ctx: ctx.clone(),
+            registered: true,
             _borrow: PhantomData,
         };
         if map_to_device {
@@ -74,10 +79,27 @@ impl<'a, T: DeviceCopy> HostRegistration<'a, T> {
         // SAFETY: as above, and `&mut self` makes this access exclusive.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
+
+    /// Unregisters the page-locked slice (`cuMemHostUnregister`), returning any driver error.
+    ///
+    /// Equivalent to dropping the registration, except that a driver failure (including a failed
+    /// context bind) is returned directly instead of being recorded on the owning [`Context`].
+    /// Any device work reading or writing the registered memory must have completed first.
+    pub fn unregister(mut self) -> Result<(), DriverError> {
+        self.registered = false;
+        self.ctx.bind_to_thread()?;
+        // SAFETY: the range was registered by `new` and has not been unregistered yet; device work
+        // touching it must have completed (the caller's stream contract).
+        unsafe { sys::cuMemHostUnregister(self.ptr.cast()) }.result()
+    }
 }
 
 impl<T> Drop for HostRegistration<'_, T> {
     fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        self.registered = false;
         let ptr = self.ptr;
         // SAFETY: the range was registered by `new`; device work touching it must have completed
         // (the caller's stream contract, as for any host memory handed to CUDA).
@@ -89,8 +111,10 @@ impl<T> Drop for HostRegistration<'_, T> {
 
 /// Managed (unified) memory holding `len` values of `T`, accessible from host and device.
 ///
-/// On Windows the host must not touch it while device work using it is in flight (no concurrent
-/// managed access); synchronize the stream first.
+/// On platforms without concurrent managed access (including Windows WDDM, where
+/// `CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS == 0`), the host must not touch managed memory
+/// while any device work on the owning context is in flight; synchronize the context before
+/// calling [`Self::as_slice`] or [`Self::as_mut_slice`].
 pub struct ManagedBuffer<T: DeviceCopy> {
     ptr: sys::CUdeviceptr,
     len: usize,
@@ -100,11 +124,16 @@ pub struct ManagedBuffer<T: DeviceCopy> {
 
 // SAFETY: the memory is owned exclusively by this value; sending it moves ownership.
 unsafe impl<T: DeviceCopy + Send> Send for ManagedBuffer<T> {}
-// SAFETY: shared access only exposes `&[T]`.
+// SAFETY: shared access only exposes metadata, the raw device address, and `unsafe fn as_slice`.
 unsafe impl<T: DeviceCopy + Sync> Sync for ManagedBuffer<T> {}
 
 impl<T: DeviceCopy> ManagedBuffer<T> {
-    /// Allocates `len` zeroed values.
+    /// Allocates `len` zeroed values using `cuMemAllocManaged` and `cuMemsetD8_v2`.
+    ///
+    /// Zeroing runs through the CUDA driver rather than a host write, so allocating on Windows
+    /// while kernels are running on other (non-blocking) streams does not trigger a managed-memory
+    /// host page fault. The legacy default stream is synchronized before returning so the zeroing
+    /// is complete.
     pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self, DriverError> {
         let bytes = len
             .checked_mul(size_of::<T>())
@@ -118,14 +147,21 @@ impl<T: DeviceCopy> ManagedBuffer<T> {
         let flags = sys::CUmemAttach_flags_enum_CU_MEM_ATTACH_GLOBAL;
         // SAFETY: valid out-pointer and size; globally attached so every stream may use it.
         unsafe { sys::cuMemAllocManaged(&mut ptr, bytes, flags) }.result()?;
-        // SAFETY: freshly allocated managed memory of `bytes` bytes, idle and host-accessible.
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, bytes) };
-        Ok(Self {
+        let buf = Self {
             ptr,
             len,
             ctx: ctx.clone(),
             _marker: PhantomData,
-        })
+        };
+        // SAFETY: `buf.ptr` is a freshly allocated managed buffer of `bytes` bytes on the bound
+        // context. Using `cuMemsetD8_v2` avoids touching managed memory from the host on Windows
+        // (`concurrentManagedAccess == 0`). If this fails, `buf`'s `Drop` frees the allocation.
+        unsafe { sys::cuMemsetD8_v2(buf.ptr, 0, bytes) }.result()?;
+        // SAFETY: null stream is the legacy default stream on the bound context; synchronizing it
+        // ensures `cuMemsetD8_v2` has finished before returning without stalling non-blocking
+        // streams or touching host memory.
+        unsafe { sys::cuStreamSynchronize(std::ptr::null_mut()) }.result()?;
+        Ok(buf)
     }
 
     /// The device address (also the host address: managed memory is unified).
@@ -143,14 +179,32 @@ impl<T: DeviceCopy> ManagedBuffer<T> {
         self.len == 0
     }
 
-    /// The values, from the host (the caller ensures no device work on it is in flight).
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: unified memory of `len` initialised (zeroed, then written) values of `T: DeviceCopy`.
+    /// The values, from the host.
+    ///
+    /// # Safety
+    ///
+    /// - No device work writing to this buffer may run for the lifetime of the returned slice.
+    /// - On platforms without concurrent managed access (including Windows WDDM, where
+    ///   `CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS == 0`), **no** device work on the owning
+    ///   CUDA context may be in flight for the lifetime of the returned slice (synchronize the
+    ///   context first), or reading the slice causes a host access violation.
+    pub unsafe fn as_slice(&self) -> &[T] {
+        // SAFETY: unified memory of `len` initialised (zeroed, then written) values of
+        // `T: DeviceCopy`; caller guarantees no conflicting device work is in flight.
         unsafe { std::slice::from_raw_parts(self.ptr as *const T, self.len) }
     }
 
     /// The values, mutably, from the host.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    ///
+    /// # Safety
+    ///
+    /// - No device work reading or writing this buffer may run for the lifetime of the returned
+    ///   slice.
+    /// - On platforms without concurrent managed access (including Windows WDDM, where
+    ///   `CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS == 0`), **no** device work on the owning
+    ///   CUDA context may be in flight for the lifetime of the returned slice (synchronize the
+    ///   context first), or accessing the slice causes a host access violation.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: as above, exclusive through `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut T, self.len) }
     }

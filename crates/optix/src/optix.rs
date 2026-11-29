@@ -2,16 +2,24 @@
 //!
 //! **What.**
 //! - [`context`] — [`DeviceContext`]: OptiX on one CUDA context, with an optional log sink.
-//! - [`accel`] — [`Accel`]: geometry (triangle meshes) and instance acceleration structures,
-//!   with compaction, a byte budget, refit in place and a caller-owned reusable [`Scratch`]. An
-//!   instance structure keeps the structures it references alive.
-//! - [`denoise`] — [`Denoiser`]: the AI denoiser (HDR / AOV models, albedo and normal guides)
-//!   for RGBA `f32` images.
+//! - [`accel`] — [`Accel`]: geometry (triangles, curves, spheres, custom AABB primitives) and
+//!   instance acceleration structures, with compaction, a byte budget, refit in place, persistent
+//!   [`InstanceBuffer`] uploads, and a caller-owned reusable [`Scratch`]. An instance structure
+//!   keeps the structures it references alive.
+//! - [`cluster`] — [`ClusterAccel`]: OptiX 9 cluster acceleration structures (CLAS / cluster
+//!   templates and builds).
+//! - [`coop_vec`] — cooperative vector matrix layout queries and conversions.
+//! - [`denoise`] — [`Denoiser`]: the AI denoiser (LDR / HDR / AOV / temporal / upscale models,
+//!   albedo and normal guides, tiled and untiled execution) across [`PixelFormat`] layouts.
+//! - [`micromap`] — [`OpacityMicromapArray`] and barycentric helpers.
 //! - [`module`] — [`Module`] from PTX or OptiX-IR, [`ProgramGroup`]s (raygen, miss, hit group,
 //!   callables), [`PipelineOptions`] / [`ModuleOptions`].
 //! - [`pipeline`] — [`Pipeline`] and [`Pipeline::launch`] with typed launch parameters.
 //! - [`sbt`] — [`SbtRecord<T>`] (32-byte header + user data, 16-byte aligned) and
 //!   [`ShaderBindingTable`], which owns the device copies of its records.
+//! - [`stack`] — [`PipelineStack`] and stack-size calculators.
+//! - [`task`] — [`PendingModule`] and parallel [`Task`] compilation.
+//! - [`xform`] — [`xform::Transform`] static and motion (matrix / SRT) traversables.
 //!
 //! **Conventions.** Every handle owns its OptiX object, holds an `Arc` of what it depends on
 //! (a pipeline holds its program groups, a program group its modules, everything the
@@ -19,17 +27,21 @@
 //! `OptixResult` in `cuda_core_ext::teardown` (`Library::Optix`), while CUDA driver failures in a
 //! drop (bind, sync, free) are recorded on the CUDA context, as in `cuda-core`. Contexts and
 //! streams are compared by value (`cuda_core_ext::same_context` / `same_stream`). Work is
-//! stream-ordered. Build outputs, scratch, instance and argument arrays,
-//! compaction and relocation buffers and denoiser state are stream-ordered allocations on the
-//! stream of the call that creates them, freed with `cuMemFreeAsync` on that stream: ordered
-//! after the work queued there, not after work on other streams (the `unsafe` contracts make
-//! that the caller's job). SBT records ([`ShaderBindingTable`]) and transforms
-//! ([`xform::Transform`]) are synchronous allocations (`cuMemAlloc` + a synchronized copy).
-//! Streams are identified by their `CUstream` and CUDA context. Errors are [`Error`], carrying
-//! the OptiX log when the call produced one.
+//! stream-ordered.
 //!
-//! **Device code** is written in Rust with cuda-oxide; nv-rs spike S1b traces from a Rust
-//! raygen. **Used by** render-rs and the nv-rs OptiX tests.
+//! **Allocations.** Build outputs, scratch, instance and argument arrays, compaction size words
+//! and compacted outputs, relocation buffers, micromap arrays, cluster buffers, and denoiser
+//! state/scratch/guide buffers are stream-ordered device allocations (`uninitialized_async` on
+//! the stream of the call that creates them, freed with `cuMemFreeAsync` on that stream: ordered
+//! after work queued there, not after work on other streams — the `unsafe` contracts make
+//! cross-stream ordering the caller's job). By contrast, SBT records ([`ShaderBindingTable`]) and
+//! transforms ([`xform::Transform`]) use synchronous allocations (`DeviceBuffer::from_host`:
+//! `cuMemAlloc` + synchronized copy, freed synchronously), and [`InstanceBuffer`] holds a
+//! page-locked host staging buffer (`cuMemAllocHost_v2`) synchronized via a `CUevent`. Errors are
+//! [`Error`], carrying the OptiX log when the call produced one.
+//!
+//! **Device code** is written in Rust with cuda-oxide (`device/optix-device`). **Used by**
+//! `nv-demo`, `render-rs`, and the `optix` / `device` tests.
 #![cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 
 pub mod accel;

@@ -1301,9 +1301,8 @@ impl FlightPlayer {
         Ok(())
     }
 
-    /// Installs a Flight Lab preview track into the queue (reusing any existing `LabPreview` slot)
-    /// and starts playing it immediately.
-    pub fn preview_lab_track(&mut self, title: String, track: Track, plan: Option<RailPlan>) {
+    /// Inserts or replaces the `LabPreview` slot in [`Self::queue`] and returns its slot index.
+    fn install_lab_slot(&mut self, title: String, track: Track, plan: Option<RailPlan>) -> usize {
         let h = track.canonical_hash();
         let slot = PlaylistSlot {
             title,
@@ -1331,7 +1330,21 @@ impl FlightPlayer {
             self.queue.len() - 1
         };
         self.invalidate_cached_rig();
-        self.select_entry(idx, true);
+        idx
+    }
+
+    /// Installs a Flight Lab preview track into the queue (reusing any existing `LabPreview` slot)
+    /// and selects it on the Deck at `0.0 s` without starting playback.
+    pub fn stage_lab_track(&mut self, title: String, track: Track, plan: Option<RailPlan>) {
+        let idx = self.install_lab_slot(title, track, plan);
+        let _ = self.select_entry(idx, false);
+    }
+
+    /// Installs a Flight Lab preview track into the queue (reusing any existing `LabPreview` slot)
+    /// and starts playing it immediately.
+    pub fn preview_lab_track(&mut self, title: String, track: Track, plan: Option<RailPlan>) {
+        let idx = self.install_lab_slot(title, track, plan);
+        let _ = self.select_entry(idx, true);
     }
 
     /// Computes the effective transition from `from_idx` to `to_idx`, forcing

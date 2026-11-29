@@ -3,12 +3,17 @@
 //! **What.** `cargo xtask py-stubs generate` parses `python/nv-py/src/lib.rs`, every registered
 //! `python/nv-py/src/<mod>.rs` module (via `syn`), and `python/nv-py/python/nv_rs/__init__.py`,
 //! then deterministically renders:
-//! - `python/nv-py/python/nv_rs/__init__.pyi` — PEP 561 type stub for the `nv_rs` package;
+//! - `python/nv-py/python/nv_rs/__init__.pyi` — PEP 561 package root stub re-exporting each
+//!   submodule (`from . import <submod> as <submod>`) plus top-level attributes and helpers;
+//! - `python/nv-py/python/nv_rs/<submod>.pyi` — real PEP 561 submodule stub for every registered
+//!   submodule so both `import nv_rs; nv_rs.core.DeviceBuffer` and `from nv_rs.core import
+//!   DeviceBuffer` type-check cleanly;
 //! - `docs/src/content/docs/python/04-modules-reference.md` — Starlight API reference page.
 //!
-//! `cargo xtask py-stubs check` builds the exact same outputs in memory and fails if either file
-//! on disk is missing or out of date, or if `python/nv-py/python/nv_rs/__init__.py` (`from ._nv_rs`
-//! imports and `__all__`) has drifted from the Rust module registrations.
+//! `cargo xtask py-stubs check` builds the exact same outputs in memory and fails if any stub or
+//! docs file on disk is missing, stale, or extraneous, or if
+//! `python/nv-py/python/nv_rs/__init__.py` (`from ._nv_rs` imports and `__all__`) has drifted
+//! from the Rust module registrations.
 //!
 //! **Why.** Hand-maintained `.pyi` and Markdown tables inevitably drift from PyO3 `#[pyclass]`,
 //! `#[pymethods]`, and `#[pyfunction]` signatures (wrong parameter names, missing `@staticmethod`,
@@ -27,7 +32,7 @@ use std::path::Path;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
-const PYI_REL_PATH: &str = "python/nv-py/python/nv_rs/__init__.pyi";
+const PYI_DIR_REL_PATH: &str = "python/nv-py/python/nv_rs";
 const DOCS_REL_PATH: &str = "docs/src/content/docs/python/04-modules-reference.md";
 
 /// Thematic section layout for `04-modules-reference.md`.
@@ -50,41 +55,53 @@ const DOC_SECTIONS: &[(&str, &[&str])] = &[
     ("Platform-Specific", &["nccl", "cufile", "nvapi"]),
 ];
 
-/// Generates `python/nv-py/python/nv_rs/__init__.pyi` and
+/// Generates `python/nv-py/python/nv_rs/__init__.pyi`, every submodule
+/// `python/nv-py/python/nv_rs/<submod>.pyi`, and
 /// `docs/src/content/docs/python/04-modules-reference.md` from the `nv-py` sources under `root`.
 pub fn generate(root: &Path) -> Result<String, String> {
     let model = build_api_model(root)?;
-    let pyi_text = render_pyi(&model);
+    let pyi_files = render_pyi_files(&model);
     let docs_text = render_docs_md(&model);
 
-    let pyi_path = root.join(PYI_REL_PATH);
+    let pyi_dir = root.join(PYI_DIR_REL_PATH);
     let docs_path = root.join(DOCS_REL_PATH);
 
-    write_file_utf8(&pyi_path, &pyi_text)?;
+    for (filename, content) in &pyi_files {
+        write_file_utf8(&pyi_dir.join(filename), content)?;
+    }
+    for extra in find_extra_pyi_files(&pyi_dir, &pyi_files)? {
+        let extra_path = pyi_dir.join(&extra);
+        std::fs::remove_file(&extra_path).map_err(|e| format!("{}: {e}", extra_path.display()))?;
+    }
     write_file_utf8(&docs_path, &docs_text)?;
 
     Ok(format!(
-        "generated {} ({} submodules) and {}",
-        pyi_path.display(),
+        "generated {} ({} stub files, {} submodules) and {}",
+        pyi_dir.display(),
+        pyi_files.len(),
         model.submodules.len(),
         docs_path.display()
     ))
 }
 
-/// Verifies that `__init__.py`, `__init__.pyi`, and `04-modules-reference.md` under `root` match
-/// the `nv-py` Rust AST without modifying any files on disk.
+/// Verifies that `__init__.py`, `__init__.pyi`, every `<submod>.pyi`, and `04-modules-reference.md`
+/// under `root` match the `nv-py` Rust AST without modifying any files on disk.
 pub fn check(root: &Path) -> Result<String, String> {
     let model = build_api_model(root)?;
-    let expected_pyi = render_pyi(&model);
+    let expected_pyi = render_pyi_files(&model);
     let expected_docs = render_docs_md(&model);
 
+    let pyi_dir = root.join(PYI_DIR_REL_PATH);
     let mut problems = Vec::new();
-    check_file_matches(
-        &root.join(PYI_REL_PATH),
-        PYI_REL_PATH,
-        &expected_pyi,
-        &mut problems,
-    );
+    for (filename, expected) in &expected_pyi {
+        let label = format!("{PYI_DIR_REL_PATH}/{filename}");
+        check_file_matches(&pyi_dir.join(filename), &label, expected, &mut problems);
+    }
+    for extra in find_extra_pyi_files(&pyi_dir, &expected_pyi)? {
+        problems.push(format!(
+            "{PYI_DIR_REL_PATH}/{extra} is unexpected: run `cargo xtask py-stubs generate`"
+        ));
+    }
     check_file_matches(
         &root.join(DOCS_REL_PATH),
         DOCS_REL_PATH,
@@ -94,12 +111,38 @@ pub fn check(root: &Path) -> Result<String, String> {
 
     if problems.is_empty() {
         Ok(format!(
-            "py-stubs check: ok ({} submodules verified)",
-            model.submodules.len()
+            "py-stubs check: ok ({} submodules, {} stub files verified)",
+            model.submodules.len(),
+            expected_pyi.len()
         ))
     } else {
         Err(format!("py-stubs check failed:\n{}", problems.join("\n")))
     }
+}
+
+fn find_extra_pyi_files(
+    pyi_dir: &Path,
+    expected: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    if !pyi_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut extras = Vec::new();
+    let entries =
+        std::fs::read_dir(pyi_dir).map_err(|e| format!("{}: {e}", pyi_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", pyi_dir.display()))?;
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("pyi")
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && !expected.contains_key(name)
+        {
+            extras.push(name.to_owned());
+        }
+    }
+    extras.sort();
+    Ok(extras)
 }
 
 fn check_file_matches(path: &Path, label: &str, expected: &str, problems: &mut Vec<String>) {
@@ -1959,102 +2002,158 @@ fn extract_angle_type_args(args: &syn::PathArguments) -> Vec<&syn::Type> {
 }
 
 // ============================================================================
-// Rendering `.pyi` Stub (`python/nv-py/python/nv_rs/__init__.pyi`)
+// Rendering `.pyi` Stubs (`python/nv-py/python/nv_rs/__init__.pyi` + `<submod>.pyi`)
 // ============================================================================
 
-fn render_pyi(model: &ApiModel) -> String {
+const PYI_BANNER: &str =
+    "# Generated by `cargo xtask py-stubs generate`. Do not edit by hand.\n\n";
+
+fn render_pyi_files(model: &ApiModel) -> BTreeMap<String, String> {
     let all_submods: BTreeSet<String> = model.submodules.iter().map(|s| s.name.clone()).collect();
-    let mut defined_submods: BTreeSet<String> = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    files.insert(
+        "__init__.pyi".to_owned(),
+        render_init_pyi(model, &all_submods),
+    );
+    for sub in &model.submodules {
+        files.insert(
+            format!("{}.pyi", sub.name),
+            render_submod_pyi(sub, &all_submods),
+        );
+    }
+    files
+}
+
+fn render_init_pyi(model: &ApiModel, all_submods: &BTreeSet<String>) -> String {
     let mut body = String::new();
 
     for (attr, ty) in &model.top_attrs {
         body.push_str(&format!("{attr}: {ty}\n"));
     }
-    if !model.top_attrs.is_empty() {
+    if !model.top_attrs.is_empty() && !model.top_py_fns.is_empty() {
         body.push('\n');
     }
-
-    for sub in &model.submodules {
-        body.push_str(&format!("class {}:\n", sub.name));
-        let is_empty = sub.constants.is_empty()
-            && sub.exceptions.is_empty()
-            && sub.classes.is_empty()
-            && sub.functions.is_empty();
-        if is_empty {
-            body.push_str("    ...\n\n");
-            defined_submods.insert(sub.name.clone());
-            continue;
-        }
-
-        for (cname, cty) in &sub.constants {
-            let q = quote_pyi_type(cty, &all_submods, &defined_submods);
-            body.push_str(&format!("    {cname}: {q}\n"));
-        }
-        if !sub.constants.is_empty()
-            && (!sub.exceptions.is_empty() || !sub.classes.is_empty() || !sub.functions.is_empty())
-        {
-            body.push('\n');
-        }
-
-        for exc in &sub.exceptions {
-            body.push_str(&format!("    class {}({}): ...\n", exc.name, exc.base));
-        }
-        if !sub.exceptions.is_empty() && (!sub.classes.is_empty() || !sub.functions.is_empty()) {
-            body.push('\n');
-        }
-
-        for (cls_idx, cls) in sub.classes.iter().enumerate() {
-            if cls.methods.is_empty() {
-                body.push_str(&format!("    class {}: ...\n", cls.py_name));
-            } else {
-                body.push_str(&format!("    class {}:\n", cls.py_name));
-                for m in &cls.methods {
-                    render_pyi_method(&mut body, m, &all_submods, &defined_submods);
-                }
-            }
-            if cls_idx + 1 < sub.classes.len() || !sub.functions.is_empty() {
-                body.push('\n');
-            }
-        }
-
-        for func in &sub.functions {
-            body.push_str("    @staticmethod\n");
-            let params_str = match &func.raw_params {
-                Some(raw) => raw.clone(),
-                None => format_params_pyi(&func.params, &all_submods, &defined_submods),
-            };
-            let ret_str = quote_pyi_type(&func.ret_ty, &all_submods, &defined_submods);
-            body.push_str(&format!(
-                "    def {}({params_str}) -> {ret_str}: ...\n",
-                func.py_name
-            ));
-        }
-
-        body.push('\n');
-        defined_submods.insert(sub.name.clone());
-    }
-
     for pf in &model.top_py_fns {
-        let ret_str = quote_pyi_type(&pf.ret_ty, &all_submods, &defined_submods);
         body.push_str(&format!(
-            "def {}({}) -> {ret_str}: ...\n",
-            pf.name, pf.params_raw
+            "def {}({}) -> {}: ...\n",
+            pf.name, pf.params_raw, pf.ret_ty
         ));
     }
 
-    // Prepend deterministic minimal imports required by `body`.
-    let mut header =
-        String::from("# Generated by `cargo xtask py-stubs generate`. Do not edit by hand.\n\n");
+    let mut header = String::from(PYI_BANNER);
+    let has_stdlib = append_stdlib_imports(&mut header, &body);
+    if !all_submods.is_empty() {
+        if has_stdlib {
+            header.push('\n');
+        }
+        if all_submods.len() == 1
+            && let Some(only) = all_submods.iter().next()
+        {
+            header.push_str(&format!("from . import {only} as {only}\n"));
+        } else {
+            header.push_str("from . import (\n");
+            for name in all_submods {
+                header.push_str(&format!("    {name} as {name},\n"));
+            }
+            header.push_str(")\n");
+        }
+    }
+
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        header
+    } else {
+        if has_stdlib || !all_submods.is_empty() {
+            header.push('\n');
+        }
+        header.push_str(trimmed);
+        header.push('\n');
+        header
+    }
+}
+
+fn render_submod_pyi(sub: &SubmoduleSpec, all_submods: &BTreeSet<String>) -> String {
+    let mut ref_submods: BTreeSet<String> = BTreeSet::new();
+    let mut body = String::new();
+
+    for (cname, cty) in &sub.constants {
+        let ty = format_submod_type(cty, &sub.name, all_submods, &mut ref_submods);
+        body.push_str(&format!("{cname}: {ty}\n"));
+    }
+    if !sub.constants.is_empty()
+        && (!sub.exceptions.is_empty() || !sub.classes.is_empty() || !sub.functions.is_empty())
+    {
+        body.push('\n');
+    }
+
+    for exc in &sub.exceptions {
+        body.push_str(&format!("class {}({}): ...\n", exc.name, exc.base));
+    }
+    if !sub.exceptions.is_empty() && (!sub.classes.is_empty() || !sub.functions.is_empty()) {
+        body.push('\n');
+    }
+
+    for (cls_idx, cls) in sub.classes.iter().enumerate() {
+        if cls.methods.is_empty() {
+            body.push_str(&format!("class {}: ...\n", cls.py_name));
+        } else {
+            body.push_str(&format!("class {}:\n", cls.py_name));
+            for m in &cls.methods {
+                render_submod_pyi_method(&mut body, m, &sub.name, all_submods, &mut ref_submods);
+            }
+        }
+        if cls_idx + 1 < sub.classes.len() || !sub.functions.is_empty() {
+            body.push('\n');
+        }
+    }
+
+    for func in &sub.functions {
+        let params_str = match &func.raw_params {
+            Some(raw) => format_submod_type(raw, &sub.name, all_submods, &mut ref_submods),
+            None => format_submod_params(&func.params, &sub.name, all_submods, &mut ref_submods),
+        };
+        let ret_str = format_submod_type(&func.ret_ty, &sub.name, all_submods, &mut ref_submods);
+        body.push_str(&format!(
+            "def {}({params_str}) -> {ret_str}: ...\n",
+            func.py_name
+        ));
+    }
+
+    let mut header = String::from(PYI_BANNER);
+    let has_stdlib = append_stdlib_imports(&mut header, &body);
+    if !ref_submods.is_empty() {
+        if has_stdlib {
+            header.push('\n');
+        }
+        for other in &ref_submods {
+            header.push_str(&format!("from . import {other}\n"));
+        }
+    }
+
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        header
+    } else {
+        if has_stdlib || !ref_submods.is_empty() {
+            header.push('\n');
+        }
+        header.push_str(trimmed);
+        header.push('\n');
+        header
+    }
+}
+
+fn append_stdlib_imports(header: &mut String, body: &str) -> bool {
     let mut has_imports = false;
     if body.contains("os.PathLike") {
         header.push_str("import os\n");
         has_imports = true;
     }
     let mut abc_imports = Vec::new();
-    if contains_ident_token(&body, "Mapping") {
+    if contains_ident_token(body, "Mapping") {
         abc_imports.push("Mapping");
     }
-    if contains_ident_token(&body, "Sequence") {
+    if contains_ident_token(body, "Sequence") {
         abc_imports.push("Sequence");
     }
     if !abc_imports.is_empty() {
@@ -2065,10 +2164,10 @@ fn render_pyi(model: &ApiModel) -> String {
         has_imports = true;
     }
     let mut typing_imports = Vec::new();
-    if contains_ident_token(&body, "Any") {
+    if contains_ident_token(body, "Any") {
         typing_imports.push("Any");
     }
-    if contains_ident_token(&body, "Literal") {
+    if contains_ident_token(body, "Literal") {
         typing_imports.push("Literal");
     }
     if !typing_imports.is_empty() {
@@ -2078,143 +2177,149 @@ fn render_pyi(model: &ApiModel) -> String {
         ));
         has_imports = true;
     }
-    if has_imports {
-        header.push('\n');
-    }
-
-    header.push_str(body.trim_end());
-    header.push('\n');
-    header
+    has_imports
 }
 
-fn render_pyi_method(
+fn render_submod_pyi_method(
     out: &mut String,
     m: &MethodSpec,
+    self_submod: &str,
     all_submods: &BTreeSet<String>,
-    defined_submods: &BTreeSet<String>,
+    ref_submods: &mut BTreeSet<String>,
 ) {
-    let ret = quote_pyi_type(&m.ret_ty, all_submods, defined_submods);
+    let ret = format_submod_type(&m.ret_ty, self_submod, all_submods, ref_submods);
     match &m.kind {
         MethodKind::New => {
-            let params = format_self_and_params_pyi(&m.params, all_submods, defined_submods);
-            out.push_str(&format!("        def __init__({params}) -> None: ...\n"));
+            let params =
+                format_submod_self_and_params(&m.params, self_submod, all_submods, ref_submods);
+            out.push_str(&format!("    def __init__({params}) -> None: ...\n"));
         }
         MethodKind::Instance => {
-            let params = format_self_and_params_pyi(&m.params, all_submods, defined_submods);
-            out.push_str(&format!(
-                "        def {}({params}) -> {ret}: ...\n",
-                m.py_name
-            ));
+            let params =
+                format_submod_self_and_params(&m.params, self_submod, all_submods, ref_submods);
+            out.push_str(&format!("    def {}({params}) -> {ret}: ...\n", m.py_name));
         }
         MethodKind::Static => {
-            out.push_str("        @staticmethod\n");
-            let params = format_params_pyi(&m.params, all_submods, defined_submods);
-            out.push_str(&format!(
-                "        def {}({params}) -> {ret}: ...\n",
-                m.py_name
-            ));
+            out.push_str("    @staticmethod\n");
+            let params = format_submod_params(&m.params, self_submod, all_submods, ref_submods);
+            out.push_str(&format!("    def {}({params}) -> {ret}: ...\n", m.py_name));
         }
         MethodKind::Getter(prop) => {
-            out.push_str("        @property\n");
-            out.push_str(&format!("        def {prop}(self) -> {ret}: ...\n"));
+            out.push_str("    @property\n");
+            out.push_str(&format!("    def {prop}(self) -> {ret}: ...\n"));
         }
         MethodKind::Setter(prop) => {
-            out.push_str(&format!("        @{prop}.setter\n"));
-            let params = format_self_and_params_pyi(&m.params, all_submods, defined_submods);
-            out.push_str(&format!("        def {prop}({params}) -> None: ...\n"));
+            out.push_str(&format!("    @{prop}.setter\n"));
+            let params =
+                format_submod_self_and_params(&m.params, self_submod, all_submods, ref_submods);
+            out.push_str(&format!("    def {prop}({params}) -> None: ...\n"));
         }
     }
 }
 
-fn format_self_and_params_pyi(
+fn format_submod_self_and_params(
     params: &[ParamSpec],
+    self_submod: &str,
     all_submods: &BTreeSet<String>,
-    defined_submods: &BTreeSet<String>,
+    ref_submods: &mut BTreeSet<String>,
 ) -> String {
     if params.is_empty() {
         "self".to_owned()
     } else {
         format!(
             "self, {}",
-            format_params_pyi(params, all_submods, defined_submods)
+            format_submod_params(params, self_submod, all_submods, ref_submods)
         )
     }
 }
 
-fn format_params_pyi(
+fn format_submod_params(
     params: &[ParamSpec],
+    self_submod: &str,
     all_submods: &BTreeSet<String>,
-    defined_submods: &BTreeSet<String>,
+    ref_submods: &mut BTreeSet<String>,
 ) -> String {
     params
         .iter()
-        .map(|p| format_one_param(p, Some((all_submods, defined_submods))))
+        .map(|p| {
+            let Some(ref raw_ty) = p.ty else {
+                return p.name.clone();
+            };
+            let ty = format_submod_type(raw_ty, self_submod, all_submods, ref_submods);
+            match &p.default {
+                Some(def) => format!("{}: {ty} = {def}", p.name),
+                None => format!("{}: {ty}", p.name),
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn format_one_param(
-    p: &ParamSpec,
-    quote_ctx: Option<(&BTreeSet<String>, &BTreeSet<String>)>,
-) -> String {
+fn format_one_param(p: &ParamSpec) -> String {
     let Some(ref raw_ty) = p.ty else {
         return p.name.clone();
     };
-    let ty = match quote_ctx {
-        Some((all_submods, defined_submods)) => {
-            quote_pyi_type(raw_ty, all_submods, defined_submods)
-        }
-        None => raw_ty.clone(),
-    };
     match &p.default {
-        Some(def) => format!("{}: {ty} = {def}", p.name),
-        None => format!("{}: {ty}", p.name),
+        Some(def) => format!("{}: {raw_ty} = {def}", p.name),
+        None => format!("{}: {raw_ty}", p.name),
     }
 }
 
-/// Quotes a `.pyi` type annotation as `"..."` when it references a submodule not yet defined
-/// above the current `class <submod>:` block (including self-references inside `class <submod>:`).
-fn quote_pyi_type(
+/// Rewrites type annotations for `<self_submod>.pyi`: strips redundant `<self_submod>.` prefixes
+/// and records any other referenced sibling submodules into `referenced_submods`.
+fn format_submod_type(
     ty: &str,
+    self_submod: &str,
     all_submods: &BTreeSet<String>,
-    defined_submods: &BTreeSet<String>,
+    referenced_submods: &mut BTreeSet<String>,
 ) -> String {
-    if references_unseen_submod(ty, all_submods, defined_submods) {
-        if ty.contains('"') {
-            format!("'{ty}'")
-        } else {
-            format!("\"{ty}\"")
-        }
-    } else {
-        ty.to_owned()
-    }
-}
-
-fn references_unseen_submod(
-    ty: &str,
-    all_submods: &BTreeSet<String>,
-    defined_submods: &BTreeSet<String>,
-) -> bool {
     let bytes = ty.as_bytes();
+    let mut out = String::with_capacity(ty.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&ty[start..i]);
+        } else if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if i < bytes.len() && bytes[i] == b'.' {
-                let ident = &ty[start..i];
-                if all_submods.contains(ident) && !defined_submods.contains(ident) {
-                    return true;
+            let ident = &ty[start..i];
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            if !preceded_by_dot && i < bytes.len() && bytes[i] == b'.' {
+                if ident == self_submod {
+                    i += 1; // skip the `.` as well
+                    continue;
+                }
+                if all_submods.contains(ident) {
+                    referenced_submods.insert(ident.to_owned());
                 }
             }
+            out.push_str(ident);
+        } else if let Some(ch) = ty[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            i += 1;
+            break;
         }
     }
-    false
+    out
 }
 
 fn contains_ident_token(haystack: &str, needle: &str) -> bool {
@@ -2237,7 +2342,7 @@ fn render_docs_md(model: &ApiModel) -> String {
          description: Complete API reference for all nv_rs Python submodules, classes, methods, parameters, default values, and return types.\n\
          ---\n\n\
          Generated by `cargo xtask py-stubs generate` from `python/nv-py/`. Do not edit by hand.\n\n\
-         This reference documents every submodule, class, method, property, parameter, default value, and return type exposed by `nv_rs` (matching `python/nv-py/python/nv_rs/__init__.pyi`).\n\n\
+         This reference documents every submodule, class, method, property, parameter, default value, and return type exposed by `nv_rs` (matching `python/nv-py/python/nv_rs/__init__.pyi` and `python/nv-py/python/nv_rs/<submodule>.pyi`).\n\n\
          Top-level module attributes and convenience functions:\n\n",
     );
 
@@ -2391,7 +2496,7 @@ fn format_self_and_params_md(params: &[ParamSpec]) -> String {
 fn format_params_md(params: &[ParamSpec]) -> String {
     params
         .iter()
-        .map(|p| format_one_param(p, None))
+        .map(format_one_param)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2728,25 +2833,51 @@ __all__ = ["__version__", "demo", "legacy"]
         assert_eq!(model.submodules[0].name, "demo");
         assert_eq!(model.submodules[1].name, "legacy");
 
-        let pyi = render_pyi(&model);
-        assert!(pyi.contains("class NvDemoError(Exception): ..."), "{pyi}");
+        let files = render_pyi_files(&model);
+        let init_pyi = files.get("__init__.pyi").expect("__init__.pyi");
+        assert!(init_pyi.contains("demo as demo,"), "{init_pyi}");
+        assert!(init_pyi.contains("legacy as legacy,"), "{init_pyi}");
+
+        let demo_pyi = files.get("demo.pyi").expect("demo.pyi");
         assert!(
-            pyi.contains("def __init__(self, device: int = 0) -> None: ..."),
-            "{pyi}"
+            demo_pyi.contains("class NvDemoError(Exception): ..."),
+            "{demo_pyi}"
         );
-        assert!(pyi.contains("def id(self) -> int: ..."), "{pyi}");
-        assert!(pyi.contains("def raw_handle(self) -> int: ..."), "{pyi}");
         assert!(
-            pyi.contains("@label.setter\n        def label(self, value: str) -> None: ..."),
-            "{pyi}"
+            demo_pyi.contains("def __init__(self, device: int = 0) -> None: ..."),
+            "{demo_pyi}"
+        );
+        assert!(demo_pyi.contains("def id(self) -> int: ..."), "{demo_pyi}");
+        assert!(
+            demo_pyi.contains("def raw_handle(self) -> int: ..."),
+            "{demo_pyi}"
+        );
+        assert!(
+            demo_pyi.contains("@label.setter\n    def label(self, value: str) -> None: ..."),
+            "{demo_pyi}"
         );
         // The setter precedes its getter in the Rust source; the stub must not.
-        let property = pyi.find("def label(self) ->").expect("label property");
-        let setter = pyi.find("@label.setter").expect("label setter");
-        assert!(property < setter, "@property must precede @label.setter: {pyi}");
-        assert!(!pyi.contains("__repr__"), "must omit __repr__: {pyi}");
-        assert!(pyi.contains("SUPPORTED: bool"), "{pyi}");
-        assert!(pyi.contains("def ping() -> bool: ..."), "{pyi}");
+        let property = demo_pyi.find("def label(self) ->").expect("label property");
+        let setter = demo_pyi.find("@label.setter").expect("label setter");
+        assert!(
+            property < setter,
+            "@property must precede @label.setter: {demo_pyi}"
+        );
+        assert!(
+            !demo_pyi.contains("__repr__"),
+            "must omit __repr__: {demo_pyi}"
+        );
+
+        let legacy_pyi = files.get("legacy.pyi").expect("legacy.pyi");
+        assert!(legacy_pyi.contains("SUPPORTED: bool"), "{legacy_pyi}");
+        assert!(
+            legacy_pyi.contains("def ping() -> bool: ..."),
+            "{legacy_pyi}"
+        );
+        assert!(
+            !legacy_pyi.contains("@staticmethod"),
+            "module-level function must not be @staticmethod: {legacy_pyi}"
+        );
     }
 
     #[test]
@@ -2805,7 +2936,8 @@ __all__ = ["__version__", "demo"]
 "#;
 
         let model = build_synthetic_model(mod_rs, init_py).expect("model builds");
-        let pyi = render_pyi(&model);
+        let files = render_pyi_files(&model);
+        let pyi = files.get("demo.pyi").expect("demo.pyi");
         let md = render_docs_md(&model);
 
         assert!(
@@ -2866,20 +2998,21 @@ __all__ = ["__version__", "demo"]
 "#;
 
         let model = build_synthetic_model(mod_rs, init_py).expect("model builds");
-        let pyi = render_pyi(&model);
+        let files = render_pyi_files(&model);
+        let pyi = files.get("demo.pyi").expect("demo.pyi");
         let md = render_docs_md(&model);
 
         assert!(
-            pyi.contains("        @staticmethod\n        def use_count() -> int: ..."),
+            pyi.contains("    @staticmethod\n    def use_count() -> int: ..."),
             "{pyi}"
         );
         assert!(
-            pyi.contains("        def __enter__(self) -> \"demo.DriverSession\": ..."),
+            pyi.contains("    def __enter__(self) -> DriverSession: ..."),
             "{pyi}"
         );
         assert!(
             pyi.contains(
-                "        def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> bool: ..."
+                "    def __exit__(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> bool: ..."
             ),
             "{pyi}"
         );
@@ -2923,7 +3056,8 @@ __all__ = ["__version__", "demo"]
 "#;
 
         let model = build_synthetic_model(mod_rs, init_py).expect("model builds");
-        let pyi = render_pyi(&model);
+        let files = render_pyi_files(&model);
+        let pyi = files.get("demo.pyi").expect("demo.pyi");
 
         assert!(
             pyi.contains("from collections.abc import Mapping, Sequence"),
@@ -3001,20 +3135,36 @@ __all__ = ["__version__", "diag", "trace"]
         generate(&root).expect("generate succeeds");
         check(&root).expect("check succeeds immediately after generate");
 
-        let pyi_path = root.join(PYI_REL_PATH);
-        let pyi_text = std::fs::read_to_string(&pyi_path).expect("read pyi");
+        let init_pyi_path = root.join(PYI_DIR_REL_PATH).join("__init__.pyi");
+        let diag_pyi_path = root.join(PYI_DIR_REL_PATH).join("diag.pyi");
+        let init_text = std::fs::read_to_string(&init_pyi_path).expect("read __init__.pyi");
+        let diag_text = std::fs::read_to_string(&diag_pyi_path).expect("read diag.pyi");
         assert!(
-            pyi_text.contains("def trace(level: str = \"trace\") -> \"diag.TraceGuard\": ..."),
-            "monkey-patched diag.trace inside class diag must quote self-submod return: {pyi_text}"
+            init_text.contains("from . import diag as diag"),
+            "__init__.pyi must re-export diag submodule: {init_text}"
         );
         assert!(
-            pyi_text.contains("\ndef trace(level: str = \"trace\") -> diag.TraceGuard: ..."),
-            "top-level trace after class diag must unquote diag.TraceGuard: {pyi_text}"
+            init_text.contains("def trace(level: str = \"trace\") -> diag.TraceGuard: ..."),
+            "top-level trace must keep diag.TraceGuard: {init_text}"
+        );
+        assert!(
+            diag_text.contains("def trace(level: str = \"trace\") -> TraceGuard: ..."),
+            "monkey-patched diag.trace inside diag.pyi must strip self prefix: {diag_text}"
         );
 
-        std::fs::write(&pyi_path, "# drifted\n").expect("corrupt pyi");
-        let err = check(&root).expect_err("stale pyi must fail check");
-        assert!(err.contains("__init__.pyi is stale"), "{err}");
+        std::fs::write(&diag_pyi_path, "# drifted\n").expect("corrupt diag.pyi");
+        let err = check(&root).expect_err("stale diag.pyi must fail check");
+        assert!(err.contains("diag.pyi is stale"), "{err}");
+
+        // Restore and verify unexpected stray `.pyi` files are caught by check and cleaned by generate.
+        generate(&root).expect("regenerate");
+        let stray = root.join(PYI_DIR_REL_PATH).join("orphan.pyi");
+        std::fs::write(&stray, "# stray\n").expect("write stray");
+        let err = check(&root).expect_err("stray pyi must fail check");
+        assert!(err.contains("orphan.pyi is unexpected"), "{err}");
+        generate(&root).expect("generate removes stray");
+        assert!(!stray.exists(), "generate must remove stale submodule stub");
+        check(&root).expect("check passes after cleanup");
 
         std::fs::remove_dir_all(&root).ok();
     }
@@ -3036,36 +3186,56 @@ __all__ = ["__version__", "diag", "trace"]
         // Two independent parses: any hash-ordered collection in the pipeline (a fresh random
         // seed per map) would make them differ. Rendering one model twice proves nothing.
         let again = build_api_model(repo_root).expect("second parse");
-        let pyi_a = render_pyi(&model);
-        assert_eq!(pyi_a, render_pyi(&again), "pyi must not depend on map order");
+        let files_a = render_pyi_files(&model);
+        assert_eq!(
+            files_a,
+            render_pyi_files(&again),
+            "pyi files must not depend on map order"
+        );
         assert_eq!(
             render_docs_md(&model),
             render_docs_md(&again),
             "docs must not depend on map order"
         );
+        let init_pyi = files_a.get("__init__.pyi").expect("__init__.pyi");
         for name in &names {
             assert!(
-                pyi_a.contains(&format!("\nclass {name}:")),
-                "submodule `{name}` missing from the stub"
+                init_pyi.contains(&format!("    {name} as {name},")),
+                "submodule `{name}` missing re-export in __init__.pyi"
+            );
+            assert!(
+                files_a.contains_key(&format!("{name}.pyi")),
+                "submodule stub `{name}.pyi` missing"
             );
         }
 
         // Key audit regression checks:
+        let core_pyi = files_a.get("core.pyi").expect("core.pyi");
         assert!(
-            pyi_a.contains("def stream(self) -> \"core.Stream | None\": ..."),
-            "DeviceBuffer.stream property must be present in stub"
+            core_pyi.contains("def stream(self) -> Stream | None: ..."),
+            "DeviceBuffer.stream property must be present in core.pyi"
         );
         assert!(
-            pyi_a.contains("@staticmethod\n        def use_count() -> int: ..."),
+            core_pyi.contains("shape: Sequence[int]"),
+            "Vec/array shape inputs must map to Sequence[int]"
+        );
+        let cufile_pyi = files_a.get("cufile.pyi").expect("cufile.pyi");
+        assert!(
+            cufile_pyi.contains("from . import core\n"),
+            "cufile.pyi must import sibling core submodule"
+        );
+        assert!(
+            cufile_pyi.contains("    @staticmethod\n    def use_count() -> int: ..."),
             "CufileDriver.use_count must be @staticmethod without self"
         );
         assert!(
-            !pyi_a.contains("_exc_type"),
+            !cufile_pyi.contains("_exc_type"),
             "__exit__ parameters must not have leading underscore"
         );
+        let cublas_pyi = files_a.get("cublas.pyi").expect("cublas.pyi");
         assert!(
-            pyi_a.contains("shape: Sequence[int]"),
-            "Vec/array shape inputs must map to Sequence[int]"
+            cublas_pyi.contains("from . import core\n"),
+            "cublas.pyi must import sibling core submodule"
         );
     }
 }

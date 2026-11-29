@@ -179,25 +179,27 @@ def _parse_rust_submodule_items() -> tuple[
     return submod_classes, submod_funcs, class_methods, all_pyclasses, all_pyfunctions
 
 
-def _parse_stub_tree() -> ast.Module:
-    """Parse `__init__.pyi` with `ast.parse`."""
-    return ast.parse(INIT_PYI.read_text(encoding="utf-8"), filename=str(INIT_PYI))
+def _parse_stub_tree(path: Path = INIT_PYI) -> ast.Module:
+    """Parse a `.pyi` stub file with `ast.parse`."""
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
 def _parse_stub_declarations() -> tuple[set[str], set[str], set[str]]:
-    """Return `(class_names, func_names, ann_names)` from top-level AST of `__init__.pyi`."""
-    tree = _parse_stub_tree()
-    classes: set[str] = set()
+    """Return `(reexported_submods, func_names, ann_names)` from top-level AST of `__init__.pyi`."""
+    tree = _parse_stub_tree(INIT_PYI)
+    submods: set[str] = set()
     funcs: set[str] = set()
     ann_vars: set[str] = set()
     for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            classes.add(node.name)
+        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module is None:
+            for alias in node.names:
+                if alias.asname == alias.name:
+                    submods.add(alias.name)
         elif isinstance(node, ast.FunctionDef):
             funcs.add(node.name)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             ann_vars.add(node.target.id)
-    return classes, funcs, ann_vars
+    return submods, funcs, ann_vars
 
 
 def _parse_stub_submodule_details() -> tuple[
@@ -207,36 +209,44 @@ def _parse_stub_submodule_details() -> tuple[
     dict[str, set[str]],
     list[tuple[str, int]],
 ]:
-    """Return `(submod_classes, submod_funcs, submod_attrs, class_methods, missing_return_annotations)` from `__init__.pyi`."""
-    tree = _parse_stub_tree()
+    """Return `(submod_classes, submod_funcs, submod_attrs, class_methods, missing_return_annotations)`
+    across `__init__.pyi` and every `<submod>.pyi` file in `PKG_DIR`."""
     submod_classes: dict[str, set[str]] = {}
     submod_funcs: dict[str, set[str]] = {}
     submod_attrs: dict[str, set[str]] = {}
     class_methods: dict[str, set[str]] = {}
-
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            classes: set[str] = set()
-            funcs: set[str] = set()
-            attrs: set[str] = set()
-            for member in node.body:
-                if isinstance(member, ast.ClassDef):
-                    classes.add(member.name)
-                    class_methods[member.name] = {
-                        m.name for m in member.body if isinstance(m, ast.FunctionDef)
-                    }
-                elif isinstance(member, ast.FunctionDef):
-                    funcs.add(member.name)
-                elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
-                    attrs.add(member.target.id)
-            submod_classes[node.name] = classes
-            submod_funcs[node.name] = funcs
-            submod_attrs[node.name] = attrs
-
     missing_returns: list[tuple[str, int]] = []
-    for node in ast.walk(tree):
+
+    init_tree = _parse_stub_tree(INIT_PYI)
+    for node in ast.walk(init_tree):
         if isinstance(node, ast.FunctionDef) and node.returns is None:
-            missing_returns.append((node.name, node.lineno))
+            missing_returns.append((f"__init__.pyi:{node.name}", node.lineno))
+
+    for stub_path in sorted(PKG_DIR.glob("*.pyi")):
+        if stub_path.name == "__init__.pyi":
+            continue
+        submod_name = stub_path.stem
+        tree = _parse_stub_tree(stub_path)
+        classes: set[str] = set()
+        funcs: set[str] = set()
+        attrs: set[str] = set()
+        for member in tree.body:
+            if isinstance(member, ast.ClassDef):
+                classes.add(member.name)
+                class_methods[member.name] = {
+                    m.name for m in member.body if isinstance(m, ast.FunctionDef)
+                }
+            elif isinstance(member, ast.FunctionDef):
+                funcs.add(member.name)
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                attrs.add(member.target.id)
+        submod_classes[submod_name] = classes
+        submod_funcs[submod_name] = funcs
+        submod_attrs[submod_name] = attrs
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.returns is None:
+                missing_returns.append((f"{stub_path.name}:{node.name}", node.lineno))
 
     return submod_classes, submod_funcs, submod_attrs, class_methods, missing_returns
 
@@ -292,12 +302,31 @@ def _load_pyproject() -> dict:
 class TestStubSync(unittest.TestCase):
     def test_rust_submodules_match_pyi_stub(self) -> None:
         rust_submodules, rust_attrs = _parse_rust_registered_submodules()
-        stub_classes, _, stub_ann_vars = _parse_stub_declarations()
+        stub_submods, _, stub_ann_vars = _parse_stub_declarations()
+        stub_files = {p.stem for p in PKG_DIR.glob("*.pyi") if p.name != "__init__.pyi"}
 
-        missing_in_stub = sorted(rust_submodules - stub_classes)
-        extra_in_stub = sorted(stub_classes - rust_submodules)
-        self.assertEqual(missing_in_stub, [], f"Submodules registered in Rust but missing in __init__.pyi: {missing_in_stub}")
-        self.assertEqual(extra_in_stub, [], f"Submodules declared in __init__.pyi but not registered in Rust: {extra_in_stub}")
+        missing_in_init = sorted(rust_submodules - stub_submods)
+        extra_in_init = sorted(stub_submods - rust_submodules)
+        self.assertEqual(
+            missing_in_init,
+            [],
+            f"Submodules registered in Rust but missing re-export in __init__.pyi: {missing_in_init}",
+        )
+        self.assertEqual(
+            extra_in_init,
+            [],
+            f"Submodules re-exported in __init__.pyi but not registered in Rust: {extra_in_init}",
+        )
+        self.assertEqual(
+            sorted(rust_submodules - stub_files),
+            [],
+            f"Submodules missing `<submod>.pyi` file in {PKG_DIR}",
+        )
+        self.assertEqual(
+            sorted(stub_files - rust_submodules),
+            [],
+            f"Unexpected extra `<submod>.pyi` file in {PKG_DIR}",
+        )
 
         for attr in rust_attrs:
             self.assertIn(attr, stub_ann_vars, f"Top-level Rust attr `{attr}` missing from __init__.pyi")
@@ -330,6 +359,7 @@ class TestStubSync(unittest.TestCase):
         includes = set(maturin.get("include", []))
         self.assertIn("python/nv_rs/py.typed", includes)
         self.assertIn("python/nv_rs/__init__.pyi", includes)
+        self.assertIn("python/nv_rs/*.pyi", includes)
         self.assertTrue(PY_TYPED.is_file(), f"Missing {PY_TYPED}")
         self.assertTrue(INIT_PYI.is_file(), f"Missing {INIT_PYI}")
 

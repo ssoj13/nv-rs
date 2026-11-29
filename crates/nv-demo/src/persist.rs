@@ -107,43 +107,104 @@ impl SavedPose {
     }
 }
 
+/// Serde remote definition for [`NavMode`] keeping exact PascalCase on-disk JSON compatibility
+/// (`"FpsFly"`, `"Turntable"`, ...) while also accepting `camera`'s native `snake_case` aliases.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "NavMode")]
+enum NavModeDef {
+    #[serde(alias = "turntable")]
+    Turntable,
+    #[serde(alias = "euler_turntable")]
+    EulerTurntable,
+    #[serde(alias = "trackball")]
+    Trackball,
+    #[serde(alias = "fps_fly")]
+    FpsFly,
+    #[serde(alias = "space_sim")]
+    SpaceSim,
+    #[serde(alias = "space_sim_locked")]
+    SpaceSimLocked,
+    #[serde(alias = "quat_flight")]
+    QuatFlight,
+    #[serde(alias = "quat_flight_locked")]
+    QuatFlightLocked,
+}
+
+/// Serde remote definition for [`NavScheme`] keeping exact PascalCase on-disk JSON compatibility
+/// while also accepting `camera`'s native `snake_case` aliases.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "NavScheme")]
+enum NavSchemeDef {
+    #[serde(alias = "default")]
+    Default,
+    #[serde(alias = "studio")]
+    Studio,
+    #[serde(alias = "maya")]
+    Maya,
+    #[serde(alias = "houdini")]
+    Houdini,
+    #[serde(alias = "blender")]
+    Blender,
+    #[serde(alias = "unreal")]
+    Unreal,
+}
+
+/// Serde remote definition for [`NavFeel`] keeping exact PascalCase on-disk JSON compatibility
+/// while also accepting `camera`'s native `snake_case` aliases.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "NavFeel")]
+enum NavFeelDef {
+    #[serde(alias = "sharp")]
+    Sharp,
+    #[serde(alias = "smooth")]
+    Smooth,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraState {
-    pub mode: String,
-    pub fly_mode: String,
-    pub scheme: String,
-    pub feel: String,
+    #[serde(with = "NavModeDef")]
+    pub mode: NavMode,
+    #[serde(with = "NavModeDef")]
+    pub fly_mode: NavMode,
+    #[serde(with = "NavSchemeDef")]
+    pub scheme: NavScheme,
+    #[serde(with = "NavFeelDef")]
+    pub feel: NavFeel,
     pub pose: Option<SavedPose>,
 }
 
 impl Default for CameraState {
     fn default() -> Self {
         Self {
-            mode: nav_mode_name(NavMode::Turntable).to_string(),
-            fly_mode: nav_mode_name(NavMode::FpsFly).to_string(),
-            scheme: nav_scheme_name(NavScheme::Default).to_string(),
-            feel: nav_feel_name(NavFeel::Sharp).to_string(),
+            mode: NavMode::Turntable,
+            fly_mode: NavMode::FpsFly,
+            scheme: NavScheme::Default,
+            feel: NavFeel::Sharp,
             pose: None,
         }
     }
 }
 
 impl CameraState {
-    pub fn nav_mode(&self) -> NavMode {
-        parse_nav_mode(&self.mode).unwrap_or(NavMode::Turntable)
+    #[inline]
+    pub const fn nav_mode(&self) -> NavMode {
+        self.mode
     }
 
-    pub fn nav_fly_mode(&self) -> NavMode {
-        parse_nav_mode(&self.fly_mode).unwrap_or(NavMode::FpsFly)
+    #[inline]
+    pub const fn nav_fly_mode(&self) -> NavMode {
+        self.fly_mode
     }
 
-    pub fn nav_scheme(&self) -> NavScheme {
-        parse_nav_scheme(&self.scheme).unwrap_or(NavScheme::Default)
+    #[inline]
+    pub const fn nav_scheme(&self) -> NavScheme {
+        self.scheme
     }
 
-    pub fn nav_feel(&self) -> NavFeel {
-        parse_nav_feel(&self.feel).unwrap_or(NavFeel::Sharp)
+    #[inline]
+    pub const fn nav_feel(&self) -> NavFeel {
+        self.feel
     }
 
     pub fn from_runtime(
@@ -154,10 +215,10 @@ impl CameraState {
         pose: CameraPose,
     ) -> Self {
         Self {
-            mode: nav_mode_name(mode).to_string(),
-            fly_mode: nav_mode_name(fly_mode).to_string(),
-            scheme: nav_scheme_name(scheme).to_string(),
-            feel: nav_feel_name(feel).to_string(),
+            mode,
+            fly_mode,
+            scheme,
+            feel,
             pose: Some(SavedPose::from_pose(pose)),
         }
     }
@@ -244,14 +305,104 @@ pub fn dock_state_to_value(
     Ok(value)
 }
 
+/// Outcome of inspecting and normalizing a persisted `egui_dock` JSON tree for legacy
+/// `FlightLab` / `FlightPlayer` tabs (merged into `DockTab::Flight`).
+struct LegacyDockMigration {
+    saw_legacy: bool,
+    inserted_flight: bool,
+    emptied_leaf: bool,
+}
+
+/// Recursively rewrites legacy `"FlightPlayer"` / `"FlightLab"` tab entries inside an
+/// `egui_dock::DockState` JSON value into the unified `"Flight"` tab while clamping each leaf's
+/// `"active"` index.
+fn migrate_legacy_dock_node(val: &mut serde_json::Value, state: &mut LegacyDockMigration) {
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                migrate_legacy_dock_node(item, state);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Array(tabs)) = map.get_mut("tabs") {
+                let has_player = tabs.iter().any(|t| t.as_str() == Some("FlightPlayer"));
+                let has_lab = tabs.iter().any(|t| t.as_str() == Some("FlightLab"));
+                if has_player || has_lab {
+                    state.saw_legacy = true;
+                    let had_tabs = !tabs.is_empty();
+                    let mut out = Vec::with_capacity(tabs.len());
+                    for tab in tabs.drain(..) {
+                        match tab.as_str() {
+                            Some("FlightPlayer") => {
+                                if !state.inserted_flight {
+                                    out.push(serde_json::Value::String("Flight".to_string()));
+                                    state.inserted_flight = true;
+                                }
+                            }
+                            Some("FlightLab") => {
+                                if !has_player && !state.inserted_flight {
+                                    out.push(serde_json::Value::String("Flight".to_string()));
+                                    state.inserted_flight = true;
+                                }
+                            }
+                            _ => out.push(tab),
+                        }
+                    }
+                    let new_len = out.len();
+                    *tabs = out;
+                    if had_tabs && new_len == 0 {
+                        state.emptied_leaf = true;
+                    }
+                    if let Some(active) = map.get_mut("active")
+                        && let Some(idx) = active.as_u64()
+                    {
+                        let clamped = if new_len == 0 {
+                            0
+                        } else {
+                            (idx as usize).min(new_len - 1)
+                        };
+                        *active = serde_json::Value::from(clamped);
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                migrate_legacy_dock_node(child, state);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `(migrated_value, migration_status)` after normalizing any legacy `FlightPlayer` /
+/// `FlightLab` tab references into `"Flight"`.
+fn migrate_legacy_dock_value(value: &serde_json::Value) -> (serde_json::Value, LegacyDockMigration) {
+    let mut cloned = value.clone();
+    let mut state = LegacyDockMigration {
+        saw_legacy: false,
+        inserted_flight: false,
+        emptied_leaf: false,
+    };
+    migrate_legacy_dock_node(&mut cloned, &mut state);
+    (cloned, state)
+}
+
 /// Decodes a persisted dock layout. It must hold every [`DockTab`] exactly once: tabs cannot be
 /// closed in the UI, so a layout missing one (or holding one twice) was not written by us and
 /// would leave a panel unreachable.
+///
+/// Legacy `nv-demo.json` layouts containing `"FlightPlayer"` and `"FlightLab"` are migrated
+/// transparently in-place to `"Flight"` when doing so leaves no empty dock leaves.
 pub fn dock_state_from_value(
     value: &serde_json::Value,
 ) -> Result<egui_dock::DockState<DockTab>, String> {
+    let (normalized, mig) = migrate_legacy_dock_value(value);
+    if mig.emptied_leaf {
+        return Err(
+            "legacy FlightLab/FlightPlayer split layout leaves an empty dock leaf".to_string(),
+        );
+    }
     let dock: egui_dock::DockState<DockTab> =
-        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        serde_json::from_value(normalized).map_err(|e| e.to_string())?;
     for tab in DockTab::ALL {
         let n = dock.iter_all_tabs().filter(|(_, t)| **t == tab).count();
         if n != 1 {
@@ -353,9 +504,28 @@ fn parse_sections(text: &str) -> (PersistedState, Vec<String>) {
     section(obj, "scene", &mut st.scene, &mut errors);
     section(obj, "viewport_toolbar", &mut st.viewport_toolbar, &mut errors);
     section(obj, "dock", &mut st.dock, &mut errors);
-    if let Some(Err(e)) = st.dock.as_ref().map(dock_state_from_value) {
-        errors.push(format!("section 'dock': {e}"));
-        st.dock = None;
+    if let Some(raw_dock) = st.dock.as_ref() {
+        let (_, mig) = migrate_legacy_dock_value(raw_dock);
+        match dock_state_from_value(raw_dock) {
+            Ok(dock) if mig.saw_legacy => match dock_state_to_value(&dock) {
+                Ok(migrated) => st.dock = Some(migrated),
+                Err(e) => {
+                    errors.push(format!("section 'dock': {e}"));
+                    st.dock = None;
+                }
+            },
+            Ok(_) => {}
+            Err(_) if mig.saw_legacy && mig.emptied_leaf => {
+                // Legacy split-pane FlightLab layout cannot be collapsed in place without
+                // leaving an empty leaf; reset to the default dock layout cleanly without
+                // treating a schema upgrade as file corruption.
+                st.dock = None;
+            }
+            Err(e) => {
+                errors.push(format!("section 'dock': {e}"));
+                st.dock = None;
+            }
+        }
     }
     (st, errors)
 }
@@ -504,71 +674,6 @@ impl Drop for PersistWorker {
     }
 }
 
-fn nav_mode_name(m: NavMode) -> &'static str {
-    match m {
-        NavMode::Turntable => "Turntable",
-        NavMode::EulerTurntable => "EulerTurntable",
-        NavMode::Trackball => "Trackball",
-        NavMode::FpsFly => "FpsFly",
-        NavMode::SpaceSim => "SpaceSim",
-        NavMode::SpaceSimLocked => "SpaceSimLocked",
-        NavMode::QuatFlight => "QuatFlight",
-        NavMode::QuatFlightLocked => "QuatFlightLocked",
-    }
-}
-
-fn parse_nav_mode(s: &str) -> Option<NavMode> {
-    Some(match s {
-        "Turntable" => NavMode::Turntable,
-        "EulerTurntable" => NavMode::EulerTurntable,
-        "Trackball" => NavMode::Trackball,
-        "FpsFly" => NavMode::FpsFly,
-        "SpaceSim" => NavMode::SpaceSim,
-        "SpaceSimLocked" => NavMode::SpaceSimLocked,
-        "QuatFlight" => NavMode::QuatFlight,
-        "QuatFlightLocked" => NavMode::QuatFlightLocked,
-        _ => return None,
-    })
-}
-
-fn nav_scheme_name(s: NavScheme) -> &'static str {
-    match s {
-        NavScheme::Default => "Default",
-        NavScheme::Studio => "Studio",
-        NavScheme::Maya => "Maya",
-        NavScheme::Houdini => "Houdini",
-        NavScheme::Blender => "Blender",
-        NavScheme::Unreal => "Unreal",
-    }
-}
-
-fn parse_nav_scheme(s: &str) -> Option<NavScheme> {
-    Some(match s {
-        "Default" => NavScheme::Default,
-        "Studio" => NavScheme::Studio,
-        "Maya" => NavScheme::Maya,
-        "Houdini" => NavScheme::Houdini,
-        "Blender" => NavScheme::Blender,
-        "Unreal" => NavScheme::Unreal,
-        _ => return None,
-    })
-}
-
-fn nav_feel_name(f: NavFeel) -> &'static str {
-    match f {
-        NavFeel::Sharp => "Sharp",
-        NavFeel::Smooth => "Smooth",
-    }
-}
-
-fn parse_nav_feel(s: &str) -> Option<NavFeel> {
-    Some(match s {
-        "Sharp" => NavFeel::Sharp,
-        "Smooth" => NavFeel::Smooth,
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +704,11 @@ mod tests {
         state.settings.time_scale = 0.5;
         state.settings.record_shutter_subframes = 4;
         state.settings.exv_profile = crate::exv_export::ExvProfile::Hybrid;
+        state.settings.exv_routing = crate::exv_export::ExvRouting::new(
+            crate::exv_export::ExvLayerMask::PRESET_COMP_VFX,
+            crate::exv_export::ExvBeautySource::RawLinear,
+        );
+        state.settings.overlay.kinds |= crate::overlay::OverlayKind::Frustum.bit();
         state.settings.hidden_semantics = 0b101;
         state.settings.hidden_osm_classes = 0b1101;
         state.flight_player.selected_track_id = "landmark_slalom".to_string();
@@ -660,6 +770,14 @@ mod tests {
             loaded.settings.exv_profile,
             crate::exv_export::ExvProfile::Hybrid
         );
+        assert_eq!(
+            loaded.settings.exv_routing,
+            crate::exv_export::ExvRouting::new(
+                crate::exv_export::ExvLayerMask::PRESET_COMP_VFX,
+                crate::exv_export::ExvBeautySource::RawLinear,
+            )
+        );
+        assert!(loaded.settings.overlay.shows(crate::overlay::OverlayKind::Frustum));
         assert_eq!(loaded.settings.hidden_semantics, 0b101);
         assert_eq!(loaded.settings.hidden_osm_classes, 0b1101);
         assert_eq!(loaded.flight_player.selected_track_id, "landmark_slalom");
@@ -704,6 +822,11 @@ mod tests {
             loaded.settings.exv_profile,
             crate::exv_export::ExvProfile::default()
         );
+        assert_eq!(
+            loaded.settings.exv_routing,
+            crate::exv_export::ExvRouting::default()
+        );
+        assert!(!loaded.settings.overlay.shows(crate::overlay::OverlayKind::Frustum));
         assert_eq!(loaded.settings.hidden_semantics, 0);
         assert_eq!(loaded.settings.hidden_osm_classes, 0);
         assert!(loaded.flight_player.selected_track_id.is_empty());
@@ -859,8 +982,7 @@ mod tests {
             let mut d = egui_dock::DockState::new(vec![
                 DockTab::Viewport,
                 DockTab::CameraStats,
-                DockTab::FlightPlayer,
-                DockTab::FlightLab,
+                DockTab::Flight,
             ]);
             let s = d.main_surface_mut();
             let [_, right] =
@@ -879,6 +1001,102 @@ mod tests {
         let tabs: Vec<DockTab> = restored.iter_all_tabs().map(|(_, t)| *t).collect();
         let expected: Vec<DockTab> = custom.iter_all_tabs().map(|(_, t)| *t).collect();
         assert_eq!(tabs, expected);
+    }
+
+    /// Legacy `nv-demo.json` layouts storing separate `FlightPlayer` + `FlightLab` tabs migrate
+    /// cleanly to unified `DockTab::Flight` without disabling settings persistence.
+    #[test]
+    fn legacy_flight_lab_and_player_dock_migrates_cleanly() {
+        fn replace_flight_with_legacy(val: &mut serde_json::Value) {
+            match val {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        replace_flight_with_legacy(item);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Array(tabs)) = map.get_mut("tabs")
+                        && let Some(pos) = tabs.iter().position(|t| t.as_str() == Some("Flight"))
+                    {
+                        tabs[pos] = serde_json::Value::String("FlightPlayer".to_string());
+                        tabs.insert(pos + 1, serde_json::Value::String("FlightLab".to_string()));
+                        if let Some(active) = map.get_mut("active") {
+                            *active = serde_json::Value::from(pos + 1);
+                        }
+                    }
+                    for child in map.values_mut() {
+                        replace_flight_with_legacy(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Case 1: same-leaf legacy dock (`[CameraStats, FlightPlayer, FlightLab]`) migrates in place.
+        let mut legacy_same_leaf =
+            dock_state_to_value(&crate::ui::default_dock_state()).expect("serialize default");
+        replace_flight_with_legacy(&mut legacy_same_leaf);
+        let json = serde_json::json!({ "dock": legacy_same_leaf });
+        let (st, errs) = parse_sections(&json.to_string());
+        assert!(errs.is_empty(), "same-leaf legacy dock must not error: {errs:?}");
+        let dock_val = st.dock.expect("migrated dock must be preserved");
+        let decoded = dock_state_from_value(&dock_val).expect("migrated dock must decode");
+        let tabs: Vec<DockTab> = decoded.iter_all_tabs().map(|(_, t)| *t).collect();
+        assert!(tabs.contains(&DockTab::Flight));
+        assert_eq!(tabs.len(), DockTab::ALL.len());
+
+        // Case 2: split-leaf legacy dock where `FlightPlayer` and `FlightLab` each lived alone
+        // in their own standalone leaves cannot be collapsed without leaving an empty leaf; it
+        // resets cleanly to `None` without poisoning the session (`errs.is_empty()`).
+        let split_base = {
+            let mut d = egui_dock::DockState::new(vec![DockTab::Viewport]);
+            let s = d.main_surface_mut();
+            let [vp, left] = s.split_left(
+                egui_dock::NodeIndex::root(),
+                0.2,
+                vec![DockTab::CameraStats],
+            );
+            let [_, right] = s.split_right(vp, 0.7, vec![DockTab::Fractal]);
+            let [_, bot_right] = s.split_below(right, 0.4, vec![DockTab::RenderFloor]);
+            let _ = s.split_below(left, 0.5, vec![DockTab::Flight]);
+            let _ = s.split_below(bot_right, 0.5, vec![DockTab::Flight]);
+            d
+        };
+        let mut split_val = unchecked_dock_value(&split_base);
+        // Rewrite the two standalone `"Flight"` leaves to `"FlightPlayer"` and `"FlightLab"`.
+        let mut seen = 0usize;
+        fn rewrite_split(v: &mut serde_json::Value, seen: &mut usize) {
+            match v {
+                serde_json::Value::Array(a) => {
+                    for x in a {
+                        rewrite_split(x, seen);
+                    }
+                }
+                serde_json::Value::Object(m) => {
+                    for x in m.values_mut() {
+                        rewrite_split(x, seen);
+                    }
+                }
+                serde_json::Value::String(s) if s == "Flight" => {
+                    *s = if *seen == 0 {
+                        "FlightPlayer".to_string()
+                    } else {
+                        "FlightLab".to_string()
+                    };
+                    *seen += 1;
+                }
+                _ => {}
+            }
+        }
+        rewrite_split(&mut split_val, &mut seen);
+        assert_eq!(seen, 2);
+        let split_json = serde_json::json!({ "dock": split_val });
+        let (st2, errs2) = parse_sections(&split_json.to_string());
+        assert!(
+            errs2.is_empty(),
+            "split-leaf legacy dock must fall back without error: {errs2:?}"
+        );
+        assert_eq!(st2.dock, None);
     }
 
     /// APP:F19 + F07: an invalid dock section is a load problem (so the file is not overwritten)
@@ -909,21 +1127,66 @@ mod tests {
         assert_eq!(report.state.window.width, 1500);
     }
 
-    /// F21: the on-disk names are PascalCase (`"FpsFly"`), while `camera`'s serde derives use
-    /// `rename_all = "snake_case"` (`"fps_fly"`), so the hand-written tables stay. This pins that
-    /// every variant round-trips through them.
+    /// APP:F21: `CameraState` uses typed `serde(remote = ...)` derives instead of hand-written
+    /// string tables while keeping exact PascalCase on-disk JSON compatibility (and accepting
+    /// `camera`'s native `snake_case` aliases as well).
     #[test]
-    fn nav_name_tables_round_trip_every_variant() {
+    fn nav_serde_remote_round_trips_pascal_and_snake_case() {
         for m in NavMode::ALL {
-            assert_eq!(parse_nav_mode(nav_mode_name(m)), Some(m));
+            let st = CameraState {
+                mode: m,
+                fly_mode: m,
+                ..CameraState::default()
+            };
+            let json = serde_json::to_value(&st).expect("serialize mode");
+            let back: CameraState = serde_json::from_value(json.clone()).expect("deserialize mode");
+            assert_eq!(back.nav_mode(), m);
+            assert_eq!(back.nav_fly_mode(), m);
+            if m == NavMode::FpsFly {
+                assert_eq!(json["mode"], "FpsFly");
+                assert_eq!(json["fly_mode"], "FpsFly");
+            }
         }
         for s in NavScheme::ALL {
-            assert_eq!(parse_nav_scheme(nav_scheme_name(s)), Some(s));
+            let st = CameraState {
+                scheme: s,
+                ..CameraState::default()
+            };
+            let json = serde_json::to_value(&st).expect("serialize scheme");
+            let back: CameraState =
+                serde_json::from_value(json.clone()).expect("deserialize scheme");
+            assert_eq!(back.nav_scheme(), s);
+            if s == NavScheme::Studio {
+                assert_eq!(json["scheme"], "Studio");
+            }
         }
         for f in NavFeel::ALL {
-            assert_eq!(parse_nav_feel(nav_feel_name(f)), Some(f));
+            let st = CameraState {
+                feel: f,
+                ..CameraState::default()
+            };
+            let json = serde_json::to_value(&st).expect("serialize feel");
+            let back: CameraState = serde_json::from_value(json.clone()).expect("deserialize feel");
+            assert_eq!(back.nav_feel(), f);
+            if f == NavFeel::Smooth {
+                assert_eq!(json["feel"], "Smooth");
+            }
         }
-        assert_eq!(nav_mode_name(NavMode::FpsFly), "FpsFly");
+
+        // Legacy on-disk PascalCase JSON and `camera`-native snake_case JSON both decode identically.
+        let pascal: CameraState = serde_json::from_str(
+            r#"{"mode":"EulerTurntable","fly_mode":"QuatFlightLocked","scheme":"Houdini","feel":"Smooth"}"#,
+        )
+        .expect("pascal");
+        let snake: CameraState = serde_json::from_str(
+            r#"{"mode":"euler_turntable","fly_mode":"quat_flight_locked","scheme":"houdini","feel":"smooth"}"#,
+        )
+        .expect("snake");
+        assert_eq!(pascal, snake);
+        assert_eq!(pascal.nav_mode(), NavMode::EulerTurntable);
+        assert_eq!(pascal.nav_fly_mode(), NavMode::QuatFlightLocked);
+        assert_eq!(pascal.nav_scheme(), NavScheme::Houdini);
+        assert_eq!(pascal.nav_feel(), NavFeel::Smooth);
     }
 
     #[test]

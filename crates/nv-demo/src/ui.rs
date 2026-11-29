@@ -38,7 +38,9 @@ use crate::app_events::{
 use crate::attr_editor::{AttrEditorState, render_attr_editor};
 use crate::csg_scene_host::CsgStats;
 use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE, anim_range};
-use crate::exv_export::{EXV_CHANNEL_COUNT, ExvProfile};
+use crate::exv_export::{
+    ExvBeautySource, ExvLayerMask, ExvProfile, ExvRoutePreset, ExvRouting,
+};
 use crate::gizmo_host::{
     EditableTarget, GizmoAction, GizmoSpaceMode, ViewportGizmoHost, ViewportTool,
     should_handle_tool_hotkeys,
@@ -147,12 +149,14 @@ fn active_geo_origin(descs: &[SceneDescriptor], csg_mode: u32) -> Option<csg_sce
 /// Maps a registered CSG scene identifier to its Phosphor icon for the single-row scene strip.
 fn scene_icon(scene_id: &str) -> &'static str {
     match scene_id {
+        "csg_basics" => ic::SHAPES,
+        "inspector" => ic::WRENCH,
+        "proving_ground_marina" | "proving_ground" => ic::COMPASS,
+        "proving_ground_soma" => ic::ROAD_HORIZON,
         "gundo" | "gundo2" => ic::FACTORY,
         "gundo_osm" => ic::MAP_TRIFOLD,
         "marina" => ic::ANCHOR,
         "sf_house_of_ai" | "sf_house" => ic::BUILDINGS,
-        "inspector" => ic::WRENCH,
-        "proving_ground_marina" | "proving_ground" => ic::COMPASS,
         _ => ic::GLOBE,
     }
 }
@@ -281,7 +285,8 @@ pub(crate) fn fmt_into<'a>(buf: &'a mut String, args: std::fmt::Arguments<'_>) -
     buf.as_str()
 }
 
-/// Static display label for [`NavScheme`] without per-frame `format!("{s:?}")` allocations.
+/// Static display label for [`NavScheme`] without per-frame `format!("{s:?}")` allocations
+/// (`camera-core` exposes `NavMode::label()` and `NavFeel::label()`, but not `NavScheme::label()`).
 #[inline]
 const fn nav_scheme_label(s: NavScheme) -> &'static str {
     match s {
@@ -291,15 +296,6 @@ const fn nav_scheme_label(s: NavScheme) -> &'static str {
         NavScheme::Houdini => "Houdini",
         NavScheme::Blender => "Blender",
         NavScheme::Unreal => "Unreal",
-    }
-}
-
-/// Static display label for [`NavFeel`] without per-frame `format!("{f:?}")` allocations.
-#[inline]
-const fn nav_feel_label(f: NavFeel) -> &'static str {
-    match f {
-        NavFeel::Sharp => "Sharp",
-        NavFeel::Smooth => "Smooth",
     }
 }
 
@@ -604,29 +600,26 @@ pub enum DockTab {
     Fractal,
     RenderFloor,
     CameraStats,
-    FlightLab,
-    FlightPlayer,
+    Flight,
 }
 
 impl DockTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Viewport,
         Self::Fractal,
         Self::RenderFloor,
         Self::CameraStats,
-        Self::FlightLab,
-        Self::FlightPlayer,
+        Self::Flight,
     ];
 
     pub fn title(self) -> &'static str {
-        static TITLES: LazyLock<[String; 6]> = LazyLock::new(|| {
+        static TITLES: LazyLock<[String; 5]> = LazyLock::new(|| {
             [
                 format!("{}  Viewport", ic::APERTURE),
                 format!("{}  Fractal", ic::CUBE),
                 format!("{}  Render & Floor", ic::SUN),
                 format!("{}  Camera & Stats", ic::GAUGE),
-                format!("{}  Flight Lab", ic::FILM_SLATE),
-                format!("{}  Player", ic::PLAYLIST),
+                format!("{}  Flight", ic::PAPER_PLANE_TILT),
             ]
         });
         let idx = match self {
@@ -634,8 +627,7 @@ impl DockTab {
             Self::Fractal => 1,
             Self::RenderFloor => 2,
             Self::CameraStats => 3,
-            Self::FlightLab => 4,
-            Self::FlightPlayer => 5,
+            Self::Flight => 4,
         };
         TITLES[idx].as_str()
     }
@@ -659,7 +651,7 @@ pub fn default_dock_state() -> DockState<DockTab> {
     let [vp, _left] = surface.split_left(
         NodeIndex::root(),
         0.17,
-        vec![DockTab::CameraStats, DockTab::FlightPlayer, DockTab::FlightLab],
+        vec![DockTab::CameraStats, DockTab::Flight],
     );
     let [_vp, right] = surface.split_right(vp, 0.70, vec![DockTab::Fractal]);
     let [_top, _bot] = surface.split_below(right, 0.41, vec![DockTab::RenderFloor]);
@@ -844,7 +836,6 @@ pub struct UiContext<'a> {
     pub cam_home: CameraPose,
     pub cam_pose: &'a mut CameraPose,
     pub flight_workspace: &'a mut crate::flight::FlightWorkspace,
-    pub active_scene_label: &'a str,
     pub cam_fixed_dt: Option<f32>,
     pub last_cam_raw_input: &'a mut Option<camera::input::RawInput>,
     pub scratch: &'a mut UiScratch,
@@ -884,6 +875,8 @@ pub struct UiContext<'a> {
     pub exv_encoded_frames: u64,
     /// Total compressed bytes written by the `.exv` encoder for the current recording.
     pub exv_bytes_written: u64,
+    /// `true` when linear Beauty (`R/G/B/A`) in the active `.exv` recording is OptiX AI denoised.
+    pub exv_beauty_denoised: bool,
     pub ser_supported: bool,
     pub csg_stats: CsgStats,
     pub sim_telemetry: SimTelemetry,
@@ -942,8 +935,7 @@ impl TabViewer for UiContext<'_> {
             DockTab::Fractal => dock_scroll(ui, |ui| self.ui_fractal(ui)),
             DockTab::RenderFloor => dock_scroll(ui, |ui| self.ui_render_floor(ui)),
             DockTab::CameraStats => dock_scroll(ui, |ui| self.ui_camera_stats(ui)),
-            DockTab::FlightLab => dock_scroll(ui, |ui| self.ui_flight_lab_tab(ui)),
-            DockTab::FlightPlayer => dock_scroll(ui, |ui| self.ui_flight_player_tab(ui)),
+            DockTab::Flight => self.ui_flight_tab(ui),
         }
     }
 }
@@ -951,10 +943,17 @@ impl TabViewer for UiContext<'_> {
 /// Vertical `ScrollArea` locked to the visible dock pane width so no wide button or combo
 /// box can expand `ui.available_width()` and clip sibling sections off the right edge.
 fn dock_scroll(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    dock_scroll_id(ui, "dock_scroll_body", add_contents);
+}
+
+/// Like [`dock_scroll`] with an explicit `id_salt` so panels hosting a pinned header above a
+/// scrollable body keep distinct `egui::ScrollArea` IDs.
+pub(crate) fn dock_scroll_id(ui: &mut Ui, id_salt: &str, add_contents: impl FnOnce(&mut Ui)) {
     let sc = ui.spacing().scroll;
     let bar_reserve = sc.bar_outer_margin + sc.bar_width + sc.bar_inner_margin + 2.0;
     let inner_w = (ui.available_width() - bar_reserve).max(120.0);
     egui::ScrollArea::vertical()
+        .id_salt(id_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             allocate_clamped_ui(
@@ -1028,10 +1027,10 @@ impl UiContext<'_> {
                 .on_hover_text("Camera motion damping: Sharp stops immediately while Smooth glides softly to a halt.");
             egui::ComboBox::from_id_salt("toolbar_cam_feel")
                 .width(74.0)
-                .selected_text(nav_feel_label(*self.cam_feel))
+                .selected_text(self.cam_feel.label())
                 .show_ui(ui, |ui| {
                     for f in NavFeel::ALL {
-                        ui.selectable_value(self.cam_feel, f, nav_feel_label(f));
+                        ui.selectable_value(self.cam_feel, f, f.label());
                     }
                 })
                 .response
@@ -1256,11 +1255,14 @@ impl UiContext<'_> {
                         &mut self.scratch.label_buf,
                         format_args!("{} REC EXV ({}f)", ic::STOP, self.exv_encoded_frames),
                     );
+                    let route = self.settings.exv_routing.sanitized();
                     let tip = fmt_into(
                         &mut self.scratch.tip_buf,
                         format_args!(
-                            "Recording {EXV_CHANNEL_COUNT}-channel multi-AOV .exv stream ({}, {}f encoded, {:.1} MB). Click to stop and finalize.",
+                            "Recording {}-channel .exv stream ({} / {}, {}f encoded, {:.1} MB). Click to stop and finalize.",
+                            route.channel_count(),
                             self.settings.exv_profile.label(),
+                            route.preset().label(),
                             self.exv_encoded_frames,
                             self.exv_bytes_written as f64 / (1024.0 * 1024.0),
                         ),
@@ -1509,6 +1511,7 @@ impl UiContext<'_> {
                             OverlayKind::FlightPath => ic::PATH,
                             OverlayKind::Adas => ic::WARNING,
                             OverlayKind::PedSafety => ic::PERSON_SIMPLE_WALK,
+                            OverlayKind::Frustum => ic::VIDEO_CAMERA,
                         };
                         if tb_icon_button(ui, icon, ov.kinds & kind.bit() != 0, TbTone::Normal, kind.label())
                             .clicked()
@@ -1712,14 +1715,18 @@ impl UiContext<'_> {
                         ),
                     )
                 } else {
+                    let route = self.settings.exv_routing.sanitized();
                     (
                         ic::STACK,
                         TbTone::Normal,
                         fmt_into(
                             &mut self.scratch.tip_buf,
                             format_args!(
-                                "Record {EXV_CHANNEL_COUNT}-channel multi-AOV .exv stream ({})",
+                                "Record {}-channel .exv stream ({} / {} / {})",
+                                route.channel_count(),
                                 self.settings.exv_profile.label(),
+                                route.preset().label(),
+                                route.beauty_source.short_label(),
                             ),
                         ),
                     )
@@ -2916,19 +2923,27 @@ impl UiContext<'_> {
                 let prev_mode = s.csg_mode;
                 let total_choices = descs.len() + 1;
 
-                // Single-row Phosphor icon strip driven strictly by `SceneRegistry::descriptors()`.
+                // Single-row Phosphor icon strip driven strictly by `SceneRegistry::descriptors()`
+                // in canonical simple -> complex order (Studio -> Proving Ground -> World).
                 equal_grid(ui, total_choices, total_choices, |ui, idx, w| {
-                    let (mode, icon, label, tip) = if idx == 0 {
+                    let (mode, icon, cat_tag, label, tip) = if idx == 0 {
                         (
                             0u32,
                             ic::CUBE,
+                            Some("Classic"),
                             "Off (Classic SDF Fractal)",
                             "Classic SDF fractal + stage floor",
                         )
                     } else if let Some(d) = descs.get(idx - 1) {
-                        (idx as u32, scene_icon(d.id), d.name, d.description)
+                        (
+                            idx as u32,
+                            scene_icon(d.id),
+                            Some(d.category.label()),
+                            d.name,
+                            d.description,
+                        )
                     } else {
-                        (0u32, ic::CUBE, "Off (Classic SDF Fractal)", "")
+                        (0u32, ic::CUBE, None, "Off (Classic SDF Fractal)", "")
                     };
                     let mut btn = egui::Button::new(RichText::new(icon).size(13.0));
                     if s.csg_mode == mode {
@@ -2936,10 +2951,14 @@ impl UiContext<'_> {
                             .fill(active_accent_tint(ui))
                             .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color));
                     }
+                    let header = match cat_tag {
+                        Some(cat) => format!("[{cat}] {label}"),
+                        None => label.to_owned(),
+                    };
                     let hover_tip = if tip.is_empty() {
-                        label.to_owned()
+                        header
                     } else {
-                        format!("{label}\n{tip}")
+                        format!("{header}\n{tip}")
                     };
                     if ui
                         .add_sized([w, ROW_H + 6.0], btn)
@@ -2955,7 +2974,13 @@ impl UiContext<'_> {
                 } else {
                     descs.get((s.csg_mode as usize).saturating_sub(1))
                 };
-                let active_label = active_desc.map_or("Off (Classic SDF Fractal)", |d| d.name);
+                let active_label = match active_desc {
+                    Some(d) => fmt_into(
+                        &mut self.scratch.label_buf,
+                        format_args!("{} [{}]", d.name, d.category.label()),
+                    ),
+                    None => "Off (Classic SDF Fractal)",
+                };
                 stat_row(ui, "Scene", active_label);
 
                 if s.csg_mode != prev_mode {
@@ -4231,14 +4256,18 @@ impl UiContext<'_> {
                             format_args!("{}  Record EXV", ic::STACK),
                         )
                     };
+                    let route = s.exv_routing.sanitized();
                     let exv_tip = if self.is_recording_exv {
                         "Stop recording and finalize the multi-AOV .exv stream file into renders/ (Red = Recording)."
                     } else {
                         fmt_into(
                             &mut self.scratch.tip_buf,
                             format_args!(
-                                "Start recording a {EXV_CHANNEL_COUNT}-channel multi-AOV .exv stream ({}: beauty, albedo, normal, roughness, depth, motion, lossless U32 semantic/instance IDs) into renders/ (Green = Ready).",
+                                "Start recording a {}-channel .exv stream ({} / {} / {}) into renders/ (Green = Ready). Configure routed AOV layers and Beauty source in EXV Media Router below.",
+                                route.channel_count(),
                                 s.exv_profile.label(),
+                                route.preset().label(),
+                                route.beauty_source.label(),
                             ),
                         )
                     };
@@ -4251,11 +4280,13 @@ impl UiContext<'_> {
             render_exv_controls(
                 ui,
                 &mut s.exv_profile,
+                s.exv_routing.sanitized(),
                 ExvUiStatus {
                     recording: self.is_recording_exv,
                     submitted_frames: self.exv_submitted_frames,
                     encoded_frames: self.exv_encoded_frames,
                     bytes_written: self.exv_bytes_written,
+                    beauty_denoised: self.exv_beauty_denoised,
                 },
                 self.scratch,
             );
@@ -4522,23 +4553,43 @@ impl UiContext<'_> {
                 );
             }
         });
+
+        collapsing_section(
+            ui,
+            "sec_media_router",
+            ic::SHARE_NETWORK,
+            "EXV Media Router",
+            |ui| {
+                let s = &mut *self.settings;
+                render_exv_media_router(
+                    ui,
+                    &mut s.exv_profile,
+                    &mut s.exv_routing,
+                    self.is_recording_exv,
+                    self.render_w,
+                    self.render_h,
+                    self.scratch,
+                );
+            },
+        );
     }
 
-    /// Shared dispatcher for [`DockTab::FlightLab`] and [`DockTab::FlightPlayer`].
-    fn ui_flight_tab(
-        &mut self,
-        ui: &mut Ui,
-        render: fn(&mut Ui, &mut crate::flight::ui::FlightUiArgs<'_>),
-    ) {
+    /// Dispatcher for the unified [`DockTab::Flight`] studio panel (pinned Deck + `Generate | Playlist`).
+    fn ui_flight_tab(&mut self, ui: &mut Ui) {
         let mut seek_pose: Option<CameraPose> = None;
+        let mut toggle_flight_path_overlay = false;
         {
             let bus = self.bus;
             let cur_pose = *self.cam_pose;
             let s = &mut *self.settings;
             let is_csg_scene = s.csg_mode != 0;
-            let csg_lod_bias = s.csg_lod_bias;
+            let flight_path_overlay_on = s.overlay.enabled
+                && (s.overlay.kinds & OverlayKind::FlightPath.bit() != 0);
             let mut on_cmd = |cmd: crate::flight::FlightCommand| {
                 bus.emit_ui(UiCommand::Flight(cmd));
+            };
+            let mut on_toggle_overlay = || {
+                toggle_flight_path_overlay = true;
             };
             let mut on_export = || {
                 bus.emit_ui(UiCommand::ExportFlightCsv);
@@ -4549,28 +4600,35 @@ impl UiContext<'_> {
             let mut args = crate::flight::ui::FlightUiArgs {
                 workspace: self.flight_workspace,
                 flight_stats: self.flight,
-                csg_stats: &self.csg_stats,
                 is_csg_scene,
-                csg_lod_bias,
-                crowd_actor_count: self.sim_telemetry.crowd_actors,
                 rt_ms: self.rt_ms,
                 is_counters: &mut s.is_counters,
                 last_is_counts: self.is_counts.as_ref(),
-                active_scene_label: self.active_scene_label,
                 cur_pose,
                 is_recording: self.is_recording,
                 record_frames: self.record_frames,
                 is_recording_exv: self.is_recording_exv,
                 exv_encoded_frames: self.exv_encoded_frames,
                 exv_profile: s.exv_profile,
+                exv_routing: s.exv_routing.sanitized(),
                 time_scale: &mut s.time_scale,
-                cam_smooth_tau: &mut s.cam_smooth_tau,
+                flight_path_overlay_on,
                 label_buf: &mut self.scratch.label_buf,
                 on_command: &mut on_cmd,
+                on_toggle_flight_path_overlay: &mut on_toggle_overlay,
                 on_export_flight_csv: &mut on_export,
                 on_seek_pose: &mut on_seek,
             };
-            render(ui, &mut args);
+            crate::flight::ui::ui_flight_panel(ui, &mut args);
+        }
+        if toggle_flight_path_overlay {
+            let ov = &mut self.settings.overlay;
+            if ov.enabled && (ov.kinds & OverlayKind::FlightPath.bit() != 0) {
+                ov.kinds &= !OverlayKind::FlightPath.bit();
+            } else {
+                ov.enabled = true;
+                ov.kinds |= OverlayKind::FlightPath.bit();
+            }
         }
         if let Some(pose) = seek_pose {
             self.flight_workspace.player.pause();
@@ -4578,14 +4636,6 @@ impl UiContext<'_> {
             *self.cam_pose = pose;
             self.bus.emit_ui(UiCommand::SnapCamera);
         }
-    }
-
-    fn ui_flight_lab_tab(&mut self, ui: &mut Ui) {
-        self.ui_flight_tab(ui, crate::flight::ui::ui_flight_lab);
-    }
-
-    fn ui_flight_player_tab(&mut self, ui: &mut Ui) {
-        self.ui_flight_tab(ui, crate::flight::ui::ui_flight_player);
     }
 
     fn ui_camera_stats(&mut self, ui: &mut Ui) {
@@ -5154,13 +5204,12 @@ fn section_accent(id_salt: &str) -> Color32 {
         "sec_crowd_stats" => Color32::from_rgb(166, 209, 137),
         "sec_traffic_stats" => Color32::from_rgb(232, 178, 84),
         "sec_perf" => Color32::from_rgb(112, 184, 156),
-        "sec_flab_author" => Color32::from_rgb(92, 184, 224),
-        "sec_flab_dynamics" => Color32::from_rgb(104, 192, 186),
-        "sec_flab_contact" => Color32::from_rgb(216, 156, 78),
-        "sec_flab_stats" => Color32::from_rgb(112, 184, 156),
-        "sec_fplay_deck" => Color32::from_rgb(232, 148, 112),
-        "sec_fplay_queue" => Color32::from_rgb(138, 164, 212),
-        "sec_fplay_library" => Color32::from_rgb(166, 209, 137),
+        "sec_flight_contact" => Color32::from_rgb(216, 156, 78),
+        "sec_flight_rig_dyn" => Color32::from_rgb(104, 192, 186),
+        "sec_flight_perf" => Color32::from_rgb(112, 184, 156),
+        "sec_flight_queue" => Color32::from_rgb(138, 164, 212),
+        "sec_flight_library" => Color32::from_rgb(166, 209, 137),
+        "sec_media_router" => Color32::from_rgb(104, 192, 186),
         _ => Color32::from_rgb(142, 149, 163),
     }
 }
@@ -5181,6 +5230,7 @@ const SECTION_GROUPS: &[&[&str]] = &[
         "sec_bloom",
         "sec_split",
         "sec_pt",
+        "sec_media_router",
     ],
     // Camera & Stats panel
     &[
@@ -5192,15 +5242,10 @@ const SECTION_GROUPS: &[&[&str]] = &[
         "sec_traffic_stats",
         "sec_perf",
     ],
-    // Flight Lab panel
-    &[
-        "sec_flab_author",
-        "sec_flab_dynamics",
-        "sec_flab_contact",
-        "sec_flab_stats",
-    ],
-    // Flight Player panel
-    &["sec_fplay_deck", "sec_fplay_queue", "sec_fplay_library"],
+    // Unified Flight panel (Generate mode)
+    &["sec_flight_contact", "sec_flight_rig_dyn", "sec_flight_perf"],
+    // Unified Flight panel (Playlist mode)
+    &["sec_flight_queue", "sec_flight_library"],
 ];
 
 fn section_group_for(id_salt: &str) -> &'static [&'static str] {
@@ -5229,11 +5274,9 @@ fn section_default_open(id_salt: &str) -> bool {
             | "sec_sky"
             | "sec_ocean"
             | "sec_pt"
-            | "sec_flab_author"
-            | "sec_flab_dynamics"
-            | "sec_fplay_deck"
-            | "sec_fplay_queue"
-            | "sec_fplay_library"
+            | "sec_flight_contact"
+            | "sec_flight_queue"
+            | "sec_flight_library"
     )
 }
 
@@ -5606,7 +5649,7 @@ pub(crate) fn prop_row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut 
 
 /// Core property row helper that passes the left label's [`egui::Response`] into `add_contents`
 /// so callers can bind one shared hover tooltip across both label and right-hand control/value.
-fn prop_row_labeled(
+pub(crate) fn prop_row_labeled(
     ui: &mut Ui,
     label: &str,
     suppress_clip_tip: bool,
@@ -5948,6 +5991,7 @@ struct BarSegment {
 #[derive(Clone, Copy)]
 enum PillTone {
     Green,
+    Cyan,
     Amber,
     Red,
     Muted,
@@ -5970,6 +6014,14 @@ fn pill_colors(ui: &Ui, tone: PillTone) -> (Color32, Color32) {
         (PillTone::Green, false) => (
             Color32::from_rgb(18, 92, 52),
             Color32::from_rgb(208, 242, 220),
+        ),
+        (PillTone::Cyan, true) => (
+            Color32::from_rgb(168, 232, 248),
+            Color32::from_rgb(22, 68, 86),
+        ),
+        (PillTone::Cyan, false) => (
+            Color32::from_rgb(14, 86, 108),
+            Color32::from_rgb(206, 238, 248),
         ),
         (PillTone::Amber, true) => (
             Color32::from_rgb(252, 224, 162),
@@ -5998,6 +6050,36 @@ fn pill_colors(ui: &Ui, tone: PillTone) -> (Color32, Color32) {
     }
 }
 
+/// Paints a compact color-coded [`StatusPill`] badge and returns its hover response.
+fn paint_status_pill(ui: &mut Ui, pill: StatusPill<'_>) -> egui::Response {
+    let (pill_fg, pill_bg) = pill_colors(ui, pill.tone);
+    let font = egui::FontId::proportional(10.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(pill.text.to_owned(), font, pill_fg);
+    let max_pill_w = ui.available_width().max(20.0);
+    let pill_w = (galley.size().x + 10.0).min(max_pill_w);
+    let pill_h = 15.0;
+    let (rect, pill_resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 3.0, pill_bg);
+        p.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, pill_fg.gamma_multiply(0.35)),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            (rect.center().x - galley.size().x * 0.5).max(rect.left() + 3.0),
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.with_clip_rect(rect.intersect(ui.clip_rect()))
+            .galley(text_pos, galley, Color32::WHITE);
+    }
+    pill_resp
+}
+
 /// Renders a [`prop_row`] with a compact color-coded status pill (e.g. `CUDA v2`, `CPU SoA`) and
 /// an optional right-aligned trailing metric readout, with a lazily formatted hover tooltip.
 fn stat_badge_row_tip(
@@ -6008,7 +6090,6 @@ fn stat_badge_row_tip(
     tip_buf: &mut String,
     format_tip: impl FnOnce(&mut String),
 ) {
-    let (pill_fg, pill_bg) = pill_colors(ui, pill.tone);
     prop_row_labeled(ui, label, true, |ui, label_resp| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
@@ -6028,31 +6109,7 @@ fn stat_badge_row_tip(
                 }
             }
 
-            let font = egui::FontId::proportional(10.0);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(pill.text.to_owned(), font, pill_fg);
-            let max_pill_w = ui.available_width().max(20.0);
-            let pill_w = (galley.size().x + 10.0).min(max_pill_w);
-            let pill_h = 15.0;
-            let (rect, pill_resp) =
-                ui.allocate_exact_size(egui::vec2(pill_w, pill_h), Sense::hover());
-            if ui.is_rect_visible(rect) {
-                let p = ui.painter();
-                p.rect_filled(rect, 3.0, pill_bg);
-                p.rect_stroke(
-                    rect,
-                    3.0,
-                    egui::Stroke::new(1.0, pill_fg.gamma_multiply(0.35)),
-                    egui::StrokeKind::Inside,
-                );
-                let text_pos = egui::pos2(
-                    (rect.center().x - galley.size().x * 0.5).max(rect.left() + 3.0),
-                    rect.center().y - galley.size().y * 0.5,
-                );
-                p.with_clip_rect(rect.intersect(ui.clip_rect()))
-                    .galley(text_pos, galley, Color32::WHITE);
-            }
+            let pill_resp = paint_status_pill(ui, pill);
             if pill_resp.hovered() {
                 hovered_resp = Some(pill_resp);
             } else if hovered_resp.is_none() && label_resp.hovered() {
@@ -6258,6 +6315,7 @@ struct ExvUiStatus {
     submitted_frames: u64,
     encoded_frames: u64,
     bytes_written: u64,
+    beauty_denoised: bool,
 }
 
 fn render_exv_profile_tooltip(ui: &mut Ui, active_profile: ExvProfile, recording: bool) {
@@ -6292,15 +6350,17 @@ fn render_exv_profile_tooltip(ui: &mut Ui, active_profile: ExvProfile, recording
 }
 
 /// Renders the width-clamped `EXV Profile` selector row and fixed-height `EXV Stream` status
-/// readout row. Both rows always occupy identical height whether idle or recording so toggling
-/// EXV stream capture causes zero vertical layout jump.
+/// readout row inside `Export`. Both rows occupy identical height whether idle or recording so
+/// toggling EXV stream capture causes zero vertical layout jump. Full AOV/Beauty routing lives in
+/// [`render_exv_media_router`].
 fn render_exv_controls(
     ui: &mut Ui,
     profile: &mut ExvProfile,
+    routing: ExvRouting,
     status: ExvUiStatus,
     scratch: &mut UiScratch,
 ) {
-    const PROFILE_ROW_TIP: &str = "Multi-AOV .exv compression preset: Compact (pure-Rust HDR HTJ2K 9/7), Hybrid (10-bit NVENC PQ10 HEVC RGB + 13 bit-exact lossless tiled AOVs, zero FFmpeg; requires NVENC), Lossless (Wavelet53), or Fast (LosslessFast). U32 semantic.id and instance.id are always lossless, and per-frame camera & SDG metadata is embedded inside .exv (FMET).";
+    const PROFILE_ROW_TIP: &str = "Multi-AOV .exv compression preset: Compact (pure-Rust HDR HTJ2K 9/7), Hybrid (10-bit NVENC PQ10 HEVC RGB + lossless Wavelet53 AOVs, zero FFmpeg; requires NVENC), Lossless (Wavelet53), or Fast (LosslessFast). Configure routed AOV layers and Beauty source in EXV Media Router below.";
     prop_row_labeled(ui, "EXV Profile", true, |ui, label_resp| {
         label_resp.on_hover_text(PROFILE_ROW_TIP);
         let combo_w = ui.available_width().max(40.0);
@@ -6324,6 +6384,8 @@ fn render_exv_controls(
         });
     });
 
+    let r = routing.sanitized();
+    let ch_count = r.channel_count();
     let queued = status
         .submitted_frames
         .saturating_sub(status.encoded_frames);
@@ -6350,7 +6412,11 @@ fn render_exv_controls(
     } else {
         let text = fmt_into(
             &mut scratch.label_buf,
-            format_args!("{EXV_CHANNEL_COUNT} AOVs"),
+            format_args!(
+                "{} | {ch_count}ch | {}",
+                r.preset().label(),
+                r.beauty_source.short_label(),
+            ),
         );
         (
             StatusPill {
@@ -6360,17 +6426,34 @@ fn render_exv_controls(
             text,
         )
     };
-    let channel_summary = if profile.is_hybrid() {
-        "10-bit NVENC PQ10 HEVC Beauty RGB + 13 lossless Wavelet53 AOVs (zero FFmpeg) + embedded FMET camera/SDG metadata."
+    let track_summary = if profile.is_hybrid() {
+        format!(
+            "3ch NVENC PQ10 HEVC + {}ch lossless Wavelet53",
+            r.hybrid_aov_count()
+        )
     } else {
-        "F16 beauty/albedo/normal/roughness, F32 depth/motion, lossless U32 semantic/instance IDs + embedded FMET camera/SDG metadata."
+        format!("{ch_count}ch {}", profile.label())
+    };
+    let beauty_summary = if status.recording {
+        if status.beauty_denoised {
+            "OptiX AI Denoised (albedo + normal guides)"
+        } else if r.beauty_source.is_denoised() {
+            "Raw PT (OptiX denoiser unavailable or non-Beauty AOV active)"
+        } else {
+            "Raw Linear PT (selected in EXV Media Router)"
+        }
+    } else if r.beauty_source.is_denoised() {
+        "OptiX AI Denoised (runs on captured EXV frames even under DLSS RR/SR/Off)"
+    } else {
+        "Raw Linear PT (un-denoised color_f32)"
     };
     stat_badge_row_tip(ui, "EXV Stream", pill, summary, &mut scratch.tip_buf, |t| {
         if status.recording {
             let Ok(()) = write!(
                 t,
-                "Recording {EXV_CHANNEL_COUNT}-channel multi-AOV .exv stream ({}).\nEncoded: {}f | Queued: {queued}f | Written: {mb:.2} MB\nChannels: {channel_summary}",
+                "Recording {ch_count}-channel .exv stream ({} / {}).\nBeauty: {beauty_summary}\nTracks: {track_summary}\nEncoded: {}f | Queued: {queued}f | Written: {mb:.2} MB",
                 profile.label(),
+                r.preset().label(),
                 status.encoded_frames,
             ) else {
                 unreachable!("writing to String cannot fail");
@@ -6378,13 +6461,355 @@ fn render_exv_controls(
         } else {
             let Ok(()) = write!(
                 t,
-                "Ready to record {EXV_CHANNEL_COUNT}-channel multi-AOV .exv clips into renders/ ({}).\nChannels: {channel_summary}",
+                "Ready to record {ch_count}-channel .exv clips into renders/ ({} / {}).\nBeauty: {beauty_summary}\nTracks: {track_summary}\nCustomize layers and presets in EXV Media Router below.",
                 profile.label(),
+                r.preset().label(),
             ) else {
                 unreachable!("writing to String cannot fail");
             };
         }
     });
+}
+
+/// Renders the dedicated **EXV Media Router** section inside `Render & Floor`:
+/// Beauty source (`OptiX Denoised` / `Raw Linear`), synced `EXV Profile`, 4 one-click presets
+/// (`Beauty | Depth+MV | Comp/VFX | SDG/ML`), 3 grouped columnar AOV/metadata tables
+/// (`Shading`, `Geometry & Motion`, `IDs & Metadata`), and a live footer telemetry readout.
+fn render_exv_media_router(
+    ui: &mut Ui,
+    profile: &mut ExvProfile,
+    routing: &mut ExvRouting,
+    recording: bool,
+    render_w: u32,
+    render_h: u32,
+    scratch: &mut UiScratch,
+) {
+    const LOCKED_TIP: &str = "Stop EXV recording to modify AOV routing, presets, or Beauty source.";
+    const BEAUTY_SRC_TIP: &str = "Linear Beauty (R/G/B/A) source written to .exv: OptiX Denoised runs the OptiX AI Denoiser (color + albedo + normal) on captured EXV frames even when the viewport uses DLSS RR, DLSS SR, or Off (zero cost when idle). Raw Linear writes un-denoised path-traced color_f32.";
+
+    *routing = routing.sanitized();
+
+    // 1. Top controls: Beauty Source + synced EXV Profile.
+    ui.add_enabled_ui(!recording, |ui| {
+        prop_row_labeled(ui, "Beauty", true, |ui, label_resp| {
+            label_resp.on_hover_text(BEAUTY_SRC_TIP);
+            equal_grid(ui, 2, 2, |ui, idx, w| {
+                let src = ExvBeautySource::ALL[idx];
+                let selected = routing.beauty_source == src;
+                let mut btn = egui::Button::new(
+                    RichText::new(src.label()).size(10.5).color(if selected {
+                        Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    }),
+                )
+                .truncate();
+                if selected {
+                    btn = btn
+                        .fill(active_accent_tint(ui))
+                        .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color));
+                }
+                if ui
+                    .add_sized([w, ROW_H + 2.0], btn)
+                    .on_hover_text(BEAUTY_SRC_TIP)
+                    .on_disabled_hover_text(LOCKED_TIP)
+                    .clicked()
+                {
+                    routing.beauty_source = src;
+                }
+            });
+        });
+
+        prop_row_labeled(ui, "Profile", true, |ui, label_resp| {
+            label_resp.on_hover_text("Synced EXV compression profile (shared with Export above).");
+            let combo_w = ui.available_width().max(40.0);
+            let resp = egui::ComboBox::from_id_salt("exv_router_profile_combo")
+                .width(combo_w)
+                .truncate()
+                .selected_text(profile.label())
+                .show_ui(ui, |ui| {
+                    for p in ExvProfile::ALL {
+                        ui.selectable_value(profile, p, p.label())
+                            .on_hover_text(p.description());
+                    }
+                })
+                .response;
+            let active_profile = *profile;
+            resp.on_hover_ui(|ui| render_exv_profile_tooltip(ui, active_profile, recording))
+                .on_disabled_hover_ui(|ui| {
+                    render_exv_profile_tooltip(ui, active_profile, recording);
+                });
+        });
+
+        ui.add_space(2.0);
+
+        // 2. Preset strip (`Beauty | Depth+MV | Comp/VFX | SDG/ML`).
+        let cur_preset = routing.preset();
+        equal_grid(ui, 4, 4, |ui, idx, w| {
+            let preset = ExvRoutePreset::PRESETS[idx];
+            let active = cur_preset == preset;
+            let mut btn = egui::Button::new(
+                RichText::new(preset.label()).size(10.5).color(if active {
+                    Color32::WHITE
+                } else {
+                    ui.visuals().text_color()
+                }),
+            )
+            .truncate();
+            if active {
+                btn = btn
+                    .fill(active_accent_tint(ui))
+                    .stroke(egui::Stroke::new(1.0, ui.visuals().selection.stroke.color));
+            }
+            if ui
+                .add_sized([w, ROW_H + 3.0], btn)
+                .on_hover_text(preset.description())
+                .on_disabled_hover_text(LOCKED_TIP)
+                .clicked()
+            {
+                routing.apply_preset(preset);
+            }
+        });
+    });
+
+    ui.add_space(3.0);
+
+    // 3. Three tidy grouped columnar AOV & metadata tables.
+    let active_profile = *profile;
+    let aov_track = match active_profile {
+        ExvProfile::Compact => ("HTJ2K", PillTone::Cyan),
+        ExvProfile::Hybrid | ExvProfile::Lossless => ("W53", PillTone::Green),
+        ExvProfile::Fast => ("Fast", PillTone::Green),
+    };
+    let beauty_track = if active_profile.is_hybrid() {
+        ("NVENC", PillTone::Amber)
+    } else {
+        aov_track
+    };
+
+    let render_group_header = |ui: &mut Ui, icon: &str, title: &str| {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("{icon}  {title}"))
+                .size(10.5)
+                .strong()
+                .color(ui.visuals().weak_text_color()),
+        );
+    };
+
+    let render_layer_row = |ui: &mut Ui,
+                            layers: &mut ExvLayerMask,
+                            flag: ExvLayerMask,
+                            locked_on: bool,
+                            name: &str,
+                            dtype_tag: &str,
+                            track: (&str, PillTone),
+                            tip: &str| {
+        let mut enabled = locked_on || layers.contains(flag);
+        let row_w = ui.available_width().max(120.0);
+        let badge_w = 40.0;
+        let dtype_w = 58.0;
+        let left_w = (row_w - badge_w - dtype_w - 8.0).max(40.0);
+
+        ui.horizontal(|ui| {
+            ui.set_max_width(row_w);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            allocate_clamped_ui(
+                ui,
+                egui::vec2(left_w, ROW_H + 2.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_enabled_ui(!recording && !locked_on, |ui| {
+                        let resp = ui
+                            .checkbox(&mut enabled, RichText::new(name).size(11.0))
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(if recording { LOCKED_TIP } else { tip });
+                        if resp.changed() && !locked_on {
+                            layers.set(flag, enabled);
+                        }
+                    });
+                },
+            );
+            allocate_clamped_ui(
+                ui,
+                egui::vec2(dtype_w, ROW_H + 2.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let col = if enabled {
+                        ui.visuals().text_color()
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(RichText::new(dtype_tag).size(10.0).monospace().color(col))
+                        .on_hover_text(tip);
+                },
+            );
+            allocate_clamped_ui(
+                ui,
+                egui::vec2(badge_w, ROW_H + 2.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    let pill = if enabled {
+                        StatusPill {
+                            text: track.0,
+                            tone: track.1,
+                        }
+                    } else {
+                        StatusPill {
+                            text: "Off",
+                            tone: PillTone::Muted,
+                        }
+                    };
+                    paint_status_pill(ui, pill).on_hover_text(tip);
+                },
+            );
+        });
+    };
+
+    render_group_header(ui, ic::SUN, "Shading");
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::BEAUTY,
+        true,
+        "Beauty",
+        "RGBA F16",
+        beauty_track,
+        "Linear Beauty RGBA (R, G, B, A — F16). Always ON so R/G/B stay at indices 0..3 and A guarantees >= 1 lossless AOV channel for Hybrid NVENC.",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::ALBEDO,
+        false,
+        "Albedo",
+        "RGB F16",
+        aov_track,
+        "Primary-hit linear surface Albedo (albedo.R, albedo.G, albedo.B — F16). Disable to skip GPU albedo readback.",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::NORMAL,
+        false,
+        "Normal",
+        "XYZ F16",
+        aov_track,
+        "Primary-hit shading Normal (normal.X, normal.Y, normal.Z — F16).",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::ROUGHNESS,
+        false,
+        "Roughness",
+        "R F16",
+        aov_track,
+        "Primary-hit material Roughness (roughness — F16).",
+    );
+
+    render_group_header(ui, ic::COMPASS, "Geometry & Motion");
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::DEPTH,
+        false,
+        "Depth",
+        "Z F32",
+        aov_track,
+        "Primary-hit linear view depth in metres (depth.Z — F32). Disable to skip depth readback.",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::MOTION,
+        false,
+        "Motion",
+        "XY F32",
+        aov_track,
+        "Backward screen-space optical flow vectors (motion.X, motion.Y — F32). Disable to skip motion readback.",
+    );
+
+    render_group_header(ui, ic::STACK, "IDs & Metadata");
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::SEMANTIC_ID,
+        false,
+        "Semantic ID",
+        "U32 Exact",
+        ("Exact", PillTone::Green),
+        "Bit-exact lossless per-pixel semantic class ID (semantic.id — U32).",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::INSTANCE_ID,
+        false,
+        "Instance ID",
+        "U32 Exact",
+        ("Exact", PillTone::Green),
+        "Bit-exact lossless per-pixel logical object / instance ID + Cryptomatte manifest (instance.id — U32).",
+    );
+    render_layer_row(
+        ui,
+        &mut routing.layers,
+        ExvLayerMask::SDG_META,
+        false,
+        "SDG Meta",
+        "FMET",
+        ("FMET", PillTone::Cyan),
+        "Embedded per-frame camera intrinsics/extrinsics + ray-occluded actor keypoints/BBoxes inside .exv FMET/MetaFooter. Disable to skip per-frame SDG extraction.",
+    );
+
+    // 4. Live footer telemetry row (channels, raw MB/frame, track split).
+    ui.add_space(3.0);
+    ui.separator();
+    let r = routing.sanitized();
+    let ch = r.channel_count();
+    let layer_n = r.layers.layer_count();
+    let raw_mb = r.estimated_raw_mb_per_frame(render_w.max(1), render_h.max(1));
+    let split_text = if active_profile.is_hybrid() {
+        fmt_into(
+            &mut scratch.label_buf,
+            format_args!(
+                "{ch}ch ({raw_mb:.1} MB/f) | 3 NVENC + {} W53",
+                r.hybrid_aov_count()
+            ),
+        )
+    } else {
+        fmt_into(
+            &mut scratch.label_buf,
+            format_args!("{ch}ch ({raw_mb:.1} MB/f) | {ch} {}", aov_track.0),
+        )
+    };
+    let footer_pill = StatusPill {
+        text: r.preset().label(),
+        tone: if r.preset() == ExvRoutePreset::Custom {
+            PillTone::Amber
+        } else {
+            PillTone::Cyan
+        },
+    };
+    stat_badge_row_tip(
+        ui,
+        "Route",
+        footer_pill,
+        split_text,
+        &mut scratch.tip_buf,
+        |t| {
+            let Ok(()) = write!(
+                t,
+                "Active route: {} ({ch} pixel channels, {layer_n} layers enabled).\nUncompressed payload at {render_w}x{render_h}: {raw_mb:.2} MiB/frame ({} B/px).\nBeauty: {} | Profile: {}.",
+                r.preset().label(),
+                r.raw_bytes_per_pixel(),
+                r.beauty_source.label(),
+                active_profile.label(),
+            ) else {
+                unreachable!("writing to String cannot fail");
+            };
+        },
+    );
 }
 
 fn asset_category_icon(cat: AssetCategory) -> &'static str {
@@ -8370,8 +8795,113 @@ mod tests {
         for id in ["gundo_osm", "marina", "sf_house_of_ai"] {
             assert!(by_id(id).is_some(), "{id} is a real-world scene");
         }
-        for id in ["gundo", "inspector"] {
+        for id in ["csg_basics", "gundo", "inspector"] {
             assert_eq!(by_id(id), None, "{id} is synthetic: no invented coordinates");
+        }
+    }
+
+    #[test]
+    fn scene_icons_and_canonical_category_order_cover_all_registered_scenes() {
+        let descs = crate::csg_scene_host::default_scene_descriptors();
+        let ids: Vec<&str> = descs.iter().map(|d| d.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "csg_basics",
+                "inspector",
+                "proving_ground_marina",
+                "proving_ground_soma",
+                "gundo",
+                "gundo_osm",
+                "marina",
+                "sf_house_of_ai",
+            ],
+            "registry must remain in canonical simple -> complex order"
+        );
+        assert_eq!(scene_icon("csg_basics"), ic::SHAPES);
+        assert_eq!(scene_icon("proving_ground_soma"), ic::ROAD_HORIZON);
+        for d in &descs {
+            assert_ne!(
+                scene_icon(d.id),
+                ic::GLOBE,
+                "registered scene `{}` must have a distinct icon instead of fallback GLOBE",
+                d.id
+            );
+            assert!(!d.category.label().is_empty());
+        }
+        // Categories must be monotonically non-decreasing: Studio <= ProvingGround <= World.
+        for pair in descs.windows(2) {
+            assert!(
+                pair[0].category <= pair[1].category,
+                "category order regression: {} ({:?}) before {} ({:?})",
+                pair[0].id,
+                pair[0].category,
+                pair[1].id,
+                pair[1].category
+            );
+        }
+    }
+
+    #[test]
+    fn media_router_width_clamp_and_zero_height_jump_all_themes() {
+        for panel_w in [240.0_f32, 300.0, 360.0] {
+            for theme in [UiTheme::Obsidian, UiTheme::Light] {
+                for init_profile in [ExvProfile::Hybrid, ExvProfile::Compact] {
+                    let ctx = egui::Context::default();
+                    install_fonts(&ctx);
+                    let _dock_style = theme.apply(&ctx);
+                    let sc = ctx.global_style().spacing.scroll;
+                    let bar_reserve = sc.bar_outer_margin + sc.bar_width + sc.bar_inner_margin + 2.0;
+                    let inner_w = (panel_w - bar_reserve).max(120.0);
+
+                    let measure = |recording: bool| -> (f32, f32) {
+                        let mut profile = init_profile;
+                        let mut routing = ExvRouting::default();
+                        let mut scratch = UiScratch::default();
+                        let mut used_h = 0.0_f32;
+                        let mut max_right = 0.0_f32;
+                        for _ in 0..2 {
+                            let raw = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(panel_w, 600.0),
+                                )),
+                                ..Default::default()
+                            };
+                            let out = ctx.run_ui(raw, |ui| {
+                                dock_scroll(ui, |ui| {
+                                    let top = ui.cursor().top();
+                                    render_exv_media_router(
+                                        ui,
+                                        &mut profile,
+                                        &mut routing,
+                                        recording,
+                                        1920,
+                                        1080,
+                                        &mut scratch,
+                                    );
+                                    used_h = ui.cursor().top() - top;
+                                    max_right = ui.min_rect().right();
+                                });
+                            });
+                            out.drop_without_applying_deltas();
+                        }
+                        (used_h, max_right)
+                    };
+
+                    let (idle_h, idle_r) = measure(false);
+                    let (rec_h, rec_r) = measure(true);
+                    assert!(idle_h > 0.0);
+                    assert!(
+                        (rec_h - idle_h).abs() <= 1e-3,
+                        "{theme:?} {init_profile:?} panel_w={panel_w}: Media Router height jumped on record ({idle_h} -> {rec_h})"
+                    );
+                    assert!(
+                        idle_r <= inner_w + 0.5 && rec_r <= inner_w + 0.5,
+                        "{theme:?} {init_profile:?} panel_w={panel_w}: Media Router overflowed inner_w={inner_w} (idle={idle_r}, rec={rec_r})"
+                    );
+                }
+            }
         }
     }
 
@@ -8719,7 +9249,7 @@ mod tests {
                     dock_scroll(ui, |ui| {
                         collapsing_section(
                             ui,
-                            "sec_flab_author",
+                            "sec_flight_contact",
                             ic::PAPER_PLANE_TILT,
                             "Flight Authoring",
                             |ui| {
@@ -8850,7 +9380,7 @@ mod tests {
                     dock_scroll(ui, |ui| {
                         collapsing_section(
                             ui,
-                            "sec_flab_dynamics",
+                            "sec_flight_queue",
                             ic::SLIDERS_HORIZONTAL,
                             "Camera Dynamics",
                             |ui| {
@@ -9727,6 +10257,7 @@ mod tests {
 
                     let measure = |status: ExvUiStatus| -> (f32, f32) {
                         let mut profile = init_profile;
+                        let routing = ExvRouting::default();
                         let mut scratch = UiScratch::default();
                         let mut used_h = 0.0_f32;
                         let mut max_right = 0.0_f32;
@@ -9741,7 +10272,13 @@ mod tests {
                             let out = ctx.run_ui(raw, |ui| {
                                 dock_scroll(ui, |ui| {
                                     let top = ui.cursor().top();
-                                    render_exv_controls(ui, &mut profile, status, &mut scratch);
+                                    render_exv_controls(
+                                        ui,
+                                        &mut profile,
+                                        routing,
+                                        status,
+                                        &mut scratch,
+                                    );
                                     used_h = ui.cursor().top() - top;
                                     max_right = ui.min_rect().right();
                                 });
@@ -9757,6 +10294,7 @@ mod tests {
                         submitted_frames: 245,
                         encoded_frames: 240,
                         bytes_written: 1_234_567_890,
+                        beauty_denoised: true,
                     });
 
                     assert!(idle_h > 0.0);

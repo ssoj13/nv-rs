@@ -5881,9 +5881,28 @@ mod tests {
     fn scene_registry_exposes_all_scenes_and_variants() {
         let descs = default_scene_descriptors();
         let ids: Vec<&str> = descs.iter().map(|d| d.id).collect();
-        // The scenes nv-demo relies on must be present; csg-rs may register more.
-        for id in ["gundo", "gundo_osm", "marina", "sf_house_of_ai", "inspector"] {
+        // The scenes nv-demo relies on must be present in canonical simple -> complex order.
+        for id in [
+            "csg_basics",
+            "inspector",
+            "proving_ground_marina",
+            "proving_ground_soma",
+            "gundo",
+            "gundo_osm",
+            "marina",
+            "sf_house_of_ai",
+        ] {
             assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+        for pair in descs.windows(2) {
+            assert!(
+                pair[0].category <= pair[1].category,
+                "scene registry category order regression: {} ({:?}) before {} ({:?})",
+                pair[0].id,
+                pair[0].category,
+                pair[1].id,
+                pair[1].category
+            );
         }
         let inspector = descs.iter().find(|d| d.id == "inspector").expect("inspector");
         assert!(inspector.variant_labels.len() >= 45);

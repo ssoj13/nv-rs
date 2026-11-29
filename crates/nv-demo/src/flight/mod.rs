@@ -246,13 +246,83 @@ pub struct FlightCommandOutcome {
     pub request_auto_plan: bool,
 }
 
-/// Single source of truth shared between the **Flight Player** and **Flight Lab** dock panels.
+/// Active sub-mode inside the unified **Flight** studio dock panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlightPanelTab {
+    /// Author & tune flights (Auto Plan, Manual Keyframes, Contact Sheet, Rig & Dynamics, Perf).
+    #[default]
+    Generate,
+    /// Manage multi-track Playlist Queue and browse the Flight Library.
+    Playlist,
+}
+
+/// Category filter chip inside the unified **Flight Library** browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FlightLibraryFilter {
+    /// Show Curated, Repo, User tracks and Saved Playlists together.
+    #[default]
+    All,
+    /// Show scene-curated rails only.
+    Curated,
+    /// Show repository tracks (`assets/flights`) only.
+    Repo,
+    /// Show user-saved tracks (`~/.nv-rs/flights`) only.
+    User,
+    /// Show saved `*.fnav-playlist.json` playlists only.
+    Playlists,
+}
+
+impl FlightLibraryFilter {
+    /// Ordered filter chips rendered in the Flight Library header.
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Curated,
+        Self::Repo,
+        Self::User,
+        Self::Playlists,
+    ];
+
+    /// Short label rendered on the filter chip.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Curated => "Cur",
+            Self::Repo => "Repo",
+            Self::User => "User",
+            Self::Playlists => "PL",
+        }
+    }
+
+    /// Plain-language tooltip describing the filter chip.
+    #[must_use]
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::All => "Show all curated rails, repo/user tracks, and saved playlists.",
+            Self::Curated => "Show built-in curated rails for the active scene.",
+            Self::Repo => "Show saved tracks from assets/flights/.",
+            Self::User => "Show saved tracks from ~/.nv-rs/flights/.",
+            Self::Playlists => "Show saved multi-track playlist files (*.fnav-playlist.json).",
+        }
+    }
+}
+
+/// Single source of truth shared across the unified **Flight** studio dock panel (pinned Deck +
+/// `Generate | Playlist` modes).
 #[derive(Clone, Debug, Default)]
 pub struct FlightWorkspace {
     /// Winamp-style playlist player and library index.
     pub player: player::FlightPlayer,
     /// Flight Lab manual keyframe authoring and live `camera-guide-rs` dynamics state.
     pub lab: lab::FlightLabState,
+    /// Active mode inside the unified `DockTab::Flight` panel (`Generate` vs `Playlist`).
+    pub panel_tab: FlightPanelTab,
+    /// Active category filter inside the `Playlist -> Flight Library` section.
+    pub library_filter: FlightLibraryFilter,
+    /// Queue slot index currently expanded to show inline `Transition` + `Hold` controls.
+    pub expanded_queue_slot: Option<usize>,
+    /// True when the most recent status update originated from Lab authoring rather than Player.
+    last_status_from_lab: bool,
 }
 
 impl FlightWorkspace {
@@ -262,6 +332,37 @@ impl FlightWorkspace {
         Self {
             player: player::FlightPlayer::new(repo_dir, user_dir),
             lab: lab::FlightLabState::new(),
+            panel_tab: FlightPanelTab::Generate,
+            library_filter: FlightLibraryFilter::All,
+            expanded_queue_slot: None,
+            last_status_from_lab: false,
+        }
+    }
+
+    /// Returns the single most recent non-empty status message across Lab authoring and Player.
+    #[must_use]
+    pub fn active_status_msg(&self) -> &str {
+        if self.last_status_from_lab {
+            if !self.lab.status_msg.is_empty() {
+                &self.lab.status_msg
+            } else {
+                &self.player.status_msg
+            }
+        } else if !self.player.status_msg.is_empty() {
+            &self.player.status_msg
+        } else {
+            &self.lab.status_msg
+        }
+    }
+
+    /// Returns the display title used when staging or previewing [`Self::lab`]'s current track.
+    #[must_use]
+    fn lab_preview_title(&self) -> String {
+        let trimmed = self.lab.track_name.trim();
+        if trimmed.is_empty() {
+            "Lab Preview".to_string()
+        } else {
+            trimmed.to_string()
         }
     }
 
@@ -272,6 +373,17 @@ impl FlightWorkspace {
         cur_pose: CameraPose,
     ) -> FlightCommandOutcome {
         let mut out = FlightCommandOutcome::default();
+        self.last_status_from_lab = matches!(
+            cmd,
+            FlightCommand::LabGenerateAutoPlan
+                | FlightCommand::LabAddKeyframe
+                | FlightCommand::LabPopKeyframe
+                | FlightCommand::LabClearKeyframes
+                | FlightCommand::LabBuildManualTrack
+                | FlightCommand::LabPreviewTrack
+                | FlightCommand::LabApplyLimitsToActive
+                | FlightCommand::LabSaveTrack { .. }
+        );
         match cmd {
             FlightCommand::Play => {
                 if self.player.play() {
@@ -308,8 +420,28 @@ impl FlightWorkspace {
                     }
                 }
             }
-            FlightCommand::RemovePlaylistEntry(idx) => self.player.remove(idx),
-            FlightCommand::ReorderPlaylist { from, to } => self.player.reorder(from, to),
+            FlightCommand::RemovePlaylistEntry(idx) => {
+                self.player.remove(idx);
+                self.expanded_queue_slot = match self.expanded_queue_slot {
+                    Some(exp) if exp == idx => None,
+                    Some(exp) if exp > idx => Some(exp - 1),
+                    other => other,
+                };
+            }
+            FlightCommand::ReorderPlaylist { from, to } => {
+                self.player.reorder(from, to);
+                if let Some(exp) = self.expanded_queue_slot {
+                    self.expanded_queue_slot = if exp == from {
+                        Some(to.min(self.player.queue.len().saturating_sub(1)))
+                    } else if from < to && exp > from && exp <= to {
+                        Some(exp - 1)
+                    } else if to < from && exp >= to && exp < from {
+                        Some(exp + 1)
+                    } else {
+                        Some(exp)
+                    };
+                }
+            }
             FlightCommand::SetEntryTransition { idx, transition } => {
                 self.player.set_entry_transition(idx, transition);
             }
@@ -346,6 +478,7 @@ impl FlightWorkspace {
             }
             FlightCommand::LoadPlaylistFile(path) => match self.player.load_playlist(&path) {
                 Ok(_) => {
+                    self.expanded_queue_slot = None;
                     self.player.play();
                     out.snap_cam = true;
                     out.reset_stats = true;
@@ -379,18 +512,23 @@ impl FlightWorkspace {
             FlightCommand::LabAddKeyframe => self.lab.push_pose(cur_pose),
             FlightCommand::LabPopKeyframe => self.lab.pop_keyframe(),
             FlightCommand::LabClearKeyframes => self.lab.clear_keyframes(),
-            FlightCommand::LabBuildManualTrack => {
-                if let Err(err) = self.lab.build_manual_track() {
+            FlightCommand::LabBuildManualTrack => match self.lab.build_manual_track() {
+                Ok(track) => {
+                    if self.player.recording_playlist.is_none()
+                        && matches!(self.player.state, player::PlayerState::Idle)
+                    {
+                        let track_clone = track.clone();
+                        let title = self.lab_preview_title();
+                        self.player.stage_lab_track(title, track_clone, None);
+                    }
+                }
+                Err(err) => {
                     self.lab.status_msg = format!("Build failed: {err}");
                 }
-            }
+            },
             FlightCommand::LabPreviewTrack => {
                 if let Some(track) = self.lab.preview_track.clone() {
-                    let title = if self.lab.track_name.trim().is_empty() {
-                        "Lab Preview".to_string()
-                    } else {
-                        self.lab.track_name.trim().to_string()
-                    };
+                    let title = self.lab_preview_title();
                     self.player
                         .preview_lab_track(title, track, self.lab.preview_plan.clone());
                     out.snap_cam = true;
@@ -538,6 +676,7 @@ impl FlightWorkspace {
     /// Returns `true` when a newly generated [`flight_navigator::fnav_plan::RailPlan`] became
     /// ready and was installed into [`Self::lab`], `false` for stage progress or error updates.
     pub fn apply_auto_plan_event(&mut self, ev: oracle::AutoPlanEvent) -> bool {
+        self.last_status_from_lab = true;
         match ev {
             oracle::AutoPlanEvent::Stage(stage) => {
                 self.lab.auto_plan_stage = stage;
@@ -550,6 +689,14 @@ impl FlightWorkspace {
                 elapsed_ms,
             } => {
                 self.lab.apply_auto_plan(scene_id, *plan, elapsed_ms);
+                if self.player.recording_playlist.is_none()
+                    && matches!(self.player.state, player::PlayerState::Idle)
+                    && let Some(track) = self.lab.preview_track.clone()
+                {
+                    let title = self.lab_preview_title();
+                    self.player
+                        .stage_lab_track(title, track, self.lab.preview_plan.clone());
+                }
                 true
             }
             oracle::AutoPlanEvent::Failed(err) => {

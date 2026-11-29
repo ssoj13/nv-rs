@@ -220,11 +220,6 @@ impl FlightStats {
         });
     }
 
-    /// The newest accumulated frame.
-    pub fn latest(&self) -> Option<&PerfSample> {
-        (self.len > 0).then(|| &self.samples[(self.head + FLIGHT_CAP - 1) % FLIGHT_CAP])
-    }
-
     /// Accumulated frames, oldest first.
     pub fn samples(&self) -> impl Iterator<Item = &PerfSample> {
         let start = (self.head + FLIGHT_CAP - self.len) % FLIGHT_CAP;

@@ -42,6 +42,7 @@ fn activity_captures_memcpy_records() {
             .any(|r| matches!(r, ActivityRecord::Memcpy { bytes, .. } if *bytes >= 4096)),
         "expected at least one Memcpy activity record >= 4096 bytes, got {records:?}"
     );
+    profiler.close().expect("explicit close");
 }
 
 #[test]
@@ -71,6 +72,7 @@ fn subscriber_captures_driver_api_callbacks() {
         hits.load(Ordering::Relaxed) > 0,
         "expected DriverApi callbacks"
     );
+    sub.close().expect("explicit close");
 }
 
 #[test]

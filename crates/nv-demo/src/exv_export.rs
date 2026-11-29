@@ -68,6 +68,7 @@ pub const EXV_HYBRID_AOV_COUNT: usize = EXV_CHANNEL_COUNT - 3;
 /// Indices `0..3` are always top-level `"R"`, `"G"`, `"B"` (`F16`), matching [`EXV_RGB_INDICES`]
 /// and `exv_format::Header::rgb_triad` so RGB-bound perceptual `YCbCr` (`Compact`), Hybrid HEVC
 /// (`Hybrid`), and EXR/EXV viewers resolve primary linear Beauty colour deterministically.
+#[cfg(test)]
 pub const EXV_CHANNELS: [(&str, Dtype); EXV_CHANNEL_COUNT] = [
     ("R", Dtype::F16),
     ("G", Dtype::F16),
@@ -109,17 +110,29 @@ pub const EXV_HYBRID_CRF: u8 = 22;
 const CH_R: usize = 0;
 const CH_G: usize = 1;
 const CH_B: usize = 2;
+#[cfg(test)]
 const CH_A: usize = 3;
+#[cfg(test)]
 const CH_ALBEDO_R: usize = 4;
+#[cfg(test)]
 const CH_ALBEDO_G: usize = 5;
+#[cfg(test)]
 const CH_ALBEDO_B: usize = 6;
+#[cfg(test)]
 const CH_NORMAL_X: usize = 7;
+#[cfg(test)]
 const CH_NORMAL_Y: usize = 8;
+#[cfg(test)]
 const CH_NORMAL_Z: usize = 9;
+#[cfg(test)]
 const CH_ROUGHNESS: usize = 10;
+#[cfg(test)]
 const CH_DEPTH_Z: usize = 11;
+#[cfg(test)]
 const CH_MOTION_X: usize = 12;
+#[cfg(test)]
 const CH_MOTION_Y: usize = 13;
+#[cfg(test)]
 const CH_SEMANTIC_ID: usize = 14;
 const CH_INSTANCE_ID: usize = 15;
 
@@ -319,6 +332,8 @@ pub struct ExvClipMetadata {
     pub projection: String,
     /// Recording profile used for this clip.
     pub profile: ExvProfile,
+    /// Active Media Router layer mask and Beauty source baked into this clip's header/stream.
+    pub routing: ExvRouting,
     /// `true` when linear Beauty (`R/G/B/A`) came from the denoiser output; `false` for raw PT.
     pub beauty_denoised: bool,
     /// Optional object/instance manifest entries `(name, instance_id)` stored as OpenEXR
@@ -326,23 +341,558 @@ pub struct ExvClipMetadata {
     pub instance_manifest: Vec<(String, u32)>,
 }
 
+/// Bitflag mask of logical AOV and metadata layers routed into an `.exv` stream.
+///
+/// [`Self::BEAUTY`] (`R, G, B, A` F16) is always forced on by [`Self::sanitized`] so `"R"`, `"G"`,
+/// `"B"` remain locked at channel indices `0..3` and `"A"` guarantees at least one non-RGB AOV
+/// channel for [`ExvProfile::Hybrid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExvLayerMask(u32);
+
+impl ExvLayerMask {
+    /// Linear Beauty RGBA (`R, G, B, A` F16 — 4 channels; always enabled).
+    pub const BEAUTY: Self = Self(1 << 0);
+    /// Linear surface Albedo RGB (`albedo.R, albedo.G, albedo.B` F16 — 3 channels).
+    pub const ALBEDO: Self = Self(1 << 1);
+    /// Shading Normal XYZ (`normal.X, normal.Y, normal.Z` F16 — 3 channels).
+    pub const NORMAL: Self = Self(1 << 2);
+    /// Surface Roughness (`roughness` F16 — 1 channel).
+    pub const ROUGHNESS: Self = Self(1 << 3);
+    /// Primary-hit linear Depth (`depth.Z` F32 — 1 channel).
+    pub const DEPTH: Self = Self(1 << 4);
+    /// Backward pixel optical flow (`motion.X, motion.Y` F32 — 2 channels).
+    pub const MOTION: Self = Self(1 << 5);
+    /// Bit-exact lossless Semantic class ID (`semantic.id` U32 — 1 channel).
+    pub const SEMANTIC_ID: Self = Self(1 << 6);
+    /// Bit-exact lossless Logical/Instance ID (`instance.id` U32 — 1 channel).
+    pub const INSTANCE_ID: Self = Self(1 << 7);
+    /// Embedded per-frame `FMET`/`MetaFooter` camera + actor BBox/keypoint SDG metadata.
+    pub const SDG_META: Self = Self(1 << 8);
+
+    /// All valid layer bits combined.
+    pub const ALL_BITS: u32 = Self::BEAUTY.0
+        | Self::ALBEDO.0
+        | Self::NORMAL.0
+        | Self::ROUGHNESS.0
+        | Self::DEPTH.0
+        | Self::MOTION.0
+        | Self::SEMANTIC_ID.0
+        | Self::INSTANCE_ID.0
+        | Self::SDG_META.0;
+
+    /// `Beauty` preset: 4 channels (`R, G, B, A`).
+    pub const PRESET_BEAUTY: Self = Self::BEAUTY;
+    /// `Depth+MV` preset: 7 channels (`R, G, B, A, depth.Z, motion.X, motion.Y`).
+    pub const PRESET_DEPTH_MV: Self = Self(Self::BEAUTY.0 | Self::DEPTH.0 | Self::MOTION.0);
+    /// `Comp/VFX` preset: 14 channels (`Beauty + Albedo + Normal + Roughness + Depth + Motion`).
+    pub const PRESET_COMP_VFX: Self = Self(
+        Self::BEAUTY.0
+            | Self::ALBEDO.0
+            | Self::NORMAL.0
+            | Self::ROUGHNESS.0
+            | Self::DEPTH.0
+            | Self::MOTION.0,
+    );
+    /// `SDG/ML` preset (default): all 16 AOV channels + embedded `FMET` camera/actor SDG metadata.
+    pub const PRESET_SDG_ML: Self = Self(Self::ALL_BITS);
+
+    /// Constructs a sanitized mask from raw bits (always enforcing [`Self::BEAUTY`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_bits_sanitized(bits: u32) -> Self {
+        Self((bits & Self::ALL_BITS) | Self::BEAUTY.0)
+    }
+
+    /// Raw bit representation.
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns a valid mask with unknown bits cleared and [`Self::BEAUTY`] always enabled.
+    #[inline]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self::from_bits_sanitized(self.0)
+    }
+
+    /// Returns `true` when all bits in `flag` are set.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// Sets or clears `flag`, preserving the [`Self::BEAUTY`] always-on invariant.
+    #[inline]
+    pub fn set(&mut self, flag: Self, enabled: bool) {
+        if enabled {
+            self.0 |= flag.0;
+        } else {
+            self.0 &= !flag.0;
+        }
+        *self = self.sanitized();
+    }
+
+    /// Number of enabled logical layers (including `BEAUTY` and optional `SDG_META`).
+    #[inline]
+    #[must_use]
+    pub const fn layer_count(self) -> u32 {
+        self.sanitized().0.count_ones()
+    }
+}
+
+impl Default for ExvLayerMask {
+    #[inline]
+    fn default() -> Self {
+        Self::PRESET_SDG_ML
+    }
+}
+
+/// Linear Beauty (`R, G, B, A`) source written into `.exv` recordings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExvBeautySource {
+    /// Run the OptiX AI Denoiser (`color + albedo + normal -> denoised_f32`) on captured `.exv`
+    /// frames even when the viewport uses `DLSS RR`, `DLSS SR`, or `Off` (zero cost when idle).
+    #[default]
+    OptixDenoised,
+    /// Write raw un-denoised linear path-traced `color_f32`.
+    RawLinear,
+}
+
+impl ExvBeautySource {
+    /// Selectable Beauty sources in UI order.
+    pub const ALL: [Self; 2] = [Self::OptixDenoised, Self::RawLinear];
+
+    /// Full UI label.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OptixDenoised => "OptiX Denoised",
+            Self::RawLinear => "Raw Linear",
+        }
+    }
+
+    /// Compact summary tag for status rows and Flight Player summary lines.
+    #[inline]
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::OptixDenoised => "Denoised",
+            Self::RawLinear => "Raw",
+        }
+    }
+
+    /// `true` when the OptiX AI Denoiser should produce clean linear Beauty for `.exv` frames.
+    #[inline]
+    #[must_use]
+    pub const fn is_denoised(self) -> bool {
+        matches!(self, Self::OptixDenoised)
+    }
+}
+
+/// Named one-click AOV routing preset in the EXV Media Router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExvRoutePreset {
+    /// 4 channels (`R, G, B, A`).
+    Beauty,
+    /// 7 channels (`Beauty + Depth + Motion`).
+    DepthMv,
+    /// 14 channels (`Beauty + Albedo + Normal + Roughness + Depth + Motion`).
+    CompVfx,
+    /// 16 channels + `FMET` camera/actor SDG metadata (canonical SDG default).
+    SdgMl,
+    /// Any custom combination of layers outside the 4 standard presets.
+    Custom,
+}
+
+impl ExvRoutePreset {
+    /// The 4 selectable one-click presets in UI order.
+    pub const PRESETS: [Self; 4] = [Self::Beauty, Self::DepthMv, Self::CompVfx, Self::SdgMl];
+
+    /// Exact layer mask for a standard preset (`Custom` falls back to `PRESET_SDG_ML`).
+    #[inline]
+    #[must_use]
+    pub const fn mask(self) -> ExvLayerMask {
+        match self {
+            Self::Beauty => ExvLayerMask::PRESET_BEAUTY,
+            Self::DepthMv => ExvLayerMask::PRESET_DEPTH_MV,
+            Self::CompVfx => ExvLayerMask::PRESET_COMP_VFX,
+            Self::SdgMl | Self::Custom => ExvLayerMask::PRESET_SDG_ML,
+        }
+    }
+
+    /// Auto-detects the matching preset for `mask`, or [`Self::Custom`] if none matches.
+    #[inline]
+    #[must_use]
+    pub const fn from_mask(mask: ExvLayerMask) -> Self {
+        let bits = mask.sanitized().bits();
+        if bits == ExvLayerMask::PRESET_BEAUTY.bits() {
+            Self::Beauty
+        } else if bits == ExvLayerMask::PRESET_DEPTH_MV.bits() {
+            Self::DepthMv
+        } else if bits == ExvLayerMask::PRESET_COMP_VFX.bits() {
+            Self::CompVfx
+        } else if bits == ExvLayerMask::PRESET_SDG_ML.bits() {
+            Self::SdgMl
+        } else {
+            Self::Custom
+        }
+    }
+
+    /// Short display name for preset buttons and summary badges.
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Beauty => "Beauty",
+            Self::DepthMv => "Depth+MV",
+            Self::CompVfx => "Comp/VFX",
+            Self::SdgMl => "SDG/ML",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Machine-readable identifier recorded in `.exv` OpenEXR metadata.
+    #[inline]
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Beauty => "beauty",
+            Self::DepthMv => "depth_mv",
+            Self::CompVfx => "comp_vfx",
+            Self::SdgMl => "sdg_ml",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// Plain-English tooltip describing what the preset routes.
+    #[inline]
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Beauty => "4 ch: Linear Beauty RGBA (F16) only — smallest files and fastest GPU readback.",
+            Self::DepthMv => "7 ch: Beauty RGBA + Depth (F32) + Optical Flow Motion (F32) for reprojection & temporal pipelines.",
+            Self::CompVfx => "14 ch: Beauty + Albedo + Normal + Roughness + Depth + Motion for Nuke/VFX compositing (skips U32 IDs & SDG metadata).",
+            Self::SdgMl => "16 ch + FMET: Complete ML/SDG ground truth including lossless U32 semantic/instance IDs and embedded per-frame camera/keypoint metadata.",
+            Self::Custom => "Custom subset of AOV layers and metadata.",
+        }
+    }
+}
+
+/// Persisted EXV Media Router configuration stored in `DemoSettings::exv_routing`.
+///
+/// Defaults to [`ExvLayerMask::PRESET_SDG_ML`] (16 ch + FMET) and
+/// [`ExvBeautySource::OptixDenoised`] so legacy configs stay 100% backward-compatible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExvRouting {
+    /// Enabled logical AOV & metadata layers (`BEAUTY` is always enforced on).
+    pub layers: ExvLayerMask,
+    /// Linear Beauty source (`OptixDenoised` vs `RawLinear`).
+    pub beauty_source: ExvBeautySource,
+}
+
+impl Default for ExvRouting {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            layers: ExvLayerMask::PRESET_SDG_ML,
+            beauty_source: ExvBeautySource::OptixDenoised,
+        }
+    }
+}
+
+impl ExvRouting {
+    /// Constructs a sanitized routing configuration from `layers` and `beauty_source`.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub const fn new(layers: ExvLayerMask, beauty_source: ExvBeautySource) -> Self {
+        Self {
+            layers: layers.sanitized(),
+            beauty_source,
+        }
+    }
+
+    /// Returns a sanitized copy (`BEAUTY` always on, unknown bits cleared).
+    #[inline]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self {
+            layers: self.layers.sanitized(),
+            beauty_source: self.beauty_source,
+        }
+    }
+
+    /// Auto-detected [`ExvRoutePreset`] matching `self.layers`.
+    #[inline]
+    #[must_use]
+    pub const fn preset(self) -> ExvRoutePreset {
+        ExvRoutePreset::from_mask(self.layers)
+    }
+
+    /// Applies one of the 4 named presets onto `self.layers`.
+    #[inline]
+    pub fn apply_preset(&mut self, preset: ExvRoutePreset) {
+        self.layers = preset.mask();
+    }
+
+    /// Builds the exact dynamic [`ExvChannelPlan`] for this routing.
+    #[must_use]
+    pub fn channel_plan(self) -> ExvChannelPlan {
+        ExvChannelPlan::from_mask(self.layers)
+    }
+
+    /// Total number of routed pixel channels (`4..=16`).
+    #[inline]
+    #[must_use]
+    pub const fn channel_count(self) -> usize {
+        let m = self.layers.sanitized();
+        let mut n = 4usize; // R, G, B, A (BEAUTY always enabled)
+        if m.contains(ExvLayerMask::ALBEDO) {
+            n += 3;
+        }
+        if m.contains(ExvLayerMask::NORMAL) {
+            n += 3;
+        }
+        if m.contains(ExvLayerMask::ROUGHNESS) {
+            n += 1;
+        }
+        if m.contains(ExvLayerMask::DEPTH) {
+            n += 1;
+        }
+        if m.contains(ExvLayerMask::MOTION) {
+            n += 2;
+        }
+        if m.contains(ExvLayerMask::SEMANTIC_ID) {
+            n += 1;
+        }
+        if m.contains(ExvLayerMask::INSTANCE_ID) {
+            n += 1;
+        }
+        n
+    }
+
+    /// Number of non-RGB AOV channels packed into the lossless `Wavelet53` track of
+    /// [`ExvProfile::Hybrid`] (`channel_count() - 3`, always `>= 1` because `A` is always on).
+    #[inline]
+    #[must_use]
+    pub const fn hybrid_aov_count(self) -> usize {
+        self.channel_count() - 3
+    }
+
+    /// Uncompressed planar payload bytes per pixel across all enabled channels.
+    #[inline]
+    #[must_use]
+    pub const fn raw_bytes_per_pixel(self) -> usize {
+        let m = self.layers.sanitized();
+        let mut b = 4 * 2; // R, G, B, A (F16)
+        if m.contains(ExvLayerMask::ALBEDO) {
+            b += 3 * 2;
+        }
+        if m.contains(ExvLayerMask::NORMAL) {
+            b += 3 * 2;
+        }
+        if m.contains(ExvLayerMask::ROUGHNESS) {
+            b += 2;
+        }
+        if m.contains(ExvLayerMask::DEPTH) {
+            b += 4;
+        }
+        if m.contains(ExvLayerMask::MOTION) {
+            b += 2 * 4;
+        }
+        if m.contains(ExvLayerMask::SEMANTIC_ID) {
+            b += 4;
+        }
+        if m.contains(ExvLayerMask::INSTANCE_ID) {
+            b += 4;
+        }
+        b
+    }
+
+    /// Estimated uncompressed planar size per frame in MiB for `width x height`.
+    #[inline]
+    #[must_use]
+    pub fn estimated_raw_mb_per_frame(self, width: u32, height: u32) -> f64 {
+        let px = f64::from(width) * f64::from(height);
+        (px * self.raw_bytes_per_pixel() as f64) / (1024.0 * 1024.0)
+    }
+
+    /// `true` when GPU `albedo_f32` must be copied to host for `.exv` frames.
+    #[inline]
+    #[must_use]
+    pub const fn needs_albedo_gpu(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::ALBEDO)
+    }
+
+    /// `true` when GPU `normal_f32` (`.xyz` normal + `.w` roughness) must be copied to host.
+    #[inline]
+    #[must_use]
+    pub const fn needs_normal_rough_gpu(self) -> bool {
+        let m = self.layers.sanitized();
+        m.contains(ExvLayerMask::NORMAL) || m.contains(ExvLayerMask::ROUGHNESS)
+    }
+
+    /// `true` when GPU `depth_f32` must be allocated and copied to host.
+    #[inline]
+    #[must_use]
+    pub const fn needs_depth_gpu(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::DEPTH)
+    }
+
+    /// `true` when GPU `motion_f32` must be allocated and copied to host.
+    #[inline]
+    #[must_use]
+    pub const fn needs_motion_gpu(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::MOTION)
+    }
+
+    /// `true` when GPU `semantic_u32` must be copied to host.
+    #[inline]
+    #[must_use]
+    pub const fn needs_semantic_gpu(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::SEMANTIC_ID)
+    }
+
+    /// `true` when GPU `instance_u32` must be copied to host.
+    #[inline]
+    #[must_use]
+    pub const fn needs_instance_gpu(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::INSTANCE_ID)
+    }
+
+    /// `true` when either `semantic_u32` or `instance_u32` must be allocated on GPU.
+    #[inline]
+    #[must_use]
+    pub const fn needs_sdg_ids_gpu(self) -> bool {
+        self.needs_semantic_gpu() || self.needs_instance_gpu()
+    }
+
+    /// `true` when per-frame `FMET`/`MetaFooter` camera + actor BBox/keypoint metadata is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn needs_sdg_meta(self) -> bool {
+        self.layers.sanitized().contains(ExvLayerMask::SDG_META)
+    }
+}
+
+/// Resolved dynamic EXV channel list built strictly from an [`ExvLayerMask`].
+///
+/// Guarantees `"R"`, `"G"`, `"B"` sit at indices `0..3` and `"A"` sits at index `3`, so RGB-bound
+/// codecs (`Compact` 4:2:0 YCbCr, `Hybrid` NVENC PQ10) always bind identically regardless of
+/// which optional AOV layers are enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExvChannelPlan {
+    channels: Vec<(&'static str, Dtype)>,
+}
+
+impl ExvChannelPlan {
+    /// Builds the ordered channel list from `mask` (automatically sanitized).
+    #[must_use]
+    pub fn from_mask(mask: ExvLayerMask) -> Self {
+        let m = mask.sanitized();
+        let mut channels = Vec::with_capacity(EXV_CHANNEL_COUNT);
+        // Beauty RGBA is always first (`R, G, B` at `0..3`, `A` at `3`).
+        channels.push(("R", Dtype::F16));
+        channels.push(("G", Dtype::F16));
+        channels.push(("B", Dtype::F16));
+        channels.push(("A", Dtype::F16));
+        if m.contains(ExvLayerMask::ALBEDO) {
+            channels.push(("albedo.R", Dtype::F16));
+            channels.push(("albedo.G", Dtype::F16));
+            channels.push(("albedo.B", Dtype::F16));
+        }
+        if m.contains(ExvLayerMask::NORMAL) {
+            channels.push(("normal.X", Dtype::F16));
+            channels.push(("normal.Y", Dtype::F16));
+            channels.push(("normal.Z", Dtype::F16));
+        }
+        if m.contains(ExvLayerMask::ROUGHNESS) {
+            channels.push(("roughness", Dtype::F16));
+        }
+        if m.contains(ExvLayerMask::DEPTH) {
+            channels.push(("depth.Z", Dtype::F32));
+        }
+        if m.contains(ExvLayerMask::MOTION) {
+            channels.push(("motion.X", Dtype::F32));
+            channels.push(("motion.Y", Dtype::F32));
+        }
+        if m.contains(ExvLayerMask::SEMANTIC_ID) {
+            channels.push(("semantic.id", Dtype::U32));
+        }
+        if m.contains(ExvLayerMask::INSTANCE_ID) {
+            channels.push(("instance.id", Dtype::U32));
+        }
+        Self { channels }
+    }
+
+    /// Ordered `(channel_name, dtype)` slice for this plan.
+    #[inline]
+    #[must_use]
+    pub fn channels(&self) -> &[(&'static str, Dtype)] {
+        &self.channels
+    }
+
+    /// Total channel count (`4..=16`).
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Number of non-RGB channels carried in the tiled lossless track of [`ExvProfile::Hybrid`].
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub fn hybrid_aov_count(&self) -> usize {
+        self.channels.len().saturating_sub(3)
+    }
+
+    /// Converts this plan into `exv_format::Channel` descriptors.
+    #[must_use]
+    pub fn to_format_channels(&self) -> Vec<Channel> {
+        self.channels
+            .iter()
+            .map(|&(name, dtype)| Channel {
+                name: name.to_string(),
+                dtype,
+            })
+            .collect()
+    }
+}
+
 /// Builds the canonical 16-channel EXV [`Header`] for `(width, height)` and `profile`.
 ///
-/// The returned header carries `frame_count = 1` (single-frame shape template) and the exact
+/// Delegates to [`build_exv_header_for_routing`] with [`ExvRouting::default`] (`SDG/ML`).
+#[cfg(test)]
+pub fn build_exv_header(width: u32, height: u32, profile: ExvProfile) -> Result<Header, String> {
+    build_exv_header_for_routing(width, height, profile, ExvRouting::default())
+}
+
+/// Builds a dynamic EXV [`Header`] for `(width, height)`, `profile`, and `routing`.
+///
+/// The returned header carries `frame_count = 1` (single-frame shape template), only the enabled
+/// channels from `routing.channel_plan()` (with `R/G/B` always at `0..3`), and the exact
 /// `codec_id` / `codec_params` of `profile` (including [`CodecId::HYBRID`] + [`HybridParams`] for
 /// [`ExvProfile::Hybrid`]).
-pub fn build_exv_header(width: u32, height: u32, profile: ExvProfile) -> Result<Header, String> {
+pub fn build_exv_header_for_routing(
+    width: u32,
+    height: u32,
+    profile: ExvProfile,
+    routing: ExvRouting,
+) -> Result<Header, String> {
     if width == 0 || height == 0 {
         return Err(format!("EXV dimensions ({width}x{height}) must be non-zero"));
     }
+    let plan = routing.sanitized().channel_plan();
     let tile = profile.tile_size();
-    let channels: Vec<Channel> = EXV_CHANNELS
-        .iter()
-        .map(|&(name, dtype)| Channel {
-            name: name.to_string(),
-            dtype,
-        })
-        .collect();
+    let channels = plan.to_format_channels();
     let mut header = Header {
         width,
         height,
@@ -443,7 +993,8 @@ pub fn build_exv_meta(width: u32, height: u32, info: &ExvClipMetadata) -> Result
     )
     .map_err(|e| format!("EXR metadata header init failed: {e}"))?;
 
-    for &(name, dtype) in &EXV_CHANNELS {
+    let plan = info.routing.sanitized().channel_plan();
+    for &(name, dtype) in plan.channels() {
         let pt = match dtype {
             Dtype::F16 => exr_core::attr::PixelType::Half,
             Dtype::F32 | Dtype::Bf16 => exr_core::attr::PixelType::Float,
@@ -468,6 +1019,14 @@ pub fn build_exv_meta(width: u32, height: u32, info: &ExvClipMetadata) -> Result
     insert_str("nv_demo/projection", info.projection.clone())?;
     insert_str("nv_demo/exv_profile", info.profile.id().to_string())?;
     insert_str(
+        "nv_demo/exv_routing",
+        format!(
+            "{}:0x{:03x}",
+            info.routing.preset().id(),
+            info.routing.layers.sanitized().bits()
+        ),
+    )?;
+    insert_str(
         "nv_demo/exv_lossless",
         if info.profile.is_lossless() { "true" } else { "false" }.to_string(),
     )?;
@@ -477,41 +1036,45 @@ pub fn build_exv_meta(width: u32, height: u32, info: &ExvClipMetadata) -> Result
     )?;
 
     // Canonical semantic ID -> display name map sourced from `csg_core::ast::semantic::COUNT`.
-    let mut sem_map = serde_json::Map::with_capacity(usize::from(semantic::COUNT));
-    for id in 0..semantic::COUNT {
-        sem_map.insert(
-            id.to_string(),
-            serde_json::Value::String(semantic_name(id).to_string()),
-        );
+    if info.routing.needs_semantic_gpu() || info.routing.needs_sdg_meta() {
+        let mut sem_map = serde_json::Map::with_capacity(usize::from(semantic::COUNT));
+        for id in 0..semantic::COUNT {
+            sem_map.insert(
+                id.to_string(),
+                serde_json::Value::String(semantic_name(id).to_string()),
+            );
+        }
+        let sem_json = serde_json::to_string(&sem_map)
+            .map_err(|e| format!("semantic map JSON serialize failed: {e}"))?;
+        insert_str("nv_demo/semantic_map", sem_json)?;
     }
-    let sem_json = serde_json::to_string(&sem_map)
-        .map_err(|e| format!("semantic map JSON serialize failed: {e}"))?;
-    insert_str("nv_demo/semantic_map", sem_json)?;
 
     // Deterministic OpenEXR Cryptomatte manifest for `instance.id`.
-    let crypto_id = instance_cryptomatte_id();
-    insert_str(
-        &format!("cryptomatte/{crypto_id}/name"),
-        "instance.id".to_string(),
-    )?;
-    insert_str(
-        &format!("cryptomatte/{crypto_id}/hash"),
-        "uint32_instance_id".to_string(),
-    )?;
-    insert_str(
-        &format!("cryptomatte/{crypto_id}/conversion"),
-        "uint32_to_uint32".to_string(),
-    )?;
+    if info.routing.needs_instance_gpu() {
+        let crypto_id = instance_cryptomatte_id();
+        insert_str(
+            &format!("cryptomatte/{crypto_id}/name"),
+            "instance.id".to_string(),
+        )?;
+        insert_str(
+            &format!("cryptomatte/{crypto_id}/hash"),
+            "uint32_instance_id".to_string(),
+        )?;
+        insert_str(
+            &format!("cryptomatte/{crypto_id}/conversion"),
+            "uint32_to_uint32".to_string(),
+        )?;
 
-    let mut manifest_sorted: BTreeMap<&str, String> = BTreeMap::new();
-    for (name, id) in &info.instance_manifest {
-        if !name.is_empty() {
-            manifest_sorted.insert(name.as_str(), format!("{id:08x}"));
+        let mut manifest_sorted: BTreeMap<&str, String> = BTreeMap::new();
+        for (name, id) in &info.instance_manifest {
+            if !name.is_empty() {
+                manifest_sorted.insert(name.as_str(), format!("{id:08x}"));
+            }
         }
+        let manifest_json = serde_json::to_string(&manifest_sorted)
+            .map_err(|e| format!("cryptomatte manifest JSON serialize failed: {e}"))?;
+        insert_str(&format!("cryptomatte/{crypto_id}/manifest"), manifest_json)?;
     }
-    let manifest_json = serde_json::to_string(&manifest_sorted)
-        .map_err(|e| format!("cryptomatte manifest JSON serialize failed: {e}"))?;
-    insert_str(&format!("cryptomatte/{crypto_id}/manifest"), manifest_json)?;
 
     let mut meta = Meta {
         fps: Some((fps_num, fps_den)),
@@ -579,35 +1142,67 @@ pub struct ExvFrameBuffers {
 }
 
 impl ExvFrameBuffers {
-    /// Allocates all 7 host AOV buffers sized exactly for `width * height` pixels.
-    pub fn with_dims(width: u32, height: u32) -> Result<Self, String> {
+    /// Allocates only the host AOV readback buffers required by `routing` for `width * height`
+    /// pixels (disabled layers stay empty with zero RAM footprint).
+    pub fn with_dims_for_routing(
+        width: u32,
+        height: u32,
+        routing: ExvRouting,
+    ) -> Result<Self, String> {
         let n = checked_pixel_count(width, height)?;
+        let r = routing.sanitized();
         Ok(Self {
             color_rgba: vec![[0.0; 4]; n],
-            albedo_rgba: vec![[0.0; 4]; n],
-            normal_rough: vec![[0.0; 4]; n],
-            depth: vec![0.0; n],
-            motion: vec![[0.0; 2]; n],
-            semantic_id: vec![0; n],
-            instance_id: vec![0; n],
+            albedo_rgba: if r.needs_albedo_gpu() {
+                vec![[0.0; 4]; n]
+            } else {
+                Vec::new()
+            },
+            normal_rough: if r.needs_normal_rough_gpu() {
+                vec![[0.0; 4]; n]
+            } else {
+                Vec::new()
+            },
+            depth: if r.needs_depth_gpu() {
+                vec![0.0; n]
+            } else {
+                Vec::new()
+            },
+            motion: if r.needs_motion_gpu() {
+                vec![[0.0; 2]; n]
+            } else {
+                Vec::new()
+            },
+            semantic_id: if r.needs_semantic_gpu() {
+                vec![0; n]
+            } else {
+                Vec::new()
+            },
+            instance_id: if r.needs_instance_gpu() {
+                vec![0; n]
+            } else {
+                Vec::new()
+            },
             sdg_frame: None,
             sdg_occluder: None,
         })
     }
 
-    /// Validates that all 7 AOV buffers match `expected` pixel count.
-    fn validate_len(&self, expected: usize) -> Result<(), String> {
-        if self.color_rgba.len() != expected
-            || self.albedo_rgba.len() != expected
-            || self.normal_rough.len() != expected
-            || self.depth.len() != expected
-            || self.motion.len() != expected
-            || self.semantic_id.len() != expected
-            || self.instance_id.len() != expected
-        {
+    /// Validates that every buffer required by `routing` matches `expected` pixel count.
+    fn validate_len_for_routing(&self, expected: usize, routing: ExvRouting) -> Result<(), String> {
+        let r = routing.sanitized();
+        let bad = self.color_rgba.len() != expected
+            || (r.needs_albedo_gpu() && self.albedo_rgba.len() != expected)
+            || (r.needs_normal_rough_gpu() && self.normal_rough.len() != expected)
+            || (r.needs_depth_gpu() && self.depth.len() != expected)
+            || (r.needs_motion_gpu() && self.motion.len() != expected)
+            || (r.needs_semantic_gpu() && self.semantic_id.len() != expected)
+            || (r.needs_instance_gpu() && self.instance_id.len() != expected);
+        if bad {
             return Err(format!(
-                "EXV frame buffer length mismatch: expected {expected}, got color={} albedo={} \
-                 normal={} depth={} motion={} sem={} inst={}",
+                "EXV frame buffer length mismatch (mask=0x{:03x}): expected {expected}, got \
+                 color={} albedo={} normal={} depth={} motion={} sem={} inst={}",
+                r.layers.bits(),
                 self.color_rgba.len(),
                 self.albedo_rgba.len(),
                 self.normal_rough.len(),
@@ -833,9 +1428,9 @@ fn build_frame_meta_box(
 
 /// Builds the clip-level trailing `clip_box` embedded in `MetaFooter` at finalize time.
 fn build_clip_meta_box(
-    width: u32,
-    height: u32,
+    header: &Header,
     profile: ExvProfile,
+    routing: ExvRouting,
     frames_encoded: u64,
     frames_dropped: u64,
     meta_frames_embedded: u64,
@@ -854,12 +1449,16 @@ fn build_clip_meta_box(
         .map_err(err_map("schema"))?;
     b.set_str("generator", "nv-demo (nv-rs)")
         .map_err(err_map("generator"))?;
-    b.set_i64("width", i64::from(width))
+    b.set_i64("width", i64::from(header.width))
         .map_err(err_map("width"))?;
-    b.set_i64("height", i64::from(height))
+    b.set_i64("height", i64::from(header.height))
         .map_err(err_map("height"))?;
     b.set_str("profile", profile.id())
         .map_err(err_map("profile"))?;
+    b.set_str("routing_preset", routing.preset().id())
+        .map_err(err_map("routing_preset"))?;
+    b.set_i64("routing_mask", i64::from(routing.layers.sanitized().bits()))
+        .map_err(err_map("routing_mask"))?;
     b.set_i64("frames_encoded", enc_i64)
         .map_err(err_map("frames_encoded"))?;
     b.set_i64("frames_dropped", drop_i64)
@@ -868,9 +1467,10 @@ fn build_clip_meta_box(
         .map_err(err_map("meta_frames_embedded"))?;
 
     let channels_json = serde_json::Value::Array(
-        EXV_CHANNELS
+        header
+            .channels
             .iter()
-            .map(|&(name, _)| serde_json::Value::String(name.to_string()))
+            .map(|ch| serde_json::Value::String(ch.name.clone()))
             .collect(),
     );
     b.set_path("channels", BoxValue::from_json_value(channels_json))
@@ -908,6 +1508,7 @@ pub struct ExvRecorder {
     width: u32,
     height: u32,
     profile: ExvProfile,
+    routing: ExvRouting,
     shared: Arc<SharedRecorderState>,
     recycle_tx: mpsc::SyncSender<ExvFrameBuffers>,
     recycle_rx: Mutex<mpsc::Receiver<ExvFrameBuffers>>,
@@ -916,9 +1517,9 @@ pub struct ExvRecorder {
 }
 
 impl ExvRecorder {
-    /// Opens a temporary `.exv.tmp` file in `path`'s directory, writes the EXV prelude and
-    /// metadata synchronously, pre-allocates [`EXV_POOL_SLOTS`] host readback slots, and spawns
-    /// the background compression thread.
+    /// Opens a canonical 16-channel `.exv` recorder (delegating to [`Self::start_with_routing`]
+    /// with [`ExvRouting::default`]).
+    #[cfg(test)]
     pub fn start(
         path: PathBuf,
         width: u32,
@@ -926,8 +1527,23 @@ impl ExvRecorder {
         profile: ExvProfile,
         meta: Meta,
     ) -> Result<Self, String> {
+        Self::start_with_routing(path, width, height, profile, ExvRouting::default(), meta)
+    }
+
+    /// Opens a temporary `.exv.tmp` file in `path`'s directory, writes the dynamic EXV prelude and
+    /// metadata synchronously for `routing`, pre-allocates [`EXV_POOL_SLOTS`] routed host readback
+    /// slots, and spawns the background compression thread.
+    pub fn start_with_routing(
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        profile: ExvProfile,
+        routing: ExvRouting,
+        meta: Meta,
+    ) -> Result<Self, String> {
         checked_pixel_count(width, height)?;
-        let header = build_exv_header(width, height, profile)?;
+        let routing = routing.sanitized();
+        let header = build_exv_header_for_routing(width, height, profile, routing)?;
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -973,7 +1589,7 @@ impl ExvRecorder {
 
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<ExvFrameBuffers>(EXV_POOL_SLOTS);
         for _ in 0..EXV_POOL_SLOTS {
-            let bufs = match ExvFrameBuffers::with_dims(width, height) {
+            let bufs = match ExvFrameBuffers::with_dims_for_routing(width, height, routing) {
                 Ok(b) => b,
                 Err(err) => {
                     drop(writer);
@@ -994,20 +1610,16 @@ impl ExvRecorder {
         shared.bytes_written.store(writer.bytes(), Ordering::Release);
 
         let worker_shared = Arc::clone(&shared);
-        let worker_tmp_path = tmp_path.clone();
+        let worker_cfg = EncoderWorkerConfig {
+            header,
+            profile,
+            routing,
+            final_path: path,
+            tmp_path: tmp_path.clone(),
+        };
         let worker = std::thread::Builder::new()
             .name("nv-demo-exv-enc".to_string())
-            .spawn(move || {
-                run_encoder_worker(
-                    writer,
-                    header,
-                    profile,
-                    path,
-                    worker_tmp_path,
-                    frame_rx,
-                    worker_shared,
-                )
-            })
+            .spawn(move || run_encoder_worker(writer, worker_cfg, frame_rx, worker_shared))
             .map_err(|e| {
                 cleanup_temp_file(&tmp_path, format!("spawn EXV encoder thread failed: {e}"))
             })?;
@@ -1016,6 +1628,7 @@ impl ExvRecorder {
             width,
             height,
             profile,
+            routing,
             shared,
             recycle_tx,
             recycle_rx: Mutex::new(recycle_rx),
@@ -1116,7 +1729,7 @@ impl ExvRecorder {
             return Err(err);
         }
         let expected = checked_pixel_count(self.width, self.height)?;
-        slot.bufs.validate_len(expected)?;
+        slot.bufs.validate_len_for_routing(expected, self.routing)?;
         let tx = self
             .frame_tx
             .as_ref()
@@ -1253,18 +1866,31 @@ fn cleanup_temp_file(tmp_path: &Path, err: String) -> String {
     }
 }
 
+/// Immutable stream configuration handed to [`run_encoder_worker`].
+struct EncoderWorkerConfig {
+    header: Header,
+    profile: ExvProfile,
+    routing: ExvRouting,
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+}
+
 /// Background encoder loop: packs pooled slots into planar buffers, recycles slots immediately,
 /// embeds per-frame `RustBox` metadata into `ClipWriter` or `HybridClipWriter`, and performs
 /// durable atomic finalization on channel close.
 fn run_encoder_worker(
     mut writer: WorkerWriter,
-    header: Header,
-    profile: ExvProfile,
-    final_path: PathBuf,
-    tmp_path: PathBuf,
+    cfg: EncoderWorkerConfig,
     frame_rx: mpsc::Receiver<ExvFrameSlot>,
     shared: Arc<SharedRecorderState>,
 ) -> Result<ExvFinishReport, String> {
+    let EncoderWorkerConfig {
+        header,
+        profile,
+        routing,
+        final_path,
+        tmp_path,
+    } = cfg;
     let mut meta_frames_embedded = 0u64;
     let mut fatal_err: Option<String> = None;
 
@@ -1275,13 +1901,18 @@ fn run_encoder_worker(
             continue;
         }
 
-        let sdg_frame = slot.bufs.sdg_frame.take();
+        let sdg_frame = if routing.needs_sdg_meta() {
+            slot.bufs.sdg_frame.take()
+        } else {
+            slot.bufs.sdg_frame = None;
+            None
+        };
         let sdg_occluder = slot.bufs.sdg_occluder.take();
         let exv_frame_index = writer.frames() as u64;
 
         let encoded_res = match &mut writer {
             WorkerWriter::Standard(clip_writer) => {
-                let packed = pack_frame_buffers_to_image(&slot.bufs, &header);
+                let packed = pack_frame_buffers_to_image_for_routing(&slot.bufs, &header, routing);
                 // Recycle readback buffers immediately before metadata serialization & CPU
                 // compression so frame N+1 GPU readback overlaps with frame N encoding.
                 drop(slot);
@@ -1302,7 +1933,8 @@ fn run_encoder_worker(
                 }
             }
             WorkerWriter::Hybrid(hyb_writer) => {
-                let packed = pack_hybrid_aov_planes(&slot.bufs, header.width, header.height);
+                let packed =
+                    pack_hybrid_aov_planes_for_routing(&slot.bufs, header.width, header.height, routing);
                 drop(slot);
                 let frame_box = sdg_frame
                     .as_ref()
@@ -1374,9 +2006,9 @@ fn run_encoder_worker(
 
     let frames_dropped = shared.frames_dropped.load(Ordering::Acquire);
     let clip_box = match build_clip_meta_box(
-        header.width,
-        header.height,
+        &header,
         profile,
+        routing,
         encoded_count,
         frames_dropped,
         meta_frames_embedded,
@@ -1472,10 +2104,15 @@ fn run_encoder_worker(
     })
 }
 
-/// Packs the 13 non-RGB AOV channels (`A`, `albedo.{R,G,B}`, `normal.{X,Y,Z}`, `roughness`,
-/// `depth.Z`, `motion.{X,Y}`, `semantic.id`, `instance.id`) shared by both standard 16-channel
-/// clips and [`ExvProfile::Hybrid`] (SSOT — zero copy-paste between packing paths).
-fn pack_non_rgb_aov_planes(bufs: &ExvFrameBuffers, n: usize) -> Result<[Vec<u8>; 13], String> {
+/// Packs ONLY the enabled non-RGB AOV planes (`A` plus any enabled optional layers in exact
+/// [`ExvChannelPlan`] order), shared by both standard dynamic `.exv` clips and
+/// [`ExvProfile::Hybrid`] (SSOT — zero copy-paste between packing paths).
+fn pack_routed_non_rgb_aov_planes(
+    bufs: &ExvFrameBuffers,
+    n: usize,
+    routing: ExvRouting,
+) -> Result<Vec<Vec<u8>>, String> {
+    let r = routing.sanitized();
     let f16_bytes = n
         .checked_mul(2)
         .ok_or_else(|| "EXV F16 plane byte size overflow".to_string())?;
@@ -1483,75 +2120,119 @@ fn pack_non_rgb_aov_planes(bufs: &ExvFrameBuffers, n: usize) -> Result<[Vec<u8>;
         .checked_mul(4)
         .ok_or_else(|| "EXV F32/U32 plane byte size overflow".to_string())?;
 
+    let mut planes = Vec::with_capacity(r.hybrid_aov_count());
+
+    // `A` (Beauty alpha) is always present at channel index 3.
     let mut ch_a = Vec::with_capacity(f16_bytes);
     for px in &bufs.color_rgba {
         ch_a.extend_from_slice(&f32_to_half(px[3]).to_le_bytes());
     }
+    planes.push(ch_a);
 
-    // Single linear pass over interleaved Albedo RGBA -> 3 F16 planes.
-    let mut ch_alb_r = Vec::with_capacity(f16_bytes);
-    let mut ch_alb_g = Vec::with_capacity(f16_bytes);
-    let mut ch_alb_b = Vec::with_capacity(f16_bytes);
-    for px in &bufs.albedo_rgba {
-        ch_alb_r.extend_from_slice(&f32_to_half(px[0]).to_le_bytes());
-        ch_alb_g.extend_from_slice(&f32_to_half(px[1]).to_le_bytes());
-        ch_alb_b.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
+    if r.needs_albedo_gpu() {
+        let mut ch_alb_r = Vec::with_capacity(f16_bytes);
+        let mut ch_alb_g = Vec::with_capacity(f16_bytes);
+        let mut ch_alb_b = Vec::with_capacity(f16_bytes);
+        for px in &bufs.albedo_rgba {
+            ch_alb_r.extend_from_slice(&f32_to_half(px[0]).to_le_bytes());
+            ch_alb_g.extend_from_slice(&f32_to_half(px[1]).to_le_bytes());
+            ch_alb_b.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
+        }
+        planes.push(ch_alb_r);
+        planes.push(ch_alb_g);
+        planes.push(ch_alb_b);
     }
 
-    // Single linear pass over Normal.xyz + Roughness.w -> 4 F16 planes.
-    let mut ch_nx = Vec::with_capacity(f16_bytes);
-    let mut ch_ny = Vec::with_capacity(f16_bytes);
-    let mut ch_nz = Vec::with_capacity(f16_bytes);
-    let mut ch_rough = Vec::with_capacity(f16_bytes);
-    for px in &bufs.normal_rough {
-        ch_nx.extend_from_slice(&f32_to_half(px[0]).to_le_bytes());
-        ch_ny.extend_from_slice(&f32_to_half(px[1]).to_le_bytes());
-        ch_nz.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
-        ch_rough.extend_from_slice(&f32_to_half(px[3]).to_le_bytes());
+    let want_normal = r.layers.contains(ExvLayerMask::NORMAL);
+    let want_rough = r.layers.contains(ExvLayerMask::ROUGHNESS);
+    if want_normal && want_rough {
+        let mut ch_nx = Vec::with_capacity(f16_bytes);
+        let mut ch_ny = Vec::with_capacity(f16_bytes);
+        let mut ch_nz = Vec::with_capacity(f16_bytes);
+        let mut ch_rough = Vec::with_capacity(f16_bytes);
+        for px in &bufs.normal_rough {
+            ch_nx.extend_from_slice(&f32_to_half(px[0]).to_le_bytes());
+            ch_ny.extend_from_slice(&f32_to_half(px[1]).to_le_bytes());
+            ch_nz.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
+            ch_rough.extend_from_slice(&f32_to_half(px[3]).to_le_bytes());
+        }
+        planes.push(ch_nx);
+        planes.push(ch_ny);
+        planes.push(ch_nz);
+        planes.push(ch_rough);
+    } else if want_normal {
+        let mut ch_nx = Vec::with_capacity(f16_bytes);
+        let mut ch_ny = Vec::with_capacity(f16_bytes);
+        let mut ch_nz = Vec::with_capacity(f16_bytes);
+        for px in &bufs.normal_rough {
+            ch_nx.extend_from_slice(&f32_to_half(px[0]).to_le_bytes());
+            ch_ny.extend_from_slice(&f32_to_half(px[1]).to_le_bytes());
+            ch_nz.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
+        }
+        planes.push(ch_nx);
+        planes.push(ch_ny);
+        planes.push(ch_nz);
+    } else if want_rough {
+        let mut ch_rough = Vec::with_capacity(f16_bytes);
+        for px in &bufs.normal_rough {
+            ch_rough.extend_from_slice(&f32_to_half(px[3]).to_le_bytes());
+        }
+        planes.push(ch_rough);
     }
 
-    // Single linear pass over interleaved Motion XY -> 2 F32 planes.
-    let mut ch_mx = Vec::with_capacity(f32_bytes);
-    let mut ch_my = Vec::with_capacity(f32_bytes);
-    for mv in &bufs.motion {
-        ch_mx.extend_from_slice(&mv[0].to_le_bytes());
-        ch_my.extend_from_slice(&mv[1].to_le_bytes());
+    if r.needs_depth_gpu() {
+        planes.push(pack_f32_slice_le(&bufs.depth));
     }
 
-    // Contiguous F32 / U32 planes (memcpy on little-endian hosts).
-    let ch_depth = pack_f32_slice_le(&bufs.depth);
-    let ch_sem = pack_u32_slice_le(&bufs.semantic_id);
-    let ch_inst = pack_u32_slice_le(&bufs.instance_id);
+    if r.needs_motion_gpu() {
+        let mut ch_mx = Vec::with_capacity(f32_bytes);
+        let mut ch_my = Vec::with_capacity(f32_bytes);
+        for mv in &bufs.motion {
+            ch_mx.extend_from_slice(&mv[0].to_le_bytes());
+            ch_my.extend_from_slice(&mv[1].to_le_bytes());
+        }
+        planes.push(ch_mx);
+        planes.push(ch_my);
+    }
 
-    Ok([
-        ch_a, ch_alb_r, ch_alb_g, ch_alb_b, ch_nx, ch_ny, ch_nz, ch_rough, ch_depth, ch_mx, ch_my,
-        ch_sem, ch_inst,
-    ])
+    if r.needs_semantic_gpu() {
+        planes.push(pack_u32_slice_le(&bufs.semantic_id));
+    }
+    if r.needs_instance_gpu() {
+        planes.push(pack_u32_slice_le(&bufs.instance_id));
+    }
+
+    debug_assert_eq!(planes.len(), r.hybrid_aov_count());
+    Ok(planes)
 }
 
-/// Packs the 13 non-RGB AOV channels for one [`ExvProfile::Hybrid`] frame (skipping CPU RGB
+/// Packs the enabled non-RGB AOV channels for one [`ExvProfile::Hybrid`] frame (skipping CPU RGB
 /// packing because NVENC encodes Beauty RGB directly on the GPU).
-fn pack_hybrid_aov_planes(
+fn pack_hybrid_aov_planes_for_routing(
     bufs: &ExvFrameBuffers,
     width: u32,
     height: u32,
-) -> Result<[Vec<u8>; EXV_HYBRID_AOV_COUNT], String> {
+    routing: ExvRouting,
+) -> Result<Vec<Vec<u8>>, String> {
     let n = checked_pixel_count(width, height)?;
-    bufs.validate_len(n)?;
-    pack_non_rgb_aov_planes(bufs, n)
+    bufs.validate_len_for_routing(n, routing)?;
+    pack_routed_non_rgb_aov_planes(bufs, n, routing)
 }
 
 /// Packs one [`ExvFrameBuffers`] frame into an [`exv_codec::image::Image`] matching `header`'s
-/// canonical 16-channel [`EXV_CHANNELS`] schema.
-pub fn pack_frame_buffers_to_image(
+/// dynamic routed schema.
+pub fn pack_frame_buffers_to_image_for_routing(
     bufs: &ExvFrameBuffers,
     header: &Header,
+    routing: ExvRouting,
 ) -> Result<Image, String> {
     let n = checked_pixel_count(header.width, header.height)?;
-    bufs.validate_len(n)?;
-    if header.channels.len() != EXV_CHANNEL_COUNT {
+    let r = routing.sanitized();
+    bufs.validate_len_for_routing(n, r)?;
+    let expected_channels = r.channel_count();
+    if header.channels.len() != expected_channels {
         return Err(format!(
-            "EXV header channel count ({}) != canonical {EXV_CHANNEL_COUNT}",
+            "EXV header channel count ({}) != routed channel count ({expected_channels})",
             header.channels.len()
         ));
     }
@@ -1569,56 +2250,14 @@ pub fn pack_frame_buffers_to_image(
         ch_b.extend_from_slice(&f32_to_half(px[2]).to_le_bytes());
     }
 
-    let [
-        ch_a,
-        ch_alb_r,
-        ch_alb_g,
-        ch_alb_b,
-        ch_nx,
-        ch_ny,
-        ch_nz,
-        ch_rough,
-        ch_depth,
-        ch_mx,
-        ch_my,
-        ch_sem,
-        ch_inst,
-    ] = pack_non_rgb_aov_planes(bufs, n)?;
+    let non_rgb = pack_routed_non_rgb_aov_planes(bufs, n, r)?;
+    let mut planes = Vec::with_capacity(expected_channels);
+    planes.push(ch_r); // CH_R
+    planes.push(ch_g); // CH_G
+    planes.push(ch_b); // CH_B
+    planes.extend(non_rgb);
 
-    let planes = vec![
-        ch_r,     // CH_R
-        ch_g,     // CH_G
-        ch_b,     // CH_B
-        ch_a,     // CH_A
-        ch_alb_r, // CH_ALBEDO_R
-        ch_alb_g, // CH_ALBEDO_G
-        ch_alb_b, // CH_ALBEDO_B
-        ch_nx,    // CH_NORMAL_X
-        ch_ny,    // CH_NORMAL_Y
-        ch_nz,    // CH_NORMAL_Z
-        ch_rough, // CH_ROUGHNESS
-        ch_depth, // CH_DEPTH_Z
-        ch_mx,    // CH_MOTION_X
-        ch_my,    // CH_MOTION_Y
-        ch_sem,   // CH_SEMANTIC_ID
-        ch_inst,  // CH_INSTANCE_ID
-    ];
-
-    debug_assert_eq!(planes.len(), EXV_CHANNEL_COUNT);
-    debug_assert_eq!(CH_A, 3);
-    debug_assert_eq!(CH_ALBEDO_R, 4);
-    debug_assert_eq!(CH_ALBEDO_G, 5);
-    debug_assert_eq!(CH_ALBEDO_B, 6);
-    debug_assert_eq!(CH_NORMAL_X, 7);
-    debug_assert_eq!(CH_NORMAL_Y, 8);
-    debug_assert_eq!(CH_NORMAL_Z, 9);
-    debug_assert_eq!(CH_ROUGHNESS, 10);
-    debug_assert_eq!(CH_DEPTH_Z, 11);
-    debug_assert_eq!(CH_MOTION_X, 12);
-    debug_assert_eq!(CH_MOTION_Y, 13);
-    debug_assert_eq!(CH_SEMANTIC_ID, 14);
-    debug_assert_eq!(CH_INSTANCE_ID, 15);
-
+    debug_assert_eq!(planes.len(), expected_channels);
     Image::new(header.clone(), planes).map_err(|e| format!("EXV Image::new failed: {e}"))
 }
 
@@ -1800,12 +2439,22 @@ mod tests {
     }
 
     fn sample_meta(w: u32, h: u32, profile: ExvProfile) -> Meta {
+        sample_meta_for_routing(w, h, profile, ExvRouting::default())
+    }
+
+    fn sample_meta_for_routing(
+        w: u32,
+        h: u32,
+        profile: ExvProfile,
+        routing: ExvRouting,
+    ) -> Meta {
         let info = ExvClipMetadata {
             fps: (60, 1),
             scene_id: "gundo_osm".to_string(),
             projection: "Pinhole".to_string(),
             profile,
-            beauty_denoised: true,
+            routing,
+            beauty_denoised: routing.beauty_source.is_denoised(),
             instance_manifest: vec![
                 ("robotaxi_01".to_string(), 0x8000_03e8),
                 ("pedestrian_04".to_string(), 0x8000_03f9),
@@ -2443,5 +3092,203 @@ mod tests {
         let name = path.file_name().and_then(|n| n.to_str()).expect("fname");
         assert!(name.starts_with("nv_demo_SF_House_of_AI_v2_"));
         assert!(name.ends_with(".exv"));
+    }
+
+    #[test]
+    fn media_router_presets_lock_channel_counts_rgb_triad_and_invariants() {
+        let expected = [
+            (ExvRoutePreset::Beauty, 4usize, 1usize, 8usize, false),
+            (ExvRoutePreset::DepthMv, 7usize, 4usize, 20usize, false),
+            (ExvRoutePreset::CompVfx, 14usize, 11usize, 34usize, false),
+            (ExvRoutePreset::SdgMl, 16usize, 13usize, 42usize, true),
+        ];
+        for (preset, want_ch, want_hyb_aovs, want_bpp, want_meta) in expected {
+            let routing = ExvRouting::new(preset.mask(), ExvBeautySource::OptixDenoised);
+            assert_eq!(routing.preset(), preset);
+            assert_eq!(routing.channel_count(), want_ch, "{preset:?}");
+            assert_eq!(routing.hybrid_aov_count(), want_hyb_aovs, "{preset:?}");
+            assert_eq!(routing.raw_bytes_per_pixel(), want_bpp, "{preset:?}");
+            assert_eq!(routing.needs_sdg_meta(), want_meta, "{preset:?}");
+
+            let plan = routing.channel_plan();
+            assert_eq!(plan.len(), want_ch);
+            assert_eq!(plan.hybrid_aov_count(), want_hyb_aovs);
+            assert_eq!(plan.channels()[0], ("R", Dtype::F16));
+            assert_eq!(plan.channels()[1], ("G", Dtype::F16));
+            assert_eq!(plan.channels()[2], ("B", Dtype::F16));
+            assert_eq!(plan.channels()[3], ("A", Dtype::F16));
+
+            for profile in ExvProfile::ALL {
+                let hdr = build_exv_header_for_routing(32, 24, profile, routing)
+                    .expect("routed header");
+                assert_eq!(hdr.channels.len(), want_ch);
+                assert_eq!(Header::rgb_triad(&hdr.channels), Some(EXV_RGB_INDICES));
+            }
+        }
+
+        // Default routing equals SDG/ML + OptixDenoised (100% backward-compatible).
+        let def = ExvRouting::default();
+        assert_eq!(def.preset(), ExvRoutePreset::SdgMl);
+        assert_eq!(def.channel_count(), EXV_CHANNEL_COUNT);
+        assert_eq!(def.beauty_source, ExvBeautySource::OptixDenoised);
+
+        // Clearing all bits or setting garbage bits still preserves BEAUTY and clears unknown bits.
+        let mut mask = ExvLayerMask::from_bits_sanitized(0);
+        assert!(mask.contains(ExvLayerMask::BEAUTY));
+        assert_eq!(mask.bits(), ExvLayerMask::BEAUTY.bits());
+        mask.set(ExvLayerMask::BEAUTY, false);
+        assert!(mask.contains(ExvLayerMask::BEAUTY), "BEAUTY cannot be disabled");
+        mask.set(ExvLayerMask::ALBEDO, true);
+        assert_eq!(ExvRoutePreset::from_mask(mask), ExvRoutePreset::Custom);
+        assert_eq!(
+            ExvRouting::new(mask, ExvBeautySource::RawLinear).channel_count(),
+            7
+        );
+    }
+
+    #[test]
+    fn routed_exv_recorder_roundtrip_beauty_4ch_and_depth_mv_7ch() {
+        let (w, h) = (32u32, 24u32);
+        let n = (w as usize) * (h as usize);
+
+        for (preset, want_ch, want_names) in [
+            (
+                ExvRoutePreset::Beauty,
+                4usize,
+                vec!["R", "G", "B", "A"],
+            ),
+            (
+                ExvRoutePreset::DepthMv,
+                7usize,
+                vec!["R", "G", "B", "A", "depth.Z", "motion.X", "motion.Y"],
+            ),
+        ] {
+            let routing = ExvRouting::new(preset.mask(), ExvBeautySource::OptixDenoised);
+            for profile in [ExvProfile::Compact, ExvProfile::Lossless, ExvProfile::Fast] {
+                let path = std::env::temp_dir().join(format!(
+                    "nv_demo_exv_route_{}_{}_{}.exv",
+                    preset.id(),
+                    profile.id(),
+                    std::process::id()
+                ));
+                let meta = sample_meta_for_routing(w, h, profile, routing);
+                let rec = ExvRecorder::start_with_routing(
+                    path.clone(),
+                    w,
+                    h,
+                    profile,
+                    routing,
+                    meta,
+                )
+                .expect("start routed recorder");
+
+                for fi in 0..2u32 {
+                    let f = make_synth_frame(w, h, fi);
+                    let mut slot = rec.acquire_slot().expect("acquire");
+                    // Disabled layers must stay unallocated (0 bytes) in the pooled slot.
+                    assert_eq!(slot.bufs.color_rgba.len(), n);
+                    assert!(slot.bufs.albedo_rgba.is_empty());
+                    assert!(slot.bufs.normal_rough.is_empty());
+                    assert!(slot.bufs.semantic_id.is_empty());
+                    assert!(slot.bufs.instance_id.is_empty());
+                    slot.bufs.color_rgba.copy_from_slice(&f.color_rgba);
+                    if routing.needs_depth_gpu() {
+                        assert_eq!(slot.bufs.depth.len(), n);
+                        slot.bufs.depth.copy_from_slice(&f.depth);
+                    } else {
+                        assert!(slot.bufs.depth.is_empty());
+                    }
+                    if routing.needs_motion_gpu() {
+                        assert_eq!(slot.bufs.motion.len(), n);
+                        slot.bufs.motion.copy_from_slice(&f.motion);
+                    } else {
+                        assert!(slot.bufs.motion.is_empty());
+                    }
+                    rec.submit_slot(slot).expect("submit routed slot");
+                }
+
+                let report = rec.finish().expect("finish routed clip");
+                assert_eq!(report.frames_encoded, 2);
+                assert_eq!(
+                    report.meta_frames_embedded, 0,
+                    "SDG_META off must embed 0 per-frame SDG boxes"
+                );
+
+                let bytes = std::fs::read(&path).expect("read routed .exv");
+                let idx = VideoIndex::parse(&bytes).expect("parse routed VideoIndex");
+                assert!(
+                    verify_checksums(&bytes, &idx, 8)
+                        .expect("checksums")
+                        .is_empty()
+                );
+                assert_eq!(idx.header.channels.len(), want_ch);
+                let got_names: Vec<&str> = idx
+                    .header
+                    .channels
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect();
+                assert_eq!(got_names, want_names);
+
+                let dec = decode_frame(&bytes, &idx, 1, Chans::All)
+                    .expect("decode routed frame")
+                    .into_image()
+                    .expect("into_image");
+                assert_eq!(dec.planes.len(), want_ch);
+                if preset == ExvRoutePreset::DepthMv && profile.is_lossless() {
+                    let f1 = make_synth_frame(w, h, 1);
+                    let got_depth = read_f32_plane(&dec.planes[4]);
+                    assert_eq!(got_depth, f1.depth);
+                }
+                std::fs::remove_file(&path).expect("clean routed .exv");
+            }
+
+            // Also verify Hybrid container with dynamic subset (`Beauty` 1ch W53, `Depth+MV` 4ch W53).
+            let hyb_path = std::env::temp_dir().join(format!(
+                "nv_demo_exv_route_hybrid_{}_{}.exv",
+                preset.id(),
+                std::process::id()
+            ));
+            let fake_mp4 = hybrid_temp_mp4_path(&hyb_path);
+            let mp4_bytes: Vec<u8> = (0..1024u32).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+            std::fs::write(&fake_mp4, &mp4_bytes).expect("write fake mp4");
+
+            let meta = sample_meta_for_routing(w, h, ExvProfile::Hybrid, routing);
+            let rec = ExvRecorder::start_with_routing(
+                hyb_path.clone(),
+                w,
+                h,
+                ExvProfile::Hybrid,
+                routing,
+                meta,
+            )
+            .expect("start routed hybrid");
+            let f0 = make_synth_frame(w, h, 0);
+            let mut slot = rec.acquire_slot().expect("acquire hybrid");
+            slot.bufs.color_rgba.copy_from_slice(&f0.color_rgba);
+            if routing.needs_depth_gpu() {
+                slot.bufs.depth.copy_from_slice(&f0.depth);
+            }
+            if routing.needs_motion_gpu() {
+                slot.bufs.motion.copy_from_slice(&f0.motion);
+            }
+            rec.submit_slot(slot).expect("submit hybrid");
+            let report = rec.finish_hybrid(fake_mp4.clone()).expect("finish hybrid");
+            assert_eq!(report.frames_encoded, 1);
+            assert!(!fake_mp4.exists());
+
+            let bytes = std::fs::read(&hyb_path).expect("read routed hybrid .exv");
+            let idx = VideoIndex::parse(&bytes).expect("parse hybrid index");
+            assert_eq!(idx.header.channels.len(), want_ch);
+            let aov_hdr = idx.hybrid_aov_header().expect("hybrid_aov_header");
+            assert_eq!(aov_hdr.channels.len(), routing.hybrid_aov_count());
+            let fv = frame_view(&bytes, &idx, 0).expect("hybrid frame_view");
+            let aov_planes = FrameReader::open(fv.body, aov_hdr.clone())
+                .expect("hybrid FrameReader::open")
+                .decode_all(&Profile::lossless_wave(), None)
+                .expect("decode routed hybrid lossless AOVs");
+            assert_eq!(aov_planes.len(), routing.hybrid_aov_count());
+            std::fs::remove_file(&hyb_path).expect("clean routed hybrid .exv");
+        }
     }
 }

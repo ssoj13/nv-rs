@@ -32,4 +32,4 @@ Documentation = "https://ssoj13.github.io/nv-rs/"
 python-source = "python"
 module-name = "nv_rs._nv_rs"
 features = ["pyo3/extension-module"]
-include = ["python/nv_rs/py.typed", "python/nv_rs/__init__.pyi"]
+include = ["python/nv_rs/py.typed", "python/nv_rs/__init__.pyi", "python/nv_rs/*.pyi"]

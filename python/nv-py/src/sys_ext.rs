@@ -85,17 +85,6 @@ py_err_mapper!(map_cupti_err, "cupti", cupti::Error, {
     cupti::Error::CallbackPanicked(_) => ErrorKind::Runtime,
 });
 
-/// Every kind `parse_activity_kind` accepts; `CuptiActivity.close` disables them explicitly so
-/// CUPTI failures are raised instead of parked on the context by `ActivityProfiler::drop`.
-const ACTIVITY_KINDS: [ActivityKind; 6] = [
-    ActivityKind::Memcpy,
-    ActivityKind::Memset,
-    ActivityKind::Kernel,
-    ActivityKind::ConcurrentKernel,
-    ActivityKind::Driver,
-    ActivityKind::Runtime,
-];
-
 /// Most `(domain, cbid)` events a `CuptiSubscriber` buffers between `drain_events` calls; older
 /// events are dropped first and counted.
 const MAX_BUFFERED_EVENTS: usize = 1 << 16;
@@ -241,15 +230,6 @@ impl Drop for PyCuptiActivity {
     }
 }
 
-/// Disables every kind and flushes, returning the first CUPTI failure.
-fn teardown_activity(profiler: &mut ActivityProfiler) -> cupti::Result<()> {
-    let mut first = Ok(());
-    for kind in ACTIVITY_KINDS {
-        first = first.and(profiler.disable(kind));
-    }
-    first.and(profiler.flush(true))
-}
-
 #[pymethods]
 impl PyCuptiActivity {
     /// Registers CUPTI activity callbacks and binds an `ActivityProfiler` to `context` (or `device`).
@@ -353,12 +333,10 @@ impl PyCuptiActivity {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            let Some(mut profiler) = taken else {
+            let Some(profiler) = taken else {
                 return Ok(());
             };
-            let res = teardown_activity(&mut profiler);
-            drop(profiler);
-            res
+            profiler.close()
         })
         .map_err(|e| map_cupti_err("close", e))
     }
@@ -547,9 +525,10 @@ impl PyCuptiSubscriber {
         Ok(())
     }
 
-    /// Unsubscribes and releases the subscriber handle, raising a panic of the Rust callback
-    /// trampoline that was not yet reported. Closing again is a no-op; closing from inside a
-    /// CUPTI callback raises `NvInvalidArgumentError` (unsubscribing waits for running callbacks).
+    /// Unsubscribes and releases the subscriber handle, raising any `cuptiUnsubscribe` failure or
+    /// unreported panic of the Rust callback trampoline. Closing again is a no-op; closing from
+    /// inside a CUPTI callback raises `NvInvalidArgumentError` (unsubscribing waits for running
+    /// callbacks).
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         if IN_CUPTI_CALLBACK.with(Cell::get) {
             return Err(record_and_err(
@@ -560,7 +539,7 @@ impl PyCuptiSubscriber {
             ));
         }
         py.detach(|| {
-            // Released before dropping: `check_errors` must not wait behind a blocking drop.
+            // Released before closing: `check_errors` must not wait behind a blocking unsubscribe.
             let taken = self
                 .inner
                 .lock()
@@ -569,9 +548,7 @@ impl PyCuptiSubscriber {
             let Some(sub) = taken else {
                 return Ok(());
             };
-            let panicked = sub.check_panic();
-            drop(sub);
-            panicked
+            sub.close()
         })
         .map_err(|e| map_cupti_err("close", e))
     }
@@ -656,11 +633,7 @@ impl PyManagedBuffer {
         let ctx = resolve_cuda_ctx(py, "cuda_ext", "ManagedBuffer::zeroed", context, device)?;
         let alloc_ctx = ctx.clone();
         let buf = py
-            .detach(move || {
-                // `ManagedBuffer::zeroed` clears the new memory from the host.
-                alloc_ctx.synchronize()?;
-                ManagedBuffer::<u8>::zeroed(&alloc_ctx, nbytes)
-            })
+            .detach(move || ManagedBuffer::<u8>::zeroed(&alloc_ctx, nbytes))
             .map_err(|e| record_and_err("cuda_ext", "ManagedBuffer::zeroed", e, ErrorKind::Cuda))?;
         diag::record_event(
             Level::Trace,
@@ -695,7 +668,10 @@ impl PyManagedBuffer {
                 record_and_err("cuda_ext", "ManagedBuffer::to_bytes", e, ErrorKind::Cuda)
             })?;
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Ok(guard.as_slice().to_vec())
+            // SAFETY: `self.ctx.synchronize()` completed above and `guard` serializes host access
+            // through this handle (caller contract for external concurrent threads is documented on
+            // `PyManagedBuffer`).
+            Ok(unsafe { guard.as_slice() }.to_vec())
         })?;
         Ok(PyBytes::new(py, &host))
     }
@@ -729,8 +705,9 @@ impl PyManagedBuffer {
                 record_and_err("cuda_ext", "ManagedBuffer::write_bytes", e, ErrorKind::Cuda)
             })?;
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let dst = guard
-                .as_mut_slice()
+            // SAFETY: `self.ctx.synchronize()` completed above and `guard` holds exclusive access
+            // to this handle's managed allocation.
+            let dst = unsafe { guard.as_mut_slice() }
                 .get_mut(offset..end)
                 .ok_or_else(range_err)?;
             dst.copy_from_slice(data);
@@ -773,13 +750,17 @@ impl HostRegInner {
         }
         self.released = true;
         self.ctx.synchronize()?;
-        // SAFETY: `reg` is dropped exactly once (guarded by `released`), before the memory it
+        // SAFETY: `reg` is taken exactly once (guarded by `released`), before the memory it
         // registers is freed below.
-        unsafe { ManuallyDrop::drop(&mut self.reg) };
-        // SAFETY: `backing` came from `Box::into_raw` in `PyHostRegistration::new`, is freed
-        // exactly once (guarded by `released`), and was unregistered just above.
-        drop(unsafe { Box::from_raw(self.backing) });
-        Ok(())
+        let reg = unsafe { ManuallyDrop::take(&mut self.reg) };
+        let res = reg.unregister();
+        if res.is_ok() {
+            // SAFETY: `backing` came from `Box::into_raw` in `PyHostRegistration::new`, is freed
+            // exactly once (guarded by `released`), and was successfully unregistered just above.
+            // If `unregister` failed, the pages are leaked rather than freed while possibly pinned.
+            drop(unsafe { Box::from_raw(self.backing) });
+        }
+        res
     }
 }
 
@@ -913,8 +894,8 @@ impl PyHostRegistration {
     }
 
     /// Unregisters and frees the page-locked buffer once the CUDA context has finished all
-    /// queued work (any stream may read `device_ptr`). Raises if that synchronization fails; the
-    /// memory is then leaked instead of freed. Closing again is a no-op.
+    /// queued work (any stream may read `device_ptr`). Raises if synchronization or unregistering
+    /// fails; the memory is then leaked instead of freed. Closing again is a no-op.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| {
             // Released before the teardown waits on the GPU.

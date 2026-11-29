@@ -164,11 +164,15 @@ fn host_registration_maps_borrowed_memory() {
     let mut reg = HostRegistration::new(&ctx, &mut data, true).expect("register");
     assert!(reg.device_ptr().is_some_and(|p| p != 0));
     reg.as_mut_slice()[0] = 2.0;
-    drop(reg);
+    reg.unregister().expect("explicit unregister");
     assert_eq!(
         data[0], 2.0,
         "the registration wrote through the original borrow"
     );
+    // Re-registering and dropping exercises the `Drop` teardown path as well.
+    let reg2 = HostRegistration::new(&ctx, &mut data, false).expect("re-register");
+    assert_eq!(reg2.as_slice()[0], 2.0);
+    drop(reg2);
 }
 
 #[test]
@@ -176,12 +180,16 @@ fn host_registration_maps_borrowed_memory() {
 fn managed_memory_is_host_visible() {
     let ctx = ctx();
     let mut buf = ManagedBuffer::<u32>::zeroed(&ctx, 1024).expect("managed");
-    assert!(buf.as_slice().iter().all(|v| *v == 0));
-    buf.as_mut_slice()
+    ctx.synchronize().expect("sync before host access");
+    // SAFETY: context was synchronized above and no device work is in flight.
+    assert!(unsafe { buf.as_slice() }.iter().all(|v| *v == 0));
+    // SAFETY: context is idle and `&mut buf` is exclusive.
+    unsafe { buf.as_mut_slice() }
         .iter_mut()
         .enumerate()
         .for_each(|(i, v)| *v = i as u32);
-    assert_eq!(buf.as_slice()[1023], 1023);
+    // SAFETY: context is idle.
+    assert_eq!(unsafe { buf.as_slice() }[1023], 1023);
     assert_ne!(buf.cu_deviceptr(), 0);
 }
 

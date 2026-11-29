@@ -3002,6 +3002,78 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
+    /// Zero-allocation cache key for [`DemoApp::frustum_overlay_cache`].
+    ///
+    /// Tracks scene viewpoints, Flight Lab manual keyframes, and preview `RailPlan` identity so
+    /// steady-state 60 Hz UI frames do zero rebuilding or heap allocations when `OverlayKind::Frustum`
+    /// is enabled.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FrustumOverlayKey {
+        vp_count: usize,
+        vp_hash: u64,
+        kf_count: usize,
+        kf_hash: u64,
+        plan_sig: Option<(usize, usize, usize)>,
+    }
+
+    impl FrustumOverlayKey {
+        fn from_sources(
+            viewpoints: &[csg_scene::SceneViewpoint],
+            keyframes: &[crate::flight::lab::ManualKeyframe],
+            plan: Option<&flight_navigator::fnav_plan::RailPlan>,
+        ) -> Self {
+            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+            let mix = |mut h: u64, v: u32| -> u64 {
+                h ^= u64::from(v);
+                h.wrapping_mul(FNV_PRIME)
+            };
+            let mut vp_hash = FNV_OFFSET;
+            for vp in viewpoints {
+                for x in [
+                    vp.eye.x,
+                    vp.eye.y,
+                    vp.eye.z,
+                    vp.target.x,
+                    vp.target.y,
+                    vp.target.z,
+                    vp.vfov_deg,
+                ] {
+                    vp_hash = mix(vp_hash, x.to_bits());
+                }
+            }
+            let mut kf_hash = FNV_OFFSET;
+            for kf in keyframes {
+                for x in [
+                    kf.pos[0],
+                    kf.pos[1],
+                    kf.pos[2],
+                    kf.orientation[0],
+                    kf.orientation[1],
+                    kf.orientation[2],
+                    kf.orientation[3],
+                    kf.focal_mm,
+                ] {
+                    kf_hash = mix(kf_hash, x.to_bits());
+                }
+            }
+            let plan_sig = plan.map(|p| {
+                (
+                    std::ptr::from_ref(p).addr(),
+                    p.shots.as_ptr().addr(),
+                    p.shots.len(),
+                )
+            });
+            Self {
+                vp_count: viewpoints.len(),
+                vp_hash,
+                kf_count: keyframes.len(),
+                kf_hash,
+                plan_sig,
+            }
+        }
+    }
+
     pub struct DemoApp {
         window: Arc<Window>,
         surface: wgpu::Surface<'static>,
@@ -3095,6 +3167,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         exv_submitted_frames: u64,
         exv_encoded_frames: u64,
         exv_bytes_written: u64,
+        exv_beauty_denoised: bool,
         recording_pacing_active: bool,
         pending_playlist_exv_stop: bool,
         video_recorder: Option<ActiveRecorder>,
@@ -3153,6 +3226,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         flight_overlay_key: Option<FlightOverlayKey>,
         flight_overlay_cache: Option<Arc<crate::overlay::FlightPathOverlayData>>,
         last_sent_flight_overlay_key: Option<FlightOverlayKey>,
+        frustum_overlay_key: Option<FrustumOverlayKey>,
+        frustum_overlay_cache: Option<Arc<crate::overlay::FrustumOverlayData>>,
+        last_sent_frustum_overlay_key: Option<FrustumOverlayKey>,
         auto_planner: crate::flight::oracle::CsgAutoPlanner,
         cam_damper: crate::flight::CameraDamper,
         rail_blend_remaining: f32,
@@ -3252,6 +3328,36 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             (Some(key), self.flight_overlay_cache.clone())
         }
 
+        /// Resolves the cached [`crate::overlay::FrustumOverlayData`] when `OverlayKind::Frustum`
+        /// is enabled, rebuilding only when scene viewpoints, Flight Lab keyframes, or preview
+        /// plan shots change (zero steady-state 60 Hz allocations).
+        fn resolve_frustum_overlay(
+            &mut self,
+            settings: &DemoSettings,
+        ) -> (
+            Option<FrustumOverlayKey>,
+            Option<Arc<crate::overlay::FrustumOverlayData>>,
+        ) {
+            let want = settings.overlay.enabled
+                && settings.overlay.shows(crate::overlay::OverlayKind::Frustum);
+            if !want {
+                return (None, None);
+            }
+            let vps = &self.scene_viewpoints;
+            let kfs = &self.flight_workspace.lab.manual_keyframes;
+            let plan = self.flight_workspace.lab.preview_plan.as_ref();
+            if vps.is_empty() && kfs.is_empty() && plan.is_none_or(|p| p.shots.is_empty()) {
+                return (None, None);
+            }
+            let key = FrustumOverlayKey::from_sources(vps, kfs, plan);
+            if self.frustum_overlay_key != Some(key) {
+                let built = crate::overlay::build_frustum_overlay_data(vps, kfs, plan);
+                self.frustum_overlay_cache = Some(Arc::new(built));
+                self.frustum_overlay_key = Some(key);
+            }
+            (Some(key), self.frustum_overlay_cache.clone())
+        }
+
         /// Enters the terminal render-failure state once: persistent status, recording finished
         /// cleanly (the MP4 is finalized by the export worker), lockstep left.
         fn enter_render_fatal(&mut self, reason: String) {
@@ -3272,6 +3378,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             self.exv_submitted_frames = 0;
             self.exv_encoded_frames = 0;
             self.exv_bytes_written = 0;
+            self.exv_beauty_denoised = false;
             self.recording_pacing_active = false;
             self.pending_playlist_exv_stop = false;
             self.settings.capture_active = false;
@@ -3747,6 +3854,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 possess_auto_level: true,
                 possess_zoom_offset: 0.0,
                 flight_path_overlay: None,
+                frustum_overlay: None,
                 pause_fractal_spin: false,
             });
             let render_thread = spawn_render_thread(
@@ -3890,6 +3998,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 exv_submitted_frames: 0,
                 exv_encoded_frames: 0,
                 exv_bytes_written: 0,
+                exv_beauty_denoised: false,
                 recording_pacing_active: false,
                 pending_playlist_exv_stop: false,
                 video_recorder: None,
@@ -3966,6 +4075,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 flight_overlay_key: None,
                 flight_overlay_cache: None,
                 last_sent_flight_overlay_key: None,
+                frustum_overlay_key: None,
+                frustum_overlay_cache: None,
+                last_sent_frustum_overlay_key: None,
                 auto_planner: crate::flight::oracle::CsgAutoPlanner::new(),
                 cam_damper: {
                     let mut d = crate::flight::CameraDamper::default();
@@ -4427,6 +4539,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             self.exv_submitted_frames = 0;
             self.exv_encoded_frames = 0;
             self.exv_bytes_written = 0;
+            self.exv_beauty_denoised = false;
             self.settings.capture_active = self.any_recording();
             self.sync_recording_pacing();
             self.last_saved_msg = Some(status_msg.to_string());
@@ -4706,6 +4819,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                             self.exv_submitted_frames = msg.exv_record.submitted_frames;
                             self.exv_encoded_frames = msg.exv_record.encoded_frames;
                             self.exv_bytes_written = msg.exv_record.bytes_written;
+                            self.exv_beauty_denoised = msg.exv_record.beauty_denoised;
                         }
                         self.fast_preview = msg.fast_preview;
                         let is_counts = frame_is_counts.take();
@@ -4888,6 +5002,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         self.exv_submitted_frames = st.submitted_frames;
                         self.exv_encoded_frames = st.encoded_frames;
                         self.exv_bytes_written = st.bytes_written;
+                        self.exv_beauty_denoised = st.beauty_denoised;
                         if !st.active {
                             self.pending_playlist_exv_stop = false;
                             if self
@@ -4980,12 +5095,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 } else {
                     None
                 };
-            let active_scene_label: &str = self
-                .settings
-                .csg_mode
-                .checked_sub(1)
-                .and_then(|idx| self.scene_descriptors.get(idx as usize))
-                .map_or("Classic", |d| d.name);
             let build_progress_slot = if self.render_fatal.is_some() {
                 None
             } else {
@@ -5012,7 +5121,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 cam_home: self.cam_home,
                 cam_pose: &mut self.cam_pose,
                 flight_workspace: &mut self.flight_workspace,
-                active_scene_label,
                 cam_fixed_dt,
                 last_cam_raw_input: &mut self.last_cam_raw_input,
                 scratch: &mut self.ui_scratch,
@@ -5043,6 +5151,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 exv_submitted_frames: self.exv_submitted_frames,
                 exv_encoded_frames: self.exv_encoded_frames,
                 exv_bytes_written: self.exv_bytes_written,
+                exv_beauty_denoised: self.exv_beauty_denoised,
                 ser_supported: self.ser_supported,
                 csg_stats: self.csg_stats,
                 sim_telemetry: self.sim_telemetry,
@@ -6112,21 +6221,26 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                             .map_or("classic", |d| d.id);
                         let path = crate::exv_export::default_exv_output_path(scene_id);
                         let profile = self.settings.exv_profile;
+                        let routing = self.settings.exv_routing.sanitized();
                         self.pending_playlist_exv_stop = false;
                         self.is_recording_exv = true;
                         self.exv_submitted_frames = 0;
                         self.exv_encoded_frames = 0;
                         self.exv_bytes_written = 0;
+                        self.exv_beauty_denoised = routing.beauty_source.is_denoised();
                         self.sync_recording_pacing();
                         self.send_render(RenderControl::StartExvRecord {
                             path: path.clone(),
                             profile,
+                            routing,
                             fps: RECORD_FPS,
                             occluder: self.settings.sdg_occluder_backend,
                         });
                         self.last_saved_msg = Some(format!(
-                            "Starting EXV record ({}): {}",
+                            "Starting EXV record ({}, {} {}ch): {}",
                             profile.label(),
+                            routing.preset().label(),
+                            routing.channel_count(),
                             path.display()
                         ));
                     }
@@ -6325,11 +6439,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                     let (flight_ovl_key, flight_path_overlay) =
                         self.resolve_flight_path_overlay(&final_settings);
+                    let (frustum_ovl_key, frustum_overlay) =
+                        self.resolve_frustum_overlay(&final_settings);
                     self.interacting_until = None;
                     self.last_sent_settings = final_settings;
                     self.last_sent_camera = final_cam;
                     self.last_sent_possess_look = possess_look;
                     self.last_sent_flight_overlay_key = flight_ovl_key;
+                    self.last_sent_frustum_overlay_key = frustum_ovl_key;
                     let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
                     self.last_sent_pause_fractal_spin = pause_fractal_spin;
                     self.publish_state(RenderStateSnapshot {
@@ -6342,6 +6459,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         possess_auto_level: self.possess_auto_level,
                         possess_zoom_offset: self.possess_zoom_offset,
                         flight_path_overlay,
+                        frustum_overlay,
                         pause_fractal_spin,
                     });
                     self.shutter_in_flight = true;
@@ -6366,18 +6484,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                     let (flight_ovl_key, flight_path_overlay) =
                         self.resolve_flight_path_overlay(&effective_settings);
+                    let (frustum_ovl_key, frustum_overlay) =
+                        self.resolve_frustum_overlay(&effective_settings);
                     let flight_overlay_changed = flight_ovl_key != self.last_sent_flight_overlay_key;
+                    let frustum_overlay_changed =
+                        frustum_ovl_key != self.last_sent_frustum_overlay_key;
                     let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
                     if reset_accum_requested
                         || effective_settings != self.last_sent_settings
                         || possess_look != self.last_sent_possess_look
                         || flight_overlay_changed
+                        || frustum_overlay_changed
                         || pause_fractal_spin != self.last_sent_pause_fractal_spin
                     {
                         self.interacting_until = None;
                         self.last_sent_settings = effective_settings;
                         self.last_sent_possess_look = possess_look;
                         self.last_sent_flight_overlay_key = flight_ovl_key;
+                        self.last_sent_frustum_overlay_key = frustum_ovl_key;
                         self.last_sent_pause_fractal_spin = pause_fractal_spin;
                         self.publish_state(RenderStateSnapshot {
                             settings: effective_settings,
@@ -6389,6 +6513,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                             possess_auto_level: self.possess_auto_level,
                             possess_zoom_offset: self.possess_zoom_offset,
                             flight_path_overlay,
+                            frustum_overlay,
                             pause_fractal_spin,
                         });
                     }
@@ -6444,7 +6569,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let cam_frame = pose_to_frame(render_pose);
                 let (flight_ovl_key, flight_path_overlay) =
                     self.resolve_flight_path_overlay(&effective_settings);
+                let (frustum_ovl_key, frustum_overlay) =
+                    self.resolve_frustum_overlay(&effective_settings);
                 let flight_overlay_changed = flight_ovl_key != self.last_sent_flight_overlay_key;
+                let frustum_overlay_changed =
+                    frustum_ovl_key != self.last_sent_frustum_overlay_key;
                 let pause_fractal_spin = self.gizmo_host.pause_fractal_spin();
                 if reset_accum_requested
                     || cut_reset
@@ -6452,6 +6581,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     || cam_frame != self.last_sent_camera
                     || possess_look != self.last_sent_possess_look
                     || flight_overlay_changed
+                    || frustum_overlay_changed
                     || pause_fractal_spin != self.last_sent_pause_fractal_spin
                 {
                     let automated_motion = self.any_recording()
@@ -6467,6 +6597,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     self.last_sent_camera = cam_frame;
                     self.last_sent_possess_look = possess_look;
                     self.last_sent_flight_overlay_key = flight_ovl_key;
+                    self.last_sent_frustum_overlay_key = frustum_ovl_key;
                     self.last_sent_pause_fractal_spin = pause_fractal_spin;
                     self.publish_state(RenderStateSnapshot {
                         settings: effective_settings,
@@ -6478,6 +6609,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                         possess_auto_level: self.possess_auto_level,
                         possess_zoom_offset: self.possess_zoom_offset,
                         flight_path_overlay,
+                        frustum_overlay,
                         pause_fractal_spin,
                     });
                 }
@@ -8235,6 +8367,7 @@ mod ui_pacing_tests {
             id,
             name: id,
             description: "",
+            category: csg_scene::SceneCategory::World,
             default_tod: csg_scene::TimeOfDay::Day,
             default_wetness: 0.0,
             supports_traffic: false,

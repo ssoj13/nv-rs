@@ -17,10 +17,12 @@
 //! to the whole `CUpti_ActivityKernelLatest`, because an older loaded CUPTI emits a smaller record
 //! version. The fields read have the same offsets in every version (asserted at compile time).
 //!
-//! **Teardown safety.** `Drop` releases every [`ActivityKind`] this profiler enabled, forces a
-//! flush, and keeps any CUPTI failure with its real `CUptiResult` in `cuda_core_ext::teardown`
-//! (`Library::Cupti`); a failed context bind stays on `cuda_core::Context::record_err`. When the
-//! last live profiler drops, undrained records are discarded so the next session starts empty.
+//! **Teardown safety.** Call [`ActivityProfiler::close`] to release every [`ActivityKind`] this
+//! profiler enabled, force a flush, and receive the first failure directly. `Drop` performs the
+//! same teardown without panicking, keeping any CUPTI failure with its real `CUptiResult` in
+//! `cuda_core_ext::teardown` (`Library::Cupti`) and any failed context bind on
+//! `cuda_core::Context::record_err`. When the last live profiler closes or drops, undrained
+//! records are discarded so the next session starts empty.
 
 use crate::{Error, Result, check, ensure_loaded, panic_payload_to_string, sys};
 use cuda_core::Context;
@@ -478,6 +480,7 @@ fn decode_record(
 pub struct ActivityProfiler {
     cuda: Arc<Context>,
     enabled: Vec<ActivityKind>,
+    closed: bool,
 }
 
 impl ActivityProfiler {
@@ -500,11 +503,13 @@ impl ActivityProfiler {
                 st.registered = true;
             }
         }
-        // Counted only once construction cannot fail, so every increment has a matching `Drop`.
+        // Counted only once construction cannot fail, so every increment has a matching `close` /
+        // `Drop`.
         kind_refs().live += 1;
         Ok(Self {
             cuda: cuda.clone(),
             enabled: Vec::new(),
+            closed: false,
         })
     }
 
@@ -586,10 +591,64 @@ impl ActivityProfiler {
         }
         Ok(())
     }
+
+    /// Releases every [`ActivityKind`] enabled on this profiler, forces a final flush
+    /// (`cuptiActivityFlushAll`), and returns the first failure (context bind, CUPTI disable/flush
+    /// status, or an unreported callback panic).
+    ///
+    /// Process-global kind reference counts and live profiler counts are always updated even if
+    /// binding the context or a CUPTI call fails. After `close` runs, `Drop` is a no-op.
+    pub fn close(mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        // The CUPTI activity calls below are process-global and must run to keep the shared kind
+        // reference counts consistent even when binding the context fails.
+        let mut first_err: Result<()> = self.cuda.bind_to_thread().map_err(Error::from);
+        let mut refs = kind_refs();
+        for kind in self.enabled.drain(..) {
+            if !refs.release(kind) {
+                // Another live profiler still collects this kind.
+                continue;
+            }
+            // SAFETY: `kind` was enabled through this profiler and no other profiler holds it.
+            let rc = unsafe { sys::cuptiActivityDisable(kind.to_sys()) };
+            if let Err(err) = check("cuptiActivityDisable", rc)
+                && first_err.is_ok()
+            {
+                first_err = Err(err);
+            }
+        }
+        // SAFETY: forced flush on teardown ensures CUPTI returns all in-flight buffers to the pool.
+        let rc = unsafe { sys::cuptiActivityFlushAll(FLUSH_FORCED) };
+        if let Err(err) = check("cuptiActivityFlushAll", rc)
+            && first_err.is_ok()
+        {
+            first_err = Err(err);
+        }
+        refs.live = refs.live.saturating_sub(1);
+        if refs.live == 0 {
+            // No profiler is left to drain what the flush above delivered; discard it so the next
+            // profiler does not report records and drop counts of a finished session.
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.records.clear();
+            st.dropped = 0;
+        }
+        drop(refs);
+        if first_err.is_ok() {
+            first_err = self.check_callback_panic();
+        }
+        first_err
+    }
 }
 
 impl Drop for ActivityProfiler {
     fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         // The CUPTI activity calls below are process-global and must run (they keep the shared
         // kind reference counts consistent) even when the bind fails; `bind` then keeps the
         // driver error on the context.

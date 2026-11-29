@@ -25,7 +25,8 @@
 //!
 //! `cargo xtask py-stubs <generate|check>` (module `py_stubs`) parses `python/nv-py/src/*.rs` and
 //! `python/nv-py/python/nv_rs/__init__.py` to deterministically generate or verify
-//! `python/nv-py/python/nv_rs/__init__.pyi` and `docs/src/content/docs/python/04-modules-reference.md`.
+//! `python/nv-py/python/nv_rs/__init__.pyi`, per-submodule `python/nv-py/python/nv_rs/<submod>.pyi`,
+//! and `docs/src/content/docs/python/04-modules-reference.md`.
 //!
 //! Every file xtask writes goes through `atomic_io` (temp file in the same directory, `sync_all`,
 //! rename), so an interrupted run never leaves a truncated artifact.
@@ -93,8 +94,8 @@ example: cargo xtask coverage check";
 
 const PY_STUBS_HELP: &str = "\
 usage: cargo xtask py-stubs|y <subcommand>
-  generate|g   write python/nv-py/python/nv_rs/__init__.pyi and the Python reference page
-  check|c      fail when either file is stale
+  generate|g   write python/nv-py/python/nv_rs/__init__.pyi, <submod>.pyi, and the Python reference page
+  check|c      fail when any stub or reference file is missing, stale, or unexpected
 example: cargo xtask py-stubs check";
 
 /// `coverage/<lib>.toml`.

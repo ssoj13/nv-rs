@@ -43,10 +43,10 @@ pub enum ErrorKind {
     Compile,
     /// General `NvError`.
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(any(target_os = "linux", target_os = "windows")),
         expect(
             dead_code,
-            reason = "only the Linux-only cuFile binding maps an error to `General`"
+            reason = "used by Linux-only cuFile and Windows-only NVAPI bindings"
         )
     )]
     General,

@@ -4,11 +4,12 @@
 //! **What.** Wraps `cuptiSubscribe`, `cuptiUnsubscribe`, `cuptiEnableDomain`,
 //! `cuptiEnableCallback`, and `cuptiGetCallbackName`.
 //!
-//! **Teardown.** `Drop` unsubscribes, waits for callbacks still running on other threads, drops
-//! the closure, and leaks the small shared state block CUPTI was given (one per subscriber),
-//! because CUPTI does not document that unsubscribe excludes callbacks already dispatched. A
-//! failed `cuptiUnsubscribe` is kept with its real `CUptiResult` in `cuda_core_ext::teardown`
-//! (`Library::Cupti`).
+//! **Teardown.** Call [`Subscriber::close`] to unsubscribe, quiesce callbacks, and receive any
+//! `cuptiUnsubscribe` failure or unreported callback panic directly. `Drop` performs the same
+//! unsubscribe and quiescence wait, drops the closure, and leaks the small shared state block
+//! CUPTI was given (one per subscriber), because CUPTI does not document that unsubscribe excludes
+//! callbacks already dispatched. A failed `cuptiUnsubscribe` in `Drop` is kept with its real
+//! `CUptiResult` in `cuda_core_ext::teardown` (`Library::Cupti`).
 
 use crate::{Error, Result, check, ensure_loaded, panic_payload_to_string, sys};
 use cuda_core::Context;
@@ -133,6 +134,22 @@ unsafe impl Send for Subscriber {}
 // SAFETY: as above.
 unsafe impl Sync for Subscriber {}
 
+/// Deactivates `inner_ptr`, waits for any in-flight trampoline invocations to exit, and drops the
+/// user callback closure while intentionally leaking `SubscriberInner`.
+fn quiesce_inner(inner_ptr: *mut SubscriberInner) {
+    // SAFETY: `inner_ptr` is never freed after a successful `new`, see `SubscriberInner`.
+    let inner = unsafe { &*inner_ptr };
+    inner.active.store(false, Ordering::SeqCst);
+    while inner.in_flight.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+    // SAFETY: `active` is false and no trampoline is counted in `in_flight`, so no trampoline
+    // reads `cb` now or later (see the `Sync` proof on `SubscriberInner`).
+    let cb = unsafe { (*inner.cb.get()).take() };
+    drop(cb);
+    // `SubscriberInner` itself is intentionally leaked; see its documentation.
+}
+
 impl Subscriber {
     /// Subscribes `callback` to CUPTI (`cuptiSubscribe`).
     pub fn new(cuda: &Arc<Context>, callback: Box<CallbackFn>) -> Result<Self> {
@@ -146,7 +163,7 @@ impl Subscriber {
         }));
         let mut raw: sys::CUpti_SubscriberHandle = std::ptr::null_mut();
         // SAFETY: `callback_trampoline` is `extern "C"` with `catch_unwind`, and `inner` stays
-        // alive until after `cuptiUnsubscribe` in `Drop`.
+        // alive until after `cuptiUnsubscribe` in `close` / `Drop`.
         let rc = unsafe {
             sys::cuptiSubscribe(&mut raw, Some(callback_trampoline), inner.cast::<c_void>())
         };
@@ -188,15 +205,49 @@ impl Subscriber {
         }
         Ok(())
     }
+
+    /// Unsubscribes (`cuptiUnsubscribe`), waits for any in-flight callbacks to finish, drops the
+    /// callback closure, and returns the first failure (unsubscribe error or an unreported
+    /// callback panic).
+    ///
+    /// Calling `close` from inside this subscriber's own callback will never return (same
+    /// quiescence requirement as `Drop`). After `close` runs, `Drop` is a no-op.
+    pub fn close(mut self) -> Result<()> {
+        let mut first_err: Result<()> = Ok(());
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        if !raw.is_null() {
+            // SAFETY: `raw` was created by `cuptiSubscribe` and is unsubscribed once. CUPTI
+            // starts no new dispatch to it afterwards; dispatches already under way are handled
+            // by `quiesce_inner` below.
+            let rc = unsafe { sys::cuptiUnsubscribe(raw) };
+            if let Err(err) = check("cuptiUnsubscribe", rc) {
+                first_err = Err(err);
+            }
+        }
+        let inner_ptr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
+        if !inner_ptr.is_null() {
+            quiesce_inner(inner_ptr);
+            if first_err.is_ok() {
+                // SAFETY: `inner_ptr` is never freed after a successful `new`.
+                let inner = unsafe { &*inner_ptr };
+                let mut slot = inner.panic_msg.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(msg) = slot.take() {
+                    first_err = Err(Error::CallbackPanicked(msg));
+                }
+            }
+        }
+        first_err
+    }
 }
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `self.raw` was created by `cuptiSubscribe` and is unsubscribed once. CUPTI
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        if !raw.is_null() {
+            // SAFETY: `raw` was created by `cuptiSubscribe` and is unsubscribed once. CUPTI
             // starts no new dispatch to it afterwards; dispatches already under way are handled
-            // by the quiescence wait below.
-            let rc = unsafe { sys::cuptiUnsubscribe(self.raw) };
+            // by `quiesce_inner` below.
+            let rc = unsafe { sys::cuptiUnsubscribe(raw) };
             teardown::check(
                 Library::Cupti,
                 "cuptiUnsubscribe",
@@ -204,18 +255,9 @@ impl Drop for Subscriber {
                 sys::CUptiResult_CUPTI_SUCCESS as i64,
             );
         }
-        if !self.inner.is_null() {
-            // SAFETY: `self.inner` is never freed after a successful `new`, see `SubscriberInner`.
-            let inner = unsafe { &*self.inner };
-            inner.active.store(false, Ordering::SeqCst);
-            while inner.in_flight.load(Ordering::SeqCst) != 0 {
-                std::thread::yield_now();
-            }
-            // SAFETY: `active` is false and no trampoline is counted in `in_flight`, so no
-            // trampoline reads `cb` now or later (see the `Sync` proof on `SubscriberInner`).
-            let cb = unsafe { (*inner.cb.get()).take() };
-            drop(cb);
-            // `SubscriberInner` itself is intentionally leaked; see its documentation.
+        let inner_ptr = std::mem::replace(&mut self.inner, std::ptr::null_mut());
+        if !inner_ptr.is_null() {
+            quiesce_inner(inner_ptr);
         }
     }
 }

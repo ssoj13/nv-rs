@@ -31,8 +31,8 @@ pub use types::{
     DlssRoughnessMode, DlssRrPreset, Feature, Guid, ProjectId, RequiredExtensions,
 };
 pub use vulkan::{
-    DlssOptimalSettings, DlssRrAvailability, DlssRrCreateParams, DlssRrEvalParams, FeatureHandle,
-    NgxVulkan, VkImageResourceInfo, VulkanDeviceHandles,
+    DlssAvailability, DlssOptimalSettings, DlssRrAvailability, DlssRrCreateParams,
+    DlssRrEvalParams, FeatureHandle, NgxVulkan, VkImageResourceInfo, VulkanDeviceHandles,
 };
 
 #[cfg(has_ngx_sdk)]
@@ -458,6 +458,31 @@ mod tests {
         assert_eq!(params::keys::GBUFFER_ROUGHNESS, "GBuffer.Roughness");
         assert_eq!(params::keys::WORLD_TO_VIEW_MATRIX, "WorldToViewMatrix");
         assert_eq!(params::keys::VIEW_TO_CLIP_MATRIX, "ViewToClipMatrix");
+    }
+
+    /// `nvsdk_ngx_defs.h`: `SuperSampling.*` availability keys.
+    #[test]
+    fn dlss_sr_availability_keys_match_sdk_defs() {
+        assert_eq!(
+            params::keys::SUPER_SAMPLING_AVAILABLE,
+            "SuperSampling.Available"
+        );
+        assert_eq!(
+            params::keys::SUPER_SAMPLING_NEEDS_UPDATED_DRIVER,
+            "SuperSampling.NeedsUpdatedDriver"
+        );
+        assert_eq!(
+            params::keys::SUPER_SAMPLING_MIN_DRIVER_VERSION_MAJOR,
+            "SuperSampling.MinDriverVersionMajor"
+        );
+        assert_eq!(
+            params::keys::SUPER_SAMPLING_MIN_DRIVER_VERSION_MINOR,
+            "SuperSampling.MinDriverVersionMinor"
+        );
+        assert_eq!(
+            params::keys::SUPER_SAMPLING_FEATURE_INIT_RESULT,
+            "SuperSampling.FeatureInitResult"
+        );
     }
 
     /// `nvsdk_ngx_defs_dlssd.h:152-155`.

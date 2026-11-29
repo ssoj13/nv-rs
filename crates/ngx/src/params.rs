@@ -41,6 +41,16 @@ pub mod keys {
     pub const DLSS_FEATURE_CREATE_FLAGS: &str = "DLSS.Feature.Create.Flags";
     /// Super-sampling availability flag (`"SuperSampling.Available"`).
     pub const SUPER_SAMPLING_AVAILABLE: &str = "SuperSampling.Available";
+    /// Super-sampling driver-update flag (`"SuperSampling.NeedsUpdatedDriver"`).
+    pub const SUPER_SAMPLING_NEEDS_UPDATED_DRIVER: &str = "SuperSampling.NeedsUpdatedDriver";
+    /// Super-sampling minimum driver major version (`"SuperSampling.MinDriverVersionMajor"`).
+    pub const SUPER_SAMPLING_MIN_DRIVER_VERSION_MAJOR: &str =
+        "SuperSampling.MinDriverVersionMajor";
+    /// Super-sampling minimum driver minor version (`"SuperSampling.MinDriverVersionMinor"`).
+    pub const SUPER_SAMPLING_MIN_DRIVER_VERSION_MINOR: &str =
+        "SuperSampling.MinDriverVersionMinor";
+    /// Super-sampling feature initialization result (`"SuperSampling.FeatureInitResult"`).
+    pub const SUPER_SAMPLING_FEATURE_INIT_RESULT: &str = "SuperSampling.FeatureInitResult";
     /// Ray-reconstruction availability flag (`"SuperSamplingDenoising.Available"`).
     pub const RAY_RECONSTRUCTION_AVAILABLE: &str = "SuperSamplingDenoising.Available";
     /// Ray-reconstruction driver-update flag (`"SuperSamplingDenoising.NeedsUpdatedDriver"`).

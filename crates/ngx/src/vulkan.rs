@@ -216,22 +216,25 @@ pub struct DlssOptimalSettings {
     pub sharpness: f32,
 }
 
-/// DLSS Ray Reconstruction availability read from the capability parameters
-/// (`SuperSamplingDenoising.*`, `nvsdk_ngx_defs_dlssd.h:151-155`).
+/// DLSS feature availability read from NGX capability parameters
+/// (`SuperSampling.*` for DLSS SR, `SuperSamplingDenoising.*` for DLSS RR).
 ///
 /// A field is `None` when the runtime does not publish that key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DlssRrAvailability {
-    /// `SuperSamplingDenoising.Available` is non-zero (`false` when the key is not published).
+pub struct DlssAvailability {
+    /// `<Feature>.Available` is non-zero (`false` when the key is not published).
     pub available: bool,
-    /// `SuperSamplingDenoising.NeedsUpdatedDriver`: the installed driver is too old for RR.
+    /// `<Feature>.NeedsUpdatedDriver`: the installed driver is too old for this feature.
     pub needs_updated_driver: Option<bool>,
-    /// Minimum driver version `(major, minor)` RR requires
-    /// (`SuperSamplingDenoising.MinDriverVersionMajor` / `.MinDriverVersionMinor`).
+    /// Minimum driver version `(major, minor)` this feature requires
+    /// (`<Feature>.MinDriverVersionMajor` / `.MinDriverVersionMinor`).
     pub min_driver_version: Option<(u32, u32)>,
-    /// `SuperSamplingDenoising.FeatureInitResult`: the runtime's feature initialization status.
+    /// `<Feature>.FeatureInitResult`: the runtime's feature initialization status.
     pub feature_init_result: Option<ResultCode>,
 }
+
+/// Alias kept for callers referencing DLSS Ray Reconstruction availability explicitly.
+pub type DlssRrAvailability = DlssAvailability;
 
 /// Creation configuration for [`NgxVulkan::create_dlss_rr`] (`NVSDK_NGX_DLSSD_Create_Params`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -667,6 +670,25 @@ impl NgxVulkan {
         }
     }
 
+    /// Queries whether DLSS Super Resolution (`SuperSampling.Available`) is available
+    /// on this device and runtime. See [`NgxVulkan::dlss_sr_availability`] for diagnostic details
+    /// when it is not.
+    pub fn is_dlss_sr_available(&self) -> Result<bool> {
+        Ok(self.dlss_sr_availability()?.available)
+    }
+
+    /// Queries DLSS Super Resolution availability together with driver/init diagnostics
+    /// (`SuperSampling.*`).
+    pub fn dlss_sr_availability(&self) -> Result<DlssAvailability> {
+        self.dlss_availability_with_keys(
+            keys::SUPER_SAMPLING_AVAILABLE,
+            keys::SUPER_SAMPLING_NEEDS_UPDATED_DRIVER,
+            keys::SUPER_SAMPLING_MIN_DRIVER_VERSION_MAJOR,
+            keys::SUPER_SAMPLING_MIN_DRIVER_VERSION_MINOR,
+            keys::SUPER_SAMPLING_FEATURE_INIT_RESULT,
+        )
+    }
+
     /// Queries whether DLSS Ray Reconstruction (`SuperSamplingDenoising.Available`) is available
     /// on this device and runtime. See [`NgxVulkan::dlss_rr_availability`] for the reason when it
     /// is not.
@@ -677,23 +699,37 @@ impl NgxVulkan {
     /// Queries DLSS Ray Reconstruction availability together with the reasons the runtime
     /// publishes when it is unavailable (driver too old, minimum driver version, feature
     /// initialization result).
-    pub fn dlss_rr_availability(&self) -> Result<DlssRrAvailability> {
+    pub fn dlss_rr_availability(&self) -> Result<DlssAvailability> {
+        self.dlss_availability_with_keys(
+            keys::RAY_RECONSTRUCTION_AVAILABLE,
+            keys::RAY_RECONSTRUCTION_NEEDS_UPDATED_DRIVER,
+            keys::RAY_RECONSTRUCTION_MIN_DRIVER_VERSION_MAJOR,
+            keys::RAY_RECONSTRUCTION_MIN_DRIVER_VERSION_MINOR,
+            keys::RAY_RECONSTRUCTION_FEATURE_INIT_RESULT,
+        )
+    }
+
+    /// Shared capability-parameter reader for DLSS SR (`SuperSampling.*`) and DLSS RR
+    /// (`SuperSamplingDenoising.*`).
+    fn dlss_availability_with_keys(
+        &self,
+        available_key: &'static str,
+        needs_driver_key: &'static str,
+        min_major_key: &'static str,
+        min_minor_key: &'static str,
+        init_result_key: &'static str,
+    ) -> Result<DlssAvailability> {
         #[cfg(has_ngx_sdk)]
         {
             let params = self.capability_parameters()?;
-            let available = published(params.get_i32(keys::RAY_RECONSTRUCTION_AVAILABLE))?
-                .is_some_and(|v| v != 0);
+            let available = published(params.get_i32(available_key))?.is_some_and(|v| v != 0);
             let needs_updated_driver =
-                published(params.get_i32(keys::RAY_RECONSTRUCTION_NEEDS_UPDATED_DRIVER))?
-                    .map(|v| v != 0);
-            let min_major =
-                published(params.get_u32(keys::RAY_RECONSTRUCTION_MIN_DRIVER_VERSION_MAJOR))?;
-            let min_minor =
-                published(params.get_u32(keys::RAY_RECONSTRUCTION_MIN_DRIVER_VERSION_MINOR))?;
+                published(params.get_i32(needs_driver_key))?.map(|v| v != 0);
+            let min_major = published(params.get_u32(min_major_key))?;
+            let min_minor = published(params.get_u32(min_minor_key))?;
             let feature_init_result =
-                published(params.get_i32(keys::RAY_RECONSTRUCTION_FEATURE_INIT_RESULT))?
-                    .map(ResultCode);
-            Ok(DlssRrAvailability {
+                published(params.get_i32(init_result_key))?.map(ResultCode);
+            Ok(DlssAvailability {
                 available,
                 needs_updated_driver,
                 min_driver_version: min_major.zip(min_minor),
@@ -702,6 +738,13 @@ impl NgxVulkan {
         }
         #[cfg(not(has_ngx_sdk))]
         {
+            let _ = (
+                available_key,
+                needs_driver_key,
+                min_major_key,
+                min_minor_key,
+                init_result_key,
+            );
             Err(Error::Unsupported(
                 "NGX SDK is not available for this target".into(),
             ))

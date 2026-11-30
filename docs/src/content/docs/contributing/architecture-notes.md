@@ -11,7 +11,7 @@ sidebar:
 
 | Document | Role |
 |---|---|
-| `PLAN.md` | Single authoritative plan: status, open items, decisions (ADR), done history, refuted findings, verification gates. Post-split audit ledger lives in `audit/2026-11-29/plan3_bughunt.md`. |
+| `PLAN.md` | Single authoritative plan: status, open items, decisions (ADR), done history, refuted findings, verification gates. |
 | `AGENTS.md` / `DIAGRAMS.md` | Repository engineering guide, workspace boundaries, and architecture dataflow diagrams. |
 | `COVERAGE.md` | Generated symbol inventory and coverage matrix produced by `cargo xtask coverage generate` from `coverage/`, recording **bound**, **wrapped**, and **tested-on-gpu** status per library. Do not edit manually. |
 
@@ -20,6 +20,6 @@ sidebar:
 - Active workspace members are `crates/*` and `xtask`.
 - `spikes` (throwaway proofs with their own toolchains and lockfiles), `device` (`cuda-oxide` device-code workspace requiring nightly), and `python` (`nv-py` maturin/PyO3 extension workspace) are excluded from the root host workspace.
 
-## Audit Archive (`audit/`)
+## Audit Archive
 
-Active post-split audit records live under `audit/` (e.g. `audit/2026-11-29/plan3_bughunt.md`); older pre-split audit folders (`docs/old/mastermind/`, `audit/2026-11-23/`, `audit/2026-11-24/`, `audit/history/`) were pruned after consolidation into `PLAN.md` and remain preserved in git history (`f516347`).
+Closed historical audit ledgers (`docs/old/mastermind/`, `audit/2026-11-23/`, `audit/2026-11-24/`, `audit/2026-11-29/`, `audit/history/`) were pruned after consolidation into `PLAN.md` and `CHANGELOG.md` and remain preserved in git history.

@@ -7,7 +7,7 @@ sidebar:
 
 `nv-demo` (`crates/nv-demo/`) is the self-contained, 100% open-source interactive RTX showcase for `nv-rs` with **zero private git dependencies**. It exercises `optix`, `nvrtc`, `cufft`, `nvjpeg`, `nvenc`, `nvml`, `cupti`, optional `ngx`, and `nv-wgpu` inside a compact `winit` + `wgpu` + `egui` desktop app with a built-in `glam` orbit/fly camera.
 
-> Looking for the analytical pure-CSG city renderer, crowd/traffic/ocean simulator, Flight Lab/Player, or 16-channel `.exv` studio? That stack was extracted into the companion repository **`csg-render-rs`** (`csg-render-optix` headless library + `csg-studio` app) so `nv-rs` stays lean and 100% open-source.
+> Looking for the analytical pure-CSG city renderer, crowd/traffic/ocean simulator, Flight Lab/Player, or 16-channel `.exv` studio? That stack lives in the unified companion repository **`csg-rs`** (`crates/csg-render-optix` headless library + `crates/csg-studio` app) so `nv-rs` stays lean and 100% open-source.
 
 ## Building & Running
 

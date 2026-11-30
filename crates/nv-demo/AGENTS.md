@@ -3,7 +3,7 @@
 ## What & Why
 `crates/nv-demo/` is the self-contained, 100% open-source interactive OptiX 9 RTX showcase binary (`nv-demo`) of `nv-rs` with **zero private git dependencies**. It exercises OptiX 9 hardware ray tracing (RT Cores), OptiX AI Denoiser & NGX DLSS SR/RR (Tensor Cores), `cufft` 2D diffraction bloom + CUDA ACES tonemapping (CUDA Compute SMs), `nvrtc` live `.cu -> PTX` hot-reload, `nvenc` MP4 + `nvjpeg`/PNG export, zero-copy `nv-wgpu` CUDA ↔ Vulkan presentation, and NVML/CUPTI/NVTX3 telemetry inside a compact `egui` + `winit` desktop window with a built-in `glam` orbit/fly camera.
 
-> The full analytical pure-CSG world renderer, crowd/traffic/ocean simulator, Flight Lab/Player, 16-channel `.exv` Media Router, Maya `Q/W/E/R` gizmo, and desktop studio were extracted on 2026-11-29 into companion repository **`csg-render-rs`** (`csg-render-optix` + `csg-studio` @ `528d204`).
+> The full analytical pure-CSG world renderer, crowd/traffic/ocean simulator, Flight Lab/Player, 16-channel `.exv` Media Router, Maya `Q/W/E/R` gizmo, and desktop studio live in companion repository **`csg-rs`** (`crates/csg-render-optix` + `crates/csg-studio`).
 
 ## Callers & Dependencies
 - **Callers**: standalone desktop binary (`cargo run -p nv-demo --release`).
@@ -25,7 +25,7 @@
 
 ## Invariants & Traps
 - **Strict 448-byte `LaunchParams` / `Params` C ABI**: `LaunchParams` (`src/renderer.rs`) and `Params` (`shaders/raytracer.cu`) are locked by compile-time Rust `size_of`/`offset_of` assertions and CUDA `static_assert(sizeof(Params) == 448)` (`classic_motion` at `64`, `width` at `72`, `jitter_x` at `120`, `cam_pos` at `128`, `prev_cam_pos` at `192`, `fractal_p0` at `256`, `sun_dir` at `352`, `env_params` at `416`). Keep both definitions synchronized when adding launch fields.
-- **Zero private git dependencies**: never re-introduce `csg-*`, `exv-*`, `fnav-*`, `camera`, `appbus`, `egui_dock`, `egui-phosphor`, or `sl-*` crates here; pure-CSG / studio work belongs in `csg-render-rs`.
+- **Zero private git dependencies**: never re-introduce `csg-*`, `exv-*`, `fnav-*`, `camera`, `appbus`, `egui_dock`, `egui-phosphor`, or `sl-*` crates here; pure-CSG / studio work belongs in `csg-rs`.
 - **Synchronous target generation handshake (`gen_id`)**: `SetTargets { ptrs, gen_id, ack_tx }` blocks until `nv-demo-optix` synchronizes CUDA and adopts the new `SharedBufferPtrs` before dropping old `RenderTargets`; `FrameReport` and `ReturnBuffer` carry `gen_id` so stale frames/returns from older generations are ignored.
 - **Headerless `FFT_BLOOM_CU` & non-mutating bloom copy**: `FFT_BLOOM_CU` (`src/fft_bloom.rs`) MUST remain headerless (no `#include`) because NVRTC compiles it with empty `include_dirs`; any `FftBloomPass::new` / `GpuPassProfiler::new` init failure is surfaced via `OptixRig::init_warnings` -> `WorkerEvent::Status` + stderr (never silent `None`). `raytracer.cu` reads `color_f32` for progressive accumulation (`accum_count > 0`), so when `!denoised_ran`, async-copy `color_f32 -> denoised_f32` on `self.stream` before `FftBloomPass::apply`.
 - **OptiX `TemporalAov` flow sign & history cuts**: `raytracer.cu` writes backward motion (`prev_px - curr_px`, matching DLSS `mv_scale = +1.0`), so OptiX `TemporalAov` MUST receive `flow_mul: [-1.0, -1.0]` (`optix_denoiser_params`) and `reset_temporal_history()` on target swaps, shader reloads, resets, mode leaves, and discontinuous scene cuts. Denoiser invoke errors are non-fatal (disable denoiser cleanly, continue undenoised).

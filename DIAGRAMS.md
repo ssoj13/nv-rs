@@ -1,6 +1,6 @@
 # Architecture and runtime flows
 
-Doc sync 2026-11-29 (post-split zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams moved to `csg-render-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), the [single plan](PLAN.md) (status, open items, decisions), and the post-split [`nv-demo` bughunt ledger](audit/2026-11-29/plan3_bughunt.md).
+Doc sync 2026-11-30 (zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams live in `csg-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), and the [single plan](PLAN.md) (status, open items, decisions).
 
 ## Build architecture
 
@@ -82,7 +82,7 @@ flowchart TD
   Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / NVENC MP4 / nvJPEG & PNG"]
 ```
 
-The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nvrtc`, `cufft`, `nvenc`, `nvjpeg`, `nvml`, `cupti`, `ngx`, `nv-wgpu`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the extracted analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-render-rs/DIAGRAMS.md`.
+The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nvrtc`, `cufft`, `nvenc`, `nvjpeg`, `nvml`, `cupti`, `ngx`, `nv-wgpu`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-rs/DIAGRAMS.md`.
 
 ## Systemic defects found by the workspace audit (`plan2_full.md`, 2026-11-23)
 

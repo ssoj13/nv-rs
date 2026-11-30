@@ -8,7 +8,7 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 ## [Unreleased]
 
 ### 2026-11-30 — Docs Consolidation & Unified `csg-rs` Companion Reference
-- Updated companion repository references across `README.md`, `AGENTS.md`, `PLAN.md`, `HANDOFF.md`, `DIAGRAMS.md`, `crates/nv-demo/AGENTS.md`, and Astro/Starlight docs (`docs/`) to point to the unified 32-crate **`csg-rs`** monorepo (`csg-render-optix` + `csg-studio` + `fnav-csg`), and pruned the closed `audit/2026-11-29/plan3_bughunt.md` ledger after consolidation into `PLAN.md` and `CHANGELOG.md`.
+- Updated companion repository references across `README.md`, `AGENTS.md`, `PLAN.md`, `HANDOFF.md`, `DIAGRAMS.md`, `crates/nv-demo/AGENTS.md`, and Astro/Starlight docs (`docs/`) to point to the unified 32-crate **`csg-rs`** monorepo (`csg-render-optix` + `csg-studio` + `csg-flight-nav`), and pruned the closed `audit/2026-11-29/plan3_bughunt.md` ledger after consolidation into `PLAN.md` and `CHANGELOG.md`.
 
 ### 2026-11-29 — Open-Source Split, Zero Private Dependencies & Core/Python Hardening
 

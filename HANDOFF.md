@@ -1,6 +1,6 @@
 # HANDOFF - resume pointer (updated 2026-11-30)
 
-Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The pure-CSG geometry engine, OptiX 9 renderer (`csg-render-optix`), desktop studio (`csg-studio`), and flight bridge (`fnav-csg`) are unified in companion repository **`csg-rs`** (`ssoj13/csg-rs`, 32-crate acyclic monorepo).
+Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The pure-CSG geometry engine, OptiX 9 renderer (`csg-render-optix`), desktop studio (`csg-studio`), and flight bridge (`csg-flight-nav`) are unified in companion repository **`csg-rs`** (`ssoj13/csg-rs`, 32-crate acyclic monorepo).
 
 ## State at handoff
 
@@ -10,7 +10,7 @@ Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The p
   - `BK:PY-DTYPE`: `python/nv-py/src/core.rs` reuses `dlpack::find_dtype_entry`.
   - `W7.1`: `optix.rs` / `accel.rs` module docs updated and root/crate/Astro docs synchronized.
   - `DPY:P17`: `cargo xtask py-stubs` emits **26 real PEP 561 `.pyi` stub files** (`__init__.pyi` + 25 submodule stubs; verified by `test_stub_sync.py` `8/8 OK`).
-- **Companion `csg-rs` (unified 32-crate acyclic monorepo, `2026-11-30`)**: hosts the full analytical pure-CSG geometry/world stack, zero-shear building/water/road pipeline, 5-row CSG Zoo, leaf bridge `fnav-csg`, headless zero-UI library `csg-render-optix` (`OptixCsgSession`, 4-tier procedural Ocean & Shoreline Surf, EXV Media Router, 7 post-DLSS overlays, FP16 bloom, 11 SDG AOVs, CUDA voxel baker), and `csg-studio` 60 Hz desktop app.
+- **Companion `csg-rs` (unified 32-crate acyclic monorepo, `2026-11-30`)**: hosts the full analytical pure-CSG geometry/world stack, zero-shear building/water/road pipeline, 5-row CSG Zoo, leaf bridge `csg-flight-nav`, headless zero-UI library `csg-render-optix` (`OptixCsgSession`, 4-tier procedural Ocean & Shoreline Surf, EXV Media Router, 7 post-DLSS overlays, FP16 bloom, 11 SDG AOVs, CUDA voxel baker), and `csg-studio` 60 Hz desktop app.
 - **Slim Open-Source `crates/nv-demo/` (`9b9eb94`)**: self-contained classic RTX showcase (Hero SDF Fractals, scratched metal stage floor, orbiting dielectric glass satellites, emissive neon ring, OMM Halo, SER, OptiX AI Denoiser, NGX DLSS SR/RR, headerless NVRTC `cufft` 2D bloom, `nvrtc` live hot-reload, `nvenc` MP4 / `nvjpeg` / PNG export, `nv-wgpu` zero-copy presentation, built-in `glam` orbit/fly camera, `nvml`/`cupti`/`NVTX3` telemetry).
 
 ## Exact resume point

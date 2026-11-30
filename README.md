@@ -120,7 +120,7 @@ A self-contained, 100% open-source interactive OptiX 9 RTX showcase (`crates/nv-
 - **RT, Tensor & CUDA Compute Pipeline**: **Shader Execution Reordering (SER)** (`optixTraverse` / `optixReorder` / `optixInvoke`), **OptiX AI Denoiser**, **NGX DLSS Super Resolution & Ray Reconstruction (DLSS SR/RR)** (optional `ngx` feature with graceful fallback when DLSS DLLs are absent), **`nvrtc`** live `.cu` → PTX shader hot-reload, and **`cufft`** 2D optical diffraction bloom.
 - **Zero-Copy Presentation, Capture & Telemetry**: zero-copy **`nv-wgpu`** CUDA ↔ Vulkan presentation (with panic-free `InteropContext::wait_submission` and `DeviceLost` tracking), **`nvenc`** MP4 and **`nvjpeg`/PNG** still export, compact `egui` control panel with a built-in `glam` orbit/free-fly camera, and live **`nvml` / `cupti` / `GpuPassProfiler` / `NVTX3`** hardware telemetry.
 
-> The full analytical pure-CSG world renderer, crowd/traffic/ocean simulator, Flight Lab/Player, 16-channel `.exv` recorder, and desktop studio live in the unified companion repository **`csg-rs`** (`csg-render-optix` headless library + `csg-studio` app + `fnav-csg` bridge) so `nv-rs` remains cleanly open-source with zero private git dependencies.
+> The full analytical pure-CSG world renderer, crowd/traffic/ocean simulator, Flight Lab/Player, 16-channel `.exv` recorder, and desktop studio live in the unified companion repository **`csg-rs`** (`csg-render-optix` headless library + `csg-studio` app + `csg-flight-nav` bridge) so `nv-rs` remains cleanly open-source with zero private git dependencies.
 
 ```powershell
 $env:NV_SDK_DIRS = "$PWD\.sdk"   # or set OPTIX_ROOT / CUDA_PATH / NGX_SDK_ROOT

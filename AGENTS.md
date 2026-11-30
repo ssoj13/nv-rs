@@ -1,6 +1,6 @@
 # Repository guide
 
-Doc sync 2026-11-30 against `main` (`nv-rs@9b9eb94`: `409` release unit + `4` RTX GPU tests incl. live NVRTC `FftBloomPass`, zero private git deps; companion pure-CSG geometry, OptiX 9 renderer & studio unified in `csg-rs` [32-crate acyclic monorepo with `fnav-csg` + `csg-render-optix` + `csg-studio`]; post-split `nv-demo` bughunt remediation closed & consolidated into `PLAN.md`). Status, open items and decisions live in [`PLAN.md`](PLAN.md); resume pointer in [`HANDOFF.md`](HANDOFF.md). See [crate guidance](crates/AGENTS.md), [architecture diagrams](DIAGRAMS.md), and [build instructions](README.md#building--verification).
+Doc sync 2026-11-30 against `main` (`nv-rs@9b9eb94`: `409` release unit + `4` RTX GPU tests incl. live NVRTC `FftBloomPass`, zero private git deps; companion pure-CSG geometry, OptiX 9 renderer & studio unified in `csg-rs` [32-crate acyclic monorepo with `csg-flight-nav` + `csg-render-optix` + `csg-studio`]; post-split `nv-demo` bughunt remediation closed & consolidated into `PLAN.md`). Status, open items and decisions live in [`PLAN.md`](PLAN.md); resume pointer in [`HANDOFF.md`](HANDOFF.md). See [crate guidance](crates/AGENTS.md), [architecture diagrams](DIAGRAMS.md), and [build instructions](README.md#building--verification).
 
 ## Workspace boundaries
 

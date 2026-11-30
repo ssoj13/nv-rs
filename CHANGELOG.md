@@ -7,7 +7,11 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
-### 2026-11-30 — Docs Consolidation & Unified `csg-rs` Companion Reference
+### 2026-11-30 — `nv-demo` Studio UI, Vendored Attribute Editor & Animated Attributes + Docs Consolidation
+- **Open-Source `nv-demo` Studio UI Upgrade (`crates/nv-demo`)**:
+  - Upgraded `nv-demo` to the `csg-studio`-aligned docked desktop shell using public crates.io `egui_dock = "0.21"` and `egui-phosphor = "0.14"` (zero private git dependencies; `cargo deny check` clean): 3-column dock layout (`Telemetry`, `Viewport`, `Attributes`, `Render & Optics`), 5 themes (`Obsidian | Midnight | Slate | Catppuccin | Light`), `Reset Layout`, and floating edge-dockable glass-pill `ViewportToolbar` (`AOV`/`Fractal`/`OMM` fixed-width stepper-combos, LMB/RMB `AI Mode` cycler, `Play / Animation` popover, `EV`, `Split A/B`, `Reset Camera`, `F5` hot-reload, `PNG`/`nvJPEG`/`MP4`).
+  - Vendored DCC Attribute Editor (`src/attr_editor/{mod.rs,widgets.rs}`) with search bar, `Modified only` & `Animated only` filters, collapsible groups, modified-from-default dot + 1-click/RMB reset, scrubby numeric labels (`Ctrl` = 0.1×), R/G/B `Vec3` chips, and per-row sinusoidal animation toggles (`WAVE_SINE`).
+  - Vendored sinusoidal `DemoAnimator` (`src/demo_anim.rs`, `Space` play/pause) evaluating live offsets onto a cloned `DemoSettings` each frame so editable base values are never overwritten (`nv-demo` unit tests: **56/56 PASS**).
 - Updated companion repository references across `README.md`, `AGENTS.md`, `PLAN.md`, `HANDOFF.md`, `DIAGRAMS.md`, `crates/nv-demo/AGENTS.md`, and Astro/Starlight docs (`docs/`) to point to the unified 32-crate **`csg-rs`** monorepo (`csg-render-optix` + `csg-studio` + `csg-flight-nav`), and pruned the closed `audit/2026-11-29/plan3_bughunt.md` ledger after consolidation into `PLAN.md` and `CHANGELOG.md`.
 
 ### 2026-11-29 — Open-Source Split, Zero Private Dependencies & Core/Python Hardening

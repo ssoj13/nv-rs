@@ -16,7 +16,9 @@
 //! (optional), `cuda_core`, `cuda_bindings`, `png`, and all internal `nv-demo` modules.
 //! **Used by.** Standalone binary entry point (`cargo run -p nv-demo --release`).
 
+mod attr_editor;
 mod camera;
+mod demo_anim;
 mod fft_bloom;
 mod gpu_export;
 mod mp4_muxer;
@@ -25,6 +27,7 @@ mod optix_sdk;
 mod profiler;
 mod renderer;
 mod ui;
+mod viewport_toolbar;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use egui_dock::{DockState, Style as DockStyle};
 use nv_wgpu::{InteropContext, SharedBuffer, SharedBufferDescriptor};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -41,7 +45,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::attr_editor::AttrEditorState;
 use crate::camera::OrbitFlyCamera;
+use crate::demo_anim::DemoAnimator;
 use crate::gpu_export::{
     SourcePixelFormat, VideoProfile, VideoRecorder, align_even_dims, copy_pitch_for_width,
     save_jpeg_from_pitched, save_jpeg_from_rgba8, unpack_pitched_to_rgba8, write_bytes_atomic,
@@ -51,7 +57,11 @@ use crate::renderer::{
     AiCapabilities, AiMode, DEFAULT_H, DEFAULT_W, DemoSettings, DlssRrBufferPtrs, RenderHandle,
     RenderState, SharedBufferPtrs, WorkerCmd, WorkerEvent, align_render_size,
 };
-use crate::ui::{UiActions, UiTelemetry, apply_theme, draw_side_panel, draw_top_bar};
+use crate::ui::{
+    DockTab, StudioUiCtx, UiActions, UiTelemetry, UiTheme, default_dock_state, draw_studio_ui,
+    install_fonts,
+};
+use crate::viewport_toolbar::ToolbarState;
 
 const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const UI_FRAME_BUDGET: Duration = Duration::from_nanos(16_666_667);
@@ -1608,6 +1618,12 @@ struct DemoApp {
     buf_vulkan_sub: [Option<wgpu::SubmissionIndex>; 2],
 
     settings: DemoSettings,
+    animator: DemoAnimator,
+    attr_state: AttrEditorState,
+    toolbar_state: ToolbarState,
+    theme: UiTheme,
+    dock_style: DockStyle,
+    dock_state: DockState<DockTab>,
     camera: OrbitFlyCamera,
 
     nvml_dev: Option<nvml::Device>,
@@ -1789,7 +1805,10 @@ impl DemoApp {
         surface.configure(interop.device(), &surface_config);
 
         let egui_ctx = egui::Context::default();
-        apply_theme(&egui_ctx);
+        install_fonts(&egui_ctx);
+        let theme = UiTheme::default();
+        let dock_style = theme.apply(&egui_ctx);
+        let dock_state = default_dock_state();
         let egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -1887,6 +1906,12 @@ impl DemoApp {
             buf_vulkan_sub: [None, None],
             capture_staging: None,
             settings,
+            animator: DemoAnimator::default(),
+            attr_state: AttrEditorState::default(),
+            toolbar_state: ToolbarState::default(),
+            theme,
+            dock_style,
+            dock_state,
             camera,
             render_handle,
             export_worker,
@@ -2151,6 +2176,9 @@ impl DemoApp {
         if actions.toggle_record {
             self.toggle_recording();
         }
+        if actions.reset_dock {
+            self.dock_state = default_dock_state();
+        }
     }
 
     fn active_viewport_dims(&self) -> (u32, u32) {
@@ -2403,9 +2431,14 @@ impl DemoApp {
                 .update_telemetry(self.nvml_dev.as_ref(), &mut self.gpu_telemetry);
         }
 
+        // Advance sinusoidal attribute animator and evaluate effective per-frame settings
+        // without mutating the user's editable base `self.settings`.
+        self.animator.tick(ui_dt);
+        let effective_settings = self.animator.apply(&self.settings);
+
         // Push latest camera/settings to worker.
         self.render_handle.update_state(RenderState {
-            settings: self.settings,
+            settings: effective_settings,
             camera: self.camera.frame(),
         });
 
@@ -2490,7 +2523,7 @@ impl DemoApp {
                                 self.interop.queue(),
                                 &mut encoder,
                                 &rr.ldr_bg,
-                                self.settings.exposure,
+                                effective_settings.exposure,
                                 (rr.out_w, rr.out_h),
                                 false,
                             );
@@ -2500,7 +2533,7 @@ impl DemoApp {
                                 self.interop.queue(),
                                 &mut encoder,
                                 &rr.hdr_bg,
-                                self.settings.exposure,
+                                effective_settings.exposure,
                                 (rr.out_w, rr.out_h),
                                 true,
                             );
@@ -2550,7 +2583,7 @@ impl DemoApp {
                     if !self.interop.is_device_lost() {
                         self.settings.ai_mode = AiMode::Optix;
                     }
-                } else if let Err(e) = sr.evaluate(&self.interop, rep.jitter, self.settings.dlss_sharpness) {
+                } else if let Err(e) = sr.evaluate(&self.interop, rep.jitter, effective_settings.dlss_sharpness) {
                     self.status_msg = format!("DLSS-SR eval failed ({e}); using OptiX");
                     if !self.interop.is_device_lost() {
                         self.settings.ai_mode = AiMode::Optix;
@@ -2658,21 +2691,36 @@ impl DemoApp {
             self.viewport_tex_id
         };
         let ppp = self.window.scale_factor() as f32;
+        let prev_vp_size = self.viewport_size_px;
+        let mut theme_changed = false;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            actions.merge(draw_top_bar(ui, &mut self.settings, &tel));
-            actions.merge(draw_side_panel(ui, &mut self.settings, &mut self.camera, &tel));
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-                .show(ui, |ui| {
-                    let avail = ui.available_size();
-                    vp_size = ((avail.x * ppp).max(256.0), (avail.y * ppp).max(144.0));
-                    let resp = ui.add(
-                        egui::Image::new(egui::load::SizedTexture::new(tex_id, avail))
-                            .sense(egui::Sense::click_and_drag()),
-                    );
-                    vp_hovered = resp.hovered();
-                });
+            let mut bundle = StudioUiCtx {
+                base_settings: &mut self.settings,
+                live_settings: &effective_settings,
+                animator: &mut self.animator,
+                attr_state: &mut self.attr_state,
+                toolbar_state: &mut self.toolbar_state,
+                camera: &mut self.camera,
+                theme: &mut self.theme,
+                viewport_tex_id: tex_id,
+                pixels_per_point: ppp,
+                telemetry: &tel,
+            };
+            let out = draw_studio_ui(
+                ui,
+                &mut self.dock_state,
+                &self.dock_style,
+                &mut bundle,
+                prev_vp_size,
+            );
+            actions.merge(out.actions);
+            vp_hovered = out.viewport_hovered;
+            vp_size = out.viewport_size_px;
+            theme_changed = out.theme_changed;
         });
+        if theme_changed {
+            self.dock_style = self.theme.apply(&self.egui_ctx);
+        }
         self.viewport_hovered = vp_hovered;
         self.viewport_size_px = vp_size;
         self.egui_winit
@@ -2996,6 +3044,9 @@ impl ApplicationHandler for AppHost {
                             if !key_evt.repeat && !app.egui_ctx.egui_wants_keyboard_input() {
                                 let mut act = UiActions::default();
                                 match code {
+                                    KeyCode::Space => {
+                                        app.animator.toggle_play(&mut app.settings);
+                                    }
                                     KeyCode::F5 => act.reload_shader = true,
                                     KeyCode::KeyR => act.reset_camera = true,
                                     KeyCode::KeyP => act.save_png = true,

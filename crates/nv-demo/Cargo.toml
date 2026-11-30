@@ -30,6 +30,8 @@ bytemuck = { workspace = true }
 egui = { version = "0.36", features = ["default_fonts"] }
 egui-wgpu = "0.36"
 egui-winit = "0.36"
+egui_dock = "0.21"
+egui-phosphor = "0.14"
 winit = "0.30"
 glam = "0.33.2"
 png = "0.18"

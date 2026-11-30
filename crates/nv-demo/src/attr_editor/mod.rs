@@ -23,7 +23,9 @@ use egui_phosphor::regular as ic;
 
 use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE};
 use crate::renderer::{DemoSettings, FRACTAL_LABELS, MAX_SATELLITES, OMM_LABELS, SKY_LABELS};
-use crate::ui::{ROW_H, active_accent_tint, allocate_clamped_ui};
+use crate::ui::{
+    FONT_BASE, FONT_MONO, FONT_SMALL, ROW_H, active_accent_tint, allocate_clamped_ui,
+};
 
 /// Typed widget metadata for one [`DemoSettings`] attribute row.
 #[derive(Clone, Copy, Debug)]
@@ -1574,7 +1576,7 @@ pub fn render_attr_editor(
                 && ui
                     .add_sized(
                         [20.0, bar_h - 2.0],
-                        egui::Button::new(RichText::new(ic::X).size(10.5))
+                        egui::Button::new(RichText::new(ic::X).size(FONT_MONO))
                             .min_size(egui::vec2(20.0, bar_h - 2.0)),
                     )
                     .on_hover_text("Clear attribute filter")
@@ -1583,7 +1585,7 @@ pub fn render_attr_editor(
                 state.search.clear();
             }
 
-            let mut mod_btn = egui::Button::new(RichText::new(ic::FUNNEL).size(11.0))
+            let mut mod_btn = egui::Button::new(RichText::new(ic::FUNNEL).size(FONT_BASE))
                 .min_size(egui::vec2(btn_w, bar_h - 2.0));
             if state.modified_only {
                 mod_btn = mod_btn
@@ -1600,7 +1602,7 @@ pub fn render_attr_editor(
                 state.modified_only = !state.modified_only;
             }
 
-            let mut anim_btn = egui::Button::new(RichText::new(ic::WAVE_SINE).size(11.0))
+            let mut anim_btn = egui::Button::new(RichText::new(ic::WAVE_SINE).size(FONT_BASE))
                 .min_size(egui::vec2(btn_w, bar_h - 2.0));
             if state.animated_only {
                 anim_btn = anim_btn
@@ -1620,8 +1622,10 @@ pub fn render_attr_editor(
             if ui
                 .add_enabled(
                     total_modified > 0,
-                    egui::Button::new(RichText::new(ic::ARROW_COUNTER_CLOCKWISE).size(11.0))
-                        .min_size(egui::vec2(btn_w, bar_h - 2.0)),
+                    egui::Button::new(
+                        RichText::new(ic::ARROW_COUNTER_CLOCKWISE).size(FONT_BASE),
+                    )
+                    .min_size(egui::vec2(btn_w, bar_h - 2.0)),
                 )
                 .on_hover_text("Reset all modified attributes back to defaults")
                 .clicked()
@@ -1702,7 +1706,7 @@ pub fn render_attr_editor(
                 let cy = rect.center().y;
                 let caret_galley = ui.painter().layout_no_wrap(
                     caret.to_owned(),
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(FONT_SMALL),
                     weak_col,
                 );
                 ui.painter().galley(
@@ -1714,7 +1718,7 @@ pub fn render_attr_editor(
                 let title_col = ui.visuals().strong_text_color();
                 let title_galley = ui.painter().layout_no_wrap(
                     group.to_owned(),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(FONT_BASE),
                     title_col,
                 );
                 ui.painter().galley(
@@ -1727,7 +1731,7 @@ pub fn render_attr_editor(
                     let badge = format!("{} {group_anim}", ic::WAVE_SINE);
                     let g = ui.painter().layout_no_wrap(
                         badge,
-                        egui::FontId::monospace(10.0),
+                        egui::FontId::monospace(FONT_SMALL),
                         Color32::from_rgb(130, 210, 255),
                     );
                     rx -= g.size().x;
@@ -1742,7 +1746,7 @@ pub fn render_attr_editor(
                     let badge = format!("{group_mod} mod");
                     let g = ui.painter().layout_no_wrap(
                         badge,
-                        egui::FontId::monospace(10.0),
+                        egui::FontId::monospace(FONT_SMALL),
                         accent_dot,
                     );
                     rx -= g.size().x;

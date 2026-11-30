@@ -17,13 +17,51 @@ use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui_phosphor::regular as ic;
 
 use crate::attr_editor::{AttrEditorState, render_attr_editor};
-use crate::camera::OrbitFlyCamera;
+use crate::camera::{NavFeel, NavMode, NavScheme, OrbitFlyCamera};
 use crate::demo_anim::DemoAnimator;
 use crate::profiler::{FrameTimings, GpuTelemetry, HISTORY_LEN, RingBuffer};
 use crate::renderer::{
     AOV_LABELS, AiCapabilities, AiMode, DLSS_QUALITY_MODES, DemoSettings, dlss_quality_index,
 };
 use crate::viewport_toolbar::{ToolbarState, show_viewport_toolbar};
+
+/// SSOT base UI font size (`Body`, `Button`, `Heading`) across `nv-demo` (`<= 11.0`).
+pub(crate) const FONT_BASE: f32 = 11.0;
+/// SSOT compact monospace font size for tabular readouts, HUD pills, and badges.
+pub(crate) const FONT_MONO: f32 = 10.5;
+/// SSOT small font size for secondary hints, micro badges, and stepper carets.
+pub(crate) const FONT_SMALL: f32 = 9.5;
+/// SSOT icon size for standalone icon-only toolbar buttons (`<= 12.5` for crisp legibility).
+pub(crate) const FONT_ICON: f32 = 12.0;
+
+/// Returns the `egui-phosphor` Regular icon for [`NavMode`].
+#[inline]
+pub(crate) const fn nav_mode_icon(mode: NavMode) -> &'static str {
+    match mode {
+        NavMode::Orbit => ic::GLOBE,
+        NavMode::FreeFly => ic::PAPER_PLANE_TILT,
+        NavMode::Spaceflight => ic::ROCKET_LAUNCH,
+    }
+}
+
+/// Returns the `egui-phosphor` Regular icon for [`NavScheme`].
+#[inline]
+pub(crate) const fn nav_scheme_icon(scheme: NavScheme) -> &'static str {
+    match scheme {
+        NavScheme::Studio => ic::MOUSE_SIMPLE,
+        NavScheme::Maya => ic::COMPASS,
+    }
+}
+
+/// Returns the `egui-phosphor` Regular icon for [`NavFeel`].
+#[inline]
+pub(crate) const fn nav_feel_icon(feel: NavFeel) -> &'static str {
+    match feel {
+        NavFeel::Crisp => ic::LIGHTNING,
+        NavFeel::Smooth => ic::WAVES,
+        NavFeel::Cinematic => ic::FILM_SLATE,
+    }
+}
 
 /// Canonical compact row height for attribute and property grids.
 pub(crate) const ROW_H: f32 = 14.0;
@@ -39,7 +77,7 @@ const PANEL_MARGIN: i8 = 6;
 pub struct UiActions {
     /// Recompile `shaders/raytracer.cu` from disk via NVRTC (`F5`).
     pub reload_shader: bool,
-    /// Reset camera to default hero framing (`R`).
+    /// Reset camera to default hero framing (`F` / `Home` / `R`).
     pub reset_camera: bool,
     /// Save viewport still as PNG (`P`).
     pub save_png: bool,
@@ -233,6 +271,18 @@ impl UiTheme {
         ctx.set_theme(egui_theme);
         ctx.set_visuals_of(egui_theme, visuals);
         ctx.style_mut_of(egui_theme, |s| {
+            // SSOT unified typography scale (`<= 11.0` across all text styles).
+            s.text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(FONT_BASE));
+            s.text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(FONT_BASE));
+            s.text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(FONT_BASE));
+            s.text_styles
+                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(FONT_MONO));
+            s.text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(FONT_SMALL));
+
             let mut scroll = egui::style::ScrollStyle::solid();
             scroll.bar_width = 4.0;
             scroll.floating_width = 4.0;
@@ -248,7 +298,7 @@ impl UiTheme {
         });
 
         let mut style = Style::from_egui(ctx.style_of(egui_theme).as_ref());
-        style.tab_bar.height = 24.0;
+        style.tab_bar.height = 22.0;
         style.tab_bar.bg_fill = bar_bg;
         style.tab.tab_body.bg_fill = panel_bg;
         style.tab.active.bg_fill = panel_bg;
@@ -386,6 +436,9 @@ pub struct StudioUiOutput {
     pub viewport_hovered: bool,
     /// Desired viewport pixel dimensions `(width, height)`.
     pub viewport_size_px: (f32, f32),
+    /// Viewport image rect in physical window pixels `(min_x, min_y, width, height)` for
+    /// cursor-aware dolly.
+    pub viewport_rect_px: Option<(f32, f32, f32, f32)>,
     /// `true` when the user switched [`UiTheme`] this frame.
     pub theme_changed: bool,
 }
@@ -410,7 +463,7 @@ pub fn draw_studio_ui(
                 ui.label(
                     RichText::new(format!("{} nv-demo", ic::CUBE))
                         .strong()
-                        .size(12.5),
+                        .size(FONT_BASE),
                 );
                 ui.separator();
 
@@ -430,7 +483,7 @@ pub fn draw_studio_ui(
                 }
 
                 if ui
-                    .button(RichText::new(format!("{} Reset Layout", ic::LAYOUT)).size(11.0))
+                    .button(RichText::new(format!("{} Reset Layout", ic::LAYOUT)).size(FONT_BASE))
                     .on_hover_text("Restore default 3-column dock layout")
                     .clicked()
                 {
@@ -451,12 +504,17 @@ pub fn draw_studio_ui(
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                ui.label(RichText::new(anim_badge).monospace().size(11.0).color(anim_col));
+                ui.label(
+                    RichText::new(anim_badge)
+                        .monospace()
+                        .size(FONT_MONO)
+                        .color(anim_col),
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(ctx_bundle.telemetry.status)
-                            .small()
+                            .size(FONT_SMALL)
                             .color(ui.visuals().weak_text_color()),
                     );
                 });
@@ -468,6 +526,7 @@ pub fn draw_studio_ui(
         actions: &mut actions,
         vp_hovered: false,
         vp_size: prev_vp_size,
+        vp_rect_px: None,
     };
 
     DockArea::new(dock_state)
@@ -478,10 +537,12 @@ pub fn draw_studio_ui(
 
     let vp_hovered = viewer.vp_hovered;
     let vp_size = viewer.vp_size;
+    let vp_rect_px = viewer.vp_rect_px;
     StudioUiOutput {
         actions,
         viewport_hovered: vp_hovered,
         viewport_size_px: vp_size,
+        viewport_rect_px: vp_rect_px,
         theme_changed,
     }
 }
@@ -491,6 +552,7 @@ struct StudioTabViewer<'a, 'b> {
     actions: &'a mut UiActions,
     vp_hovered: bool,
     vp_size: (f32, f32),
+    vp_rect_px: Option<(f32, f32, f32, f32)>,
 }
 
 impl TabViewer for StudioTabViewer<'_, '_> {
@@ -501,12 +563,13 @@ impl TabViewer for StudioTabViewer<'_, '_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        match tab {
-            DockTab::Viewport => format!("{} Viewport", ic::MONITOR).into(),
-            DockTab::Attributes => format!("{} Attributes", ic::SLIDERS_HORIZONTAL).into(),
-            DockTab::Render => format!("{} Render & Optics", ic::APERTURE).into(),
-            DockTab::Telemetry => format!("{} Telemetry", ic::GAUGE).into(),
-        }
+        let label = match tab {
+            DockTab::Viewport => format!("{} Viewport", ic::MONITOR),
+            DockTab::Attributes => format!("{} Attributes", ic::SLIDERS_HORIZONTAL),
+            DockTab::Render => format!("{} Render & Optics", ic::APERTURE),
+            DockTab::Telemetry => format!("{} Telemetry", ic::GAUGE),
+        };
+        RichText::new(label).size(FONT_BASE).into()
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
@@ -533,6 +596,12 @@ impl StudioTabViewer<'_, '_> {
             .sense(egui::Sense::click_and_drag()),
         );
         let vp_rect = resp.rect;
+        self.vp_rect_px = Some((
+            vp_rect.min.x * ppp,
+            vp_rect.min.y * ppp,
+            vp_rect.width() * ppp,
+            vp_rect.height() * ppp,
+        ));
 
         let tb = show_viewport_toolbar(
             ui.ctx(),
@@ -540,6 +609,7 @@ impl StudioTabViewer<'_, '_> {
             self.ctx.toolbar_state,
             self.ctx.base_settings,
             self.ctx.animator,
+            self.ctx.camera,
             self.ctx.telemetry.ai_caps,
             self.ctx.telemetry.recording,
             self.ctx.telemetry.record_frames,
@@ -574,7 +644,7 @@ impl StudioTabViewer<'_, '_> {
             tel.rt_fps,
             tel.ui_fps,
         );
-        let hud_font = egui::FontId::monospace(10.5);
+        let hud_font = egui::FontId::monospace(FONT_MONO);
         let galley = ui
             .painter()
             .layout_no_wrap(hud_line, hud_font, Color32::from_rgb(228, 234, 244));
@@ -804,12 +874,102 @@ impl StudioTabViewer<'_, '_> {
 
                         ui.add_space(6.0);
                         section_header(ui, ic::VIDEO_CAMERA, "Camera");
-                        row_f32_slider(ui, "FOV", &mut self.ctx.camera.fov_y_deg, 15.0..=110.0, 1, " deg");
+                        let mut cur_mode = self.ctx.camera.mode();
+                        row_control(ui, "Nav Mode", |ui, w| {
+                            egui::ComboBox::from_id_salt("nv_cam_nav_mode")
+                                .width(w)
+                                .height(combo_full_height(ui))
+                                .selected_text(format!(
+                                    "{} {}",
+                                    nav_mode_icon(cur_mode),
+                                    cur_mode.label()
+                                ))
+                                .popup_style(combo_popup_style())
+                                .show_ui(ui, |ui| {
+                                    for mode in NavMode::ALL {
+                                        ui.selectable_value(
+                                            &mut cur_mode,
+                                            mode,
+                                            format!("{} {}", nav_mode_icon(mode), mode.label()),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Orbit: turntable + RMB fly | FreeFly: level drone (WASD/Space/C) | Spaceflight: 6-DOF quat + Q/E roll",
+                                );
+                        });
+                        if cur_mode != self.ctx.camera.mode() {
+                            self.ctx.camera.set_mode(cur_mode);
+                        }
+
+                        row_control(ui, "Scheme", |ui, w| {
+                            egui::ComboBox::from_id_salt("nv_cam_scheme")
+                                .width(w)
+                                .height(combo_full_height(ui))
+                                .selected_text(format!(
+                                    "{} {}",
+                                    nav_scheme_icon(self.ctx.camera.scheme),
+                                    self.ctx.camera.scheme.label()
+                                ))
+                                .popup_style(combo_popup_style())
+                                .show_ui(ui, |ui| {
+                                    for scheme in NavScheme::ALL {
+                                        ui.selectable_value(
+                                            &mut self.ctx.camera.scheme,
+                                            scheme,
+                                            format!(
+                                                "{} {}",
+                                                nav_scheme_icon(scheme),
+                                                scheme.label()
+                                            ),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Studio: LMB orbit, MMB pan, RMB fly, Wheel dolly | Maya: Alt+LMB orbit, Alt+MMB/MMB pan, Alt+RMB dolly, RMB fly",
+                                );
+                        });
+
+                        row_control(ui, "Feel", |ui, w| {
+                            egui::ComboBox::from_id_salt("nv_cam_feel")
+                                .width(w)
+                                .height(combo_full_height(ui))
+                                .selected_text(format!(
+                                    "{} {}",
+                                    nav_feel_icon(self.ctx.camera.feel),
+                                    self.ctx.camera.feel.label()
+                                ))
+                                .popup_style(combo_popup_style())
+                                .show_ui(ui, |ui| {
+                                    for feel in NavFeel::ALL {
+                                        ui.selectable_value(
+                                            &mut self.ctx.camera.feel,
+                                            feel,
+                                            format!("{} {}", nav_feel_icon(feel), feel.label()),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Exponential damping: Crisp (snappy), Smooth (studio default), Cinematic (heavy glide)",
+                                );
+                        });
+
+                        row_f32_slider(
+                            ui,
+                            "FOV",
+                            &mut self.ctx.camera.fov_y_deg,
+                            15.0..=110.0,
+                            1,
+                            " deg",
+                        );
                         row_f32_slider(
                             ui,
                             "Fly Speed",
                             &mut self.ctx.camera.move_speed,
-                            0.2..=20.0,
+                            0.1..=64.0,
                             2,
                             " m/s",
                         );
@@ -835,9 +995,11 @@ impl StudioTabViewer<'_, '_> {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 22.0],
-                                egui::Button::new(format!("{} Reset Camera (R)", ic::HOUSE)),
+                                egui::Button::new(format!("{} Reset Camera (F)", ic::HOUSE)),
                             )
-                            .on_hover_text("Reset orbit/fly camera to hero framing (R)")
+                            .on_hover_text(
+                                "Reset camera to hero framing (F / Home / R) | WASD move, Space up, C down, Shift fast, Ctrl slow",
+                            )
                             .clicked()
                         {
                             self.actions.reset_camera = true;
@@ -929,7 +1091,7 @@ fn section_header(ui: &mut Ui, icon: &str, title: &str) {
         ui.label(
             RichText::new(format!("{icon} {title}"))
                 .strong()
-                .size(11.5)
+                .size(FONT_BASE)
                 .color(if ui.visuals().dark_mode {
                     Color32::from_rgb(166, 209, 137)
                 } else {
@@ -952,7 +1114,7 @@ fn row_control(ui: &mut Ui, label: &str, add_ctrl: impl FnOnce(&mut Ui, f32)) {
             let lw = CTRL_LABEL_W.min((total_w * 0.40).max(56.0));
             ui.add_sized(
                 [lw, row_h],
-                egui::Label::new(RichText::new(label).size(11.0)).truncate(),
+                egui::Label::new(RichText::new(label).size(FONT_BASE)).truncate(),
             );
             let ctrl_w = (total_w - lw - 6.0).max(48.0);
             add_ctrl(ui, ctrl_w);
@@ -1042,7 +1204,7 @@ fn anim_slider_row(
         {
             *base_val = shown;
         }
-        let mut btn = egui::Button::new(RichText::new(ic::WAVE_SINE).size(10.5))
+        let mut btn = egui::Button::new(RichText::new(ic::WAVE_SINE).size(FONT_MONO))
             .min_size(egui::vec2(ANIM_BTN_W, ROW_H + 2.0));
         if armed {
             btn = btn
@@ -1069,11 +1231,11 @@ fn stat_row(ui: &mut Ui, label: &str, value: &str) {
         |ui| {
             ui.label(
                 RichText::new(label)
-                    .size(11.0)
+                    .size(FONT_BASE)
                     .color(ui.visuals().weak_text_color()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(value).monospace().size(11.0));
+                ui.label(RichText::new(value).monospace().size(FONT_MONO));
             });
         },
     );
@@ -1117,4 +1279,39 @@ fn sparkline(ui: &mut Ui, title: &str, ring: &RingBuffer<HISTORY_LEN>, color: Co
             .add(egui::Shape::line(pts, egui::Stroke::new(1.3, color)));
     }
     ui.add_space(3.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_themes_configure_unified_text_styles_at_or_below_11pt() {
+        for theme in UiTheme::ALL {
+            let ctx = egui::Context::default();
+            let dock_style = theme.apply(&ctx);
+            assert!(
+                dock_style.tab_bar.height <= 24.0,
+                "theme {theme:?} tab bar height must stay compact"
+            );
+            let egui_theme = if theme == UiTheme::Light {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            };
+            let style = ctx.style_of(egui_theme);
+            for (kind, font_id) in &style.text_styles {
+                assert!(
+                    font_id.size <= FONT_BASE,
+                    "theme {theme:?} TextStyle::{kind:?} has size {} > {FONT_BASE}",
+                    font_id.size
+                );
+            }
+            assert_eq!(style.text_styles[&egui::TextStyle::Body].size, FONT_BASE);
+            assert_eq!(style.text_styles[&egui::TextStyle::Button].size, FONT_BASE);
+            assert_eq!(style.text_styles[&egui::TextStyle::Heading].size, FONT_BASE);
+            assert_eq!(style.text_styles[&egui::TextStyle::Monospace].size, FONT_MONO);
+            assert_eq!(style.text_styles[&egui::TextStyle::Small].size, FONT_SMALL);
+        }
+    }
 }

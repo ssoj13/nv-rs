@@ -4,10 +4,12 @@
 //! **What.** Renders a floating glass-pill [`ViewportToolbar`] anchored to any viewport edge
 //! ([`ToolbarEdge`]) with smooth collapse/expand animation, drag-to-edge re-anchoring on the
 //! handle, fixed-width stepper-combos (`AOV`, `Fractal`, `OMM`), a unified `Play / Animation`
-//! popover controlling [`DemoAnimator`], `EV` readout, `Split A/B`, and capture/hot-reload buttons.
+//! popover controlling [`DemoAnimator`], compact camera navigation controls (`NavMode`,
+//! `NavScheme`, `NavFeel`, Reset `F`), `EV` readout, `Split A/B`, and capture/hot-reload buttons.
 //! **Why.** Keeps high-frequency viewport controls one click away inside the viewport without
 //! blocking camera orbit/fly navigation (`ToolbarResponse::contains_pointer`).
-//! **Uses.** `egui`, `egui_phosphor`, `crate::demo_anim`, `crate::renderer`, `crate::ui`.
+//! **Uses.** `egui`, `egui_phosphor`, `crate::camera`, `crate::demo_anim`, `crate::renderer`,
+//! `crate::ui`.
 //! **Used by.** `crate::ui` (`DockTab::Viewport`).
 
 use egui::{
@@ -16,9 +18,13 @@ use egui::{
 };
 use egui_phosphor::regular as ic;
 
+use crate::camera::{NavMode, OrbitFlyCamera};
 use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE, anim_label};
 use crate::renderer::{AOV_LABELS, AiCapabilities, DemoSettings, FRACTAL_LABELS, OMM_LABELS};
-use crate::ui::{UiActions, active_accent_tint, combo_full_height, combo_popup_style};
+use crate::ui::{
+    FONT_BASE, FONT_ICON, FONT_MONO, FONT_SMALL, UiActions, active_accent_tint, combo_full_height,
+    combo_popup_style, nav_feel_icon, nav_mode_icon, nav_scheme_icon,
+};
 
 /// Cross-axis thickness of a horizontal (`Top` / `Bottom`) toolbar in points.
 pub const TOOLBAR_THICKNESS: f32 = 30.0;
@@ -83,7 +89,7 @@ impl Default for ToolbarState {
         Self {
             edge: ToolbarEdge::Top,
             expanded: true,
-            measured_extent: 700.0,
+            measured_extent: 900.0,
         }
     }
 }
@@ -127,7 +133,7 @@ fn tb_separator(ui: &mut Ui) {
 }
 
 fn tb_icon_btn(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> egui::Response {
-    let mut btn = egui::Button::new(RichText::new(icon).size(12.5))
+    let mut btn = egui::Button::new(RichText::new(icon).size(FONT_ICON))
         .min_size(egui::vec2(TB_ICON_W, TB_BTN_H));
     if active {
         btn = btn
@@ -136,6 +142,24 @@ fn tb_icon_btn(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> egui::Re
     }
     ui.add_sized([TB_ICON_W, TB_BTN_H], btn)
         .on_hover_text(tooltip)
+}
+
+fn tb_pill_btn(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    width: f32,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let mut btn = egui::Button::new(RichText::new(format!("{icon} {label}")).size(FONT_BASE))
+        .min_size(egui::vec2(width, TB_BTN_H));
+    if active {
+        btn = btn
+            .fill(active_accent_tint(ui))
+            .stroke(Stroke::new(1.0, ui.visuals().selection.stroke.color));
+    }
+    ui.add_sized([width, TB_BTN_H], btn).on_hover_text(tooltip)
 }
 
 /// Fixed-width stepper + ComboBox control modeled on `csg-studio::viewport_toolbar` so switching
@@ -169,7 +193,7 @@ fn tb_stepper_combo(
     if ui
         .add_sized(
             [step_w, TB_BTN_H],
-            egui::Button::new(RichText::new(ic::CARET_LEFT).size(10.0))
+            egui::Button::new(RichText::new(ic::CARET_LEFT).size(FONT_SMALL))
                 .min_size(egui::vec2(step_w, TB_BTN_H)),
         )
         .on_hover_text(format!("Previous {tooltip}"))
@@ -197,7 +221,7 @@ fn tb_stepper_combo(
     if ui
         .add_sized(
             [step_w, TB_BTN_H],
-            egui::Button::new(RichText::new(ic::CARET_RIGHT).size(10.0))
+            egui::Button::new(RichText::new(ic::CARET_RIGHT).size(FONT_SMALL))
                 .min_size(egui::vec2(step_w, TB_BTN_H)),
         )
         .on_hover_text(format!("Next {tooltip}"))
@@ -219,6 +243,7 @@ pub fn show_viewport_toolbar(
     state: &mut ToolbarState,
     settings: &mut DemoSettings,
     animator: &mut DemoAnimator,
+    camera: &mut OrbitFlyCamera,
     ai_caps: AiCapabilities,
     recording: bool,
     record_frames: u64,
@@ -294,7 +319,7 @@ pub fn show_viewport_toolbar(
                             h_rect.center(),
                             Align2::CENTER_CENTER,
                             handle_icon,
-                            FontId::proportional(11.0),
+                            FontId::proportional(FONT_BASE),
                             ui.visuals().weak_text_color(),
                         );
                         let h_resp = h_resp.on_hover_text(
@@ -345,7 +370,7 @@ pub fn show_viewport_toolbar(
                         // Compact cyclic AI Mode button (LMB next / RMB prev over GPU-supported modes).
                         let ai_btn = egui::Button::new(
                             RichText::new(format!("{} {}", ic::SPARKLE, settings.ai_mode.label()))
-                                .size(11.0),
+                                .size(FONT_BASE),
                         )
                         .min_size(egui::vec2(72.0, TB_BTN_H));
                         let ai_resp = ui.add(ai_btn).on_hover_text(
@@ -358,7 +383,74 @@ pub fn show_viewport_toolbar(
                         }
                         tb_separator(ui);
 
-                        // 3. Play / Animation split button + popover (csg-studio style).
+                        // 3. Camera Navigation controls (`NavMode`, `NavScheme`, `NavFeel`, Reset `F`).
+                        let cam_mode = camera.mode();
+                        let mode_tip = match cam_mode {
+                            NavMode::Orbit => {
+                                "Camera Mode: Orbit (LMB next, RMB prev)\nOrbit: turntable around target | RMB + WASD/Space/C fly | F/Home reset"
+                            }
+                            NavMode::FreeFly => {
+                                "Camera Mode: FreeFly (LMB next, RMB prev)\nFreeFly: LMB/RMB look, WASD move, Space up, C down, Shift fast, Ctrl slow, Wheel speed"
+                            }
+                            NavMode::Spaceflight => {
+                                "Camera Mode: Spaceflight 6-DOF (LMB next, RMB prev)\nSpaceflight: LMB/RMB pitch/yaw, Q/E roll, local WASD/Space/C thrust, Shift/Ctrl speed, Wheel speed"
+                            }
+                        };
+                        let mode_resp = tb_pill_btn(
+                            ui,
+                            nav_mode_icon(cam_mode),
+                            cam_mode.short_label(),
+                            58.0,
+                            cam_mode.is_fly(),
+                            mode_tip,
+                        );
+                        if mode_resp.clicked() {
+                            camera.set_mode(cam_mode.step(1));
+                        } else if mode_resp.secondary_clicked() {
+                            camera.set_mode(cam_mode.step(-1));
+                        }
+
+                        let scheme_tip = "Navigation Scheme (click to toggle Studio / Maya)\nStudio: LMB orbit, MMB pan, RMB + WASD/Space/C fly, Wheel cursor-dolly\nMaya: Alt+LMB orbit, Alt+MMB/MMB pan, Alt+RMB dolly, RMB + WASD/Space/C fly, Wheel zoom";
+                        let scheme_resp = tb_pill_btn(
+                            ui,
+                            nav_scheme_icon(camera.scheme),
+                            camera.scheme.label(),
+                            62.0,
+                            false,
+                            scheme_tip,
+                        );
+                        if scheme_resp.clicked() || scheme_resp.secondary_clicked() {
+                            camera.scheme = camera.scheme.toggle();
+                        }
+
+                        let feel_tip = "Camera Damping Feel (LMB next, RMB prev)\nCrisp: snappy immediate response | Smooth: silky studio default | Cine: heavy cinematic inertia";
+                        let feel_resp = tb_pill_btn(
+                            ui,
+                            nav_feel_icon(camera.feel),
+                            camera.feel.short_label(),
+                            64.0,
+                            false,
+                            feel_tip,
+                        );
+                        if feel_resp.clicked() {
+                            camera.feel = camera.feel.step(1);
+                        } else if feel_resp.secondary_clicked() {
+                            camera.feel = camera.feel.step(-1);
+                        }
+
+                        if tb_icon_btn(
+                            ui,
+                            ic::HOUSE,
+                            false,
+                            "Reset camera to hero framing (F / Home / R)",
+                        )
+                        .clicked()
+                        {
+                            out.actions.reset_camera = true;
+                        }
+                        tb_separator(ui);
+
+                        // 4. Play / Animation split button + popover (csg-studio style).
                         let armed_n = animator.active.len();
                         let play_icon = if animator.playing {
                             ic::PAUSE
@@ -369,7 +461,7 @@ pub fn show_viewport_toolbar(
                             ui,
                             play_icon,
                             animator.is_running(),
-                            "Toggle animation playback (Space)",
+                            "Toggle animation playback (Space when idle in Orbit)",
                         )
                         .clicked()
                         {
@@ -382,7 +474,7 @@ pub fn show_viewport_toolbar(
                             ic::WAVE_SINE.to_owned()
                         };
                         let mut pop_btn = egui::Button::new(
-                            RichText::new(pop_label).monospace().size(11.0),
+                            RichText::new(pop_label).monospace().size(FONT_MONO),
                         )
                         .min_size(egui::vec2(28.0, TB_BTN_H));
                         if animator.is_running() {
@@ -403,10 +495,10 @@ pub fn show_viewport_toolbar(
 
                         tb_separator(ui);
 
-                        // 4. Compact Exposure EV readout.
+                        // 5. Compact Exposure EV readout & Split A/B.
                         ui.label(
                             RichText::new("EV")
-                                .size(10.5)
+                                .size(FONT_MONO)
                                 .color(ui.visuals().weak_text_color()),
                         );
                         ui.add_sized(
@@ -431,12 +523,7 @@ pub fn show_viewport_toolbar(
 
                         tb_separator(ui);
 
-                        // 5. Camera Reset, Hot-Reload, Still & Video Capture.
-                        if tb_icon_btn(ui, ic::HOUSE, false, "Reset camera to hero framing (R)")
-                            .clicked()
-                        {
-                            out.actions.reset_camera = true;
-                        }
+                        // 6. Hot-Reload, Still & Video Capture.
                         if tb_icon_btn(
                             ui,
                             ic::ARROWS_CLOCKWISE,
@@ -461,7 +548,7 @@ pub fn show_viewport_toolbar(
                             let stop_btn = egui::Button::new(
                                 RichText::new(format!("{} {record_frames}", ic::STOP))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(FONT_MONO)
                                     .color(Color32::WHITE),
                             )
                             .min_size(egui::vec2(52.0, TB_BTN_H))
@@ -519,7 +606,7 @@ fn draw_anim_popover_contents(
         ui.label(
             RichText::new(format!("{} Animation & Attributes", ic::WAVE_SINE))
                 .strong()
-                .size(12.0),
+                .size(FONT_BASE),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let status = if animator.is_running() {
@@ -529,7 +616,12 @@ fn draw_anim_popover_contents(
             } else {
                 ("PAUSED", ui.visuals().weak_text_color())
             };
-            ui.label(RichText::new(status.0).monospace().size(10.0).color(status.1));
+            ui.label(
+                RichText::new(status.0)
+                    .monospace()
+                    .size(FONT_SMALL)
+                    .color(status.1),
+            );
         });
     });
     ui.separator();
@@ -607,16 +699,16 @@ fn draw_anim_popover_contents(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(ic::WAVE_SINE)
-                                .size(11.0)
+                                .size(FONT_BASE)
                                 .color(Color32::from_rgb(130, 210, 255)),
                         );
-                        ui.label(RichText::new(anim_label(key)).size(11.0));
+                        ui.label(RichText::new(anim_label(key)).size(FONT_BASE));
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new(ic::X).size(10.0))
+                                        egui::Button::new(RichText::new(ic::X).size(FONT_SMALL))
                                             .frame(false),
                                     )
                                     .on_hover_text("Stop animating this attribute")

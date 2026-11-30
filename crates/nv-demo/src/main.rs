@@ -46,7 +46,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::attr_editor::AttrEditorState;
-use crate::camera::OrbitFlyCamera;
+use crate::camera::{
+    DragAction, FlyInput, NavMode, OrbitFlyCamera, PointerButton, is_flight_nav_active,
+    should_space_toggle_playback,
+};
 use crate::demo_anim::DemoAnimator;
 use crate::gpu_export::{
     SourcePixelFormat, VideoProfile, VideoRecorder, align_even_dims, copy_pitch_for_width,
@@ -1643,11 +1646,10 @@ struct DemoApp {
     recording: Option<ActiveRecording>,
 
     keys_held: HashSet<KeyCode>,
-    lmb_down: bool,
-    mmb_down: bool,
-    rmb_down: bool,
+    active_drag: Option<(PointerButton, DragAction)>,
     last_cursor: Option<(f64, f64)>,
     viewport_hovered: bool,
+    viewport_rect_px: Option<(f32, f32, f32, f32)>,
 }
 
 impl DemoApp {
@@ -1930,11 +1932,10 @@ impl DemoApp {
             status_msg: "Initializing OptiX 9...".to_string(),
             recording: None,
             keys_held: HashSet::new(),
-            lmb_down: false,
-            mmb_down: false,
-            rmb_down: false,
+            active_drag: None,
             last_cursor: None,
             viewport_hovered: false,
+            viewport_rect_px: None,
         })
     }
 
@@ -2313,34 +2314,99 @@ impl DemoApp {
         });
     }
 
-    fn step_fly_camera(&mut self, dt: f32) {
-        if !self.rmb_down {
-            return;
+    #[inline]
+    fn alt_held(&self) -> bool {
+        self.keys_held.contains(&KeyCode::AltLeft) || self.keys_held.contains(&KeyCode::AltRight)
+    }
+
+    #[inline]
+    fn ctrl_held(&self) -> bool {
+        self.keys_held.contains(&KeyCode::ControlLeft)
+            || self.keys_held.contains(&KeyCode::ControlRight)
+    }
+
+    #[inline]
+    fn viewport_active(&self) -> bool {
+        self.viewport_hovered || self.active_drag.is_some()
+    }
+
+    #[inline]
+    fn rmb_flying(&self) -> bool {
+        matches!(self.active_drag, Some((_, DragAction::FlyLook)))
+    }
+
+    fn cursor_viewport_ndc(&self) -> (Option<[f32; 2]>, f32) {
+        let aspect = self.viewport_size_px.0 / self.viewport_size_px.1.max(1.0);
+        let ndc = match (self.last_cursor, self.viewport_rect_px) {
+            (Some((cx, cy)), Some((vx, vy, vw, vh))) if vw > 2.0 && vh > 2.0 => {
+                let nx = (((cx as f32) - vx) / vw) * 2.0 - 1.0;
+                let ny = 1.0 - (((cy as f32) - vy) / vh) * 2.0;
+                Some([nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0)])
+            }
+            _ => None,
+        };
+        (ndc, aspect)
+    }
+
+    fn step_camera(&mut self, dt: f32) {
+        let egui_wants_kb = self.egui_ctx.egui_wants_keyboard_input();
+        let flight_active = is_flight_nav_active(
+            self.camera.mode(),
+            self.rmb_flying(),
+            self.viewport_active(),
+            egui_wants_kb,
+        );
+        if flight_active {
+            let mut input = FlyInput::default();
+            if self.keys_held.contains(&KeyCode::KeyW)
+                || self.keys_held.contains(&KeyCode::ArrowUp)
+            {
+                input.forward += 1.0;
+            }
+            if self.keys_held.contains(&KeyCode::KeyS)
+                || self.keys_held.contains(&KeyCode::ArrowDown)
+            {
+                input.forward -= 1.0;
+            }
+            if self.keys_held.contains(&KeyCode::KeyD)
+                || self.keys_held.contains(&KeyCode::ArrowRight)
+            {
+                input.right += 1.0;
+            }
+            if self.keys_held.contains(&KeyCode::KeyA)
+                || self.keys_held.contains(&KeyCode::ArrowLeft)
+            {
+                input.right -= 1.0;
+            }
+            if self.keys_held.contains(&KeyCode::Space) {
+                input.up += 1.0;
+            }
+            if self.keys_held.contains(&KeyCode::KeyC) {
+                input.up -= 1.0;
+            }
+            if self.camera.mode() == NavMode::Spaceflight {
+                if self.keys_held.contains(&KeyCode::KeyQ) {
+                    input.roll -= 1.0;
+                }
+                if self.keys_held.contains(&KeyCode::KeyE) {
+                    input.roll += 1.0;
+                }
+            } else {
+                if self.keys_held.contains(&KeyCode::KeyE) {
+                    input.up += 1.0;
+                }
+                if self.keys_held.contains(&KeyCode::KeyQ) {
+                    input.up -= 1.0;
+                }
+            }
+            input.fast = self.keys_held.contains(&KeyCode::ShiftLeft)
+                || self.keys_held.contains(&KeyCode::ShiftRight);
+            input.slow = self.ctrl_held();
+            self.camera.set_fly_input(input);
+        } else {
+            self.camera.set_fly_input(FlyInput::default());
         }
-        let mut fwd = 0.0f32;
-        let mut rgt = 0.0f32;
-        let mut up = 0.0f32;
-        if self.keys_held.contains(&KeyCode::KeyW) {
-            fwd += 1.0;
-        }
-        if self.keys_held.contains(&KeyCode::KeyS) {
-            fwd -= 1.0;
-        }
-        if self.keys_held.contains(&KeyCode::KeyD) {
-            rgt += 1.0;
-        }
-        if self.keys_held.contains(&KeyCode::KeyA) {
-            rgt -= 1.0;
-        }
-        if self.keys_held.contains(&KeyCode::KeyE) {
-            up += 1.0;
-        }
-        if self.keys_held.contains(&KeyCode::KeyQ) {
-            up -= 1.0;
-        }
-        let boost = self.keys_held.contains(&KeyCode::ShiftLeft)
-            || self.keys_held.contains(&KeyCode::ShiftRight);
-        self.camera.fly_step(fwd, rgt, up, boost, dt);
+        let _moved = self.camera.tick(dt);
     }
 
     fn redraw(&mut self) {
@@ -2359,7 +2425,7 @@ impl DemoApp {
         self.last_ui_frame = now;
         self.ui_fps = self.ui_fps * 0.9 + (1.0 / ui_dt) * 0.1;
 
-        self.step_fly_camera(ui_dt);
+        self.step_camera(ui_dt);
         self.ensure_targets();
 
         while let Some(msg) = self.export_worker.poll_status() {
@@ -2665,6 +2731,7 @@ impl DemoApp {
         let mut actions = UiActions::default();
         let mut vp_hovered = false;
         let mut vp_size = self.viewport_size_px;
+        let mut vp_rect_px = self.viewport_rect_px;
         let rec_active = self.recording.is_some();
         let rec_frames = self.export_worker.recorded_frames();
         let tel = UiTelemetry {
@@ -2716,6 +2783,7 @@ impl DemoApp {
             actions.merge(out.actions);
             vp_hovered = out.viewport_hovered;
             vp_size = out.viewport_size_px;
+            vp_rect_px = out.viewport_rect_px;
             theme_changed = out.theme_changed;
         });
         if theme_changed {
@@ -2723,6 +2791,7 @@ impl DemoApp {
         }
         self.viewport_hovered = vp_hovered;
         self.viewport_size_px = vp_size;
+        self.viewport_rect_px = vp_rect_px;
         self.egui_winit
             .handle_platform_output(&self.window, full_output.platform_output);
 
@@ -3018,9 +3087,21 @@ impl ApplicationHandler for AppHost {
             return;
         };
 
-        let resp = app.egui_winit.on_window_event(&app.window, &event);
-        if resp.repaint {
-            app.window.request_redraw();
+        // Prevent viewport `Space` (flight ascend or Play/Pause) from re-activating a focused
+        // `egui` button; when typing in a text/numeric field, `egui_wants_keyboard_input()` is
+        // true so `Space` passes through normally.
+        let suppress_egui_space = matches!(
+            &event,
+            WindowEvent::KeyboardInput { event: key_evt, .. }
+                if key_evt.state == ElementState::Pressed
+                    && key_evt.physical_key == PhysicalKey::Code(KeyCode::Space)
+                    && !app.egui_ctx.egui_wants_keyboard_input()
+        );
+        if !suppress_egui_space {
+            let resp = app.egui_winit.on_window_event(&app.window, &event);
+            if resp.repaint {
+                app.window.request_redraw();
+            }
         }
 
         match event {
@@ -3031,27 +3112,39 @@ impl ApplicationHandler for AppHost {
             }
             WindowEvent::Focused(false) => {
                 app.keys_held.clear();
-                app.lmb_down = false;
-                app.mmb_down = false;
-                app.rmb_down = false;
+                app.active_drag = None;
                 app.last_cursor = None;
+                app.camera.release_inputs();
             }
             WindowEvent::KeyboardInput { event: key_evt, .. } => {
                 if let PhysicalKey::Code(code) = key_evt.physical_key {
                     match key_evt.state {
                         ElementState::Pressed => {
                             app.keys_held.insert(code);
-                            if !key_evt.repeat && !app.egui_ctx.egui_wants_keyboard_input() {
+                            let egui_wants_kb = app.egui_ctx.egui_wants_keyboard_input();
+                            if !key_evt.repeat && !egui_wants_kb {
+                                let mods_clear = !app.ctrl_held() && !app.alt_held();
                                 let mut act = UiActions::default();
                                 match code {
                                     KeyCode::Space => {
-                                        app.animator.toggle_play(&mut app.settings);
+                                        if should_space_toggle_playback(
+                                            app.camera.mode(),
+                                            app.rmb_flying(),
+                                            app.viewport_active(),
+                                            egui_wants_kb,
+                                        ) {
+                                            app.animator.toggle_play(&mut app.settings);
+                                        }
                                     }
                                     KeyCode::F5 => act.reload_shader = true,
-                                    KeyCode::KeyR => act.reset_camera = true,
-                                    KeyCode::KeyP => act.save_png = true,
-                                    KeyCode::KeyJ => act.save_jpeg = true,
-                                    KeyCode::KeyV => act.toggle_record = true,
+                                    KeyCode::KeyF | KeyCode::Home | KeyCode::KeyR
+                                        if mods_clear =>
+                                    {
+                                        act.reset_camera = true;
+                                    }
+                                    KeyCode::KeyP if mods_clear => act.save_png = true,
+                                    KeyCode::KeyJ if mods_clear => act.save_jpeg = true,
+                                    KeyCode::KeyV if mods_clear => act.toggle_record = true,
                                     _ => {}
                                 }
                                 app.handle_actions(act);
@@ -3064,19 +3157,32 @@ impl ApplicationHandler for AppHost {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let down = state == ElementState::Pressed && app.viewport_hovered;
-                match button {
-                    MouseButton::Left => app.lmb_down = down,
-                    MouseButton::Middle => app.mmb_down = down,
-                    MouseButton::Right => app.rmb_down = down,
-                    _ => {}
-                }
-                if state == ElementState::Released {
-                    match button {
-                        MouseButton::Left => app.lmb_down = false,
-                        MouseButton::Middle => app.mmb_down = false,
-                        MouseButton::Right => app.rmb_down = false,
-                        _ => {}
+                let ptr_btn = match button {
+                    MouseButton::Left => Some(PointerButton::Left),
+                    MouseButton::Middle => Some(PointerButton::Middle),
+                    MouseButton::Right => Some(PointerButton::Right),
+                    _ => None,
+                };
+                if let Some(btn) = ptr_btn {
+                    match state {
+                        ElementState::Pressed => {
+                            if app.viewport_hovered
+                                && let Some(action) = app.camera.resolve_drag(btn, app.alt_held())
+                            {
+                                app.active_drag = Some((btn, action));
+                                if action == DragAction::FlyLook
+                                    && app.camera.mode() == NavMode::Orbit
+                                {
+                                    app.camera.set_hold_fly(true);
+                                }
+                            }
+                        }
+                        ElementState::Released => {
+                            if app.active_drag.is_some_and(|(b, _)| b == btn) {
+                                app.active_drag = None;
+                                app.camera.set_hold_fly(false);
+                            }
+                        }
                     }
                 }
             }
@@ -3085,12 +3191,12 @@ impl ApplicationHandler for AppHost {
                 if let Some((px, py)) = app.last_cursor {
                     let dx = (cur.0 - px) as f32;
                     let dy = (cur.1 - py) as f32;
-                    if app.lmb_down {
-                        app.camera.orbit(dx, dy);
-                    } else if app.mmb_down {
-                        app.camera.pan(dx, dy, app.viewport_size_px.1);
-                    } else if app.rmb_down {
-                        app.camera.look_free(dx, dy);
+                    match app.active_drag.map(|(_, a)| a) {
+                        Some(DragAction::Orbit) => app.camera.orbit(dx, dy),
+                        Some(DragAction::Pan) => app.camera.pan(dx, dy, app.viewport_size_px.1),
+                        Some(DragAction::Dolly) => app.camera.dolly_drag(dx, dy),
+                        Some(DragAction::FlyLook) => app.camera.look_free(dx, dy),
+                        None => {}
                     }
                 }
                 app.last_cursor = Some(cur);
@@ -3100,10 +3206,11 @@ impl ApplicationHandler for AppHost {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 36.0,
                 };
-                if app.rmb_down {
+                if app.rmb_flying() || app.camera.mode().is_fly() {
                     app.camera.adjust_speed(lines);
                 } else {
-                    app.camera.dolly(lines);
+                    let (cursor_ndc, aspect) = app.cursor_viewport_ndc();
+                    app.camera.dolly_at(lines, cursor_ndc, aspect);
                 }
             }
             WindowEvent::RedrawRequested => {

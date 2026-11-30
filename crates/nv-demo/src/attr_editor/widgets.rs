@@ -16,8 +16,8 @@ use egui_phosphor::regular as ic;
 use crate::demo_anim::DemoAnimator;
 use crate::renderer::DemoSettings;
 use crate::ui::{
-    ANIM_BTN_W, ROW_H, VAL_W, active_accent_tint, allocate_clamped_ui, combo_full_height,
-    combo_popup_style,
+    ANIM_BTN_W, FONT_BASE, FONT_MONO, ROW_H, VAL_W, active_accent_tint, allocate_clamped_ui,
+    combo_full_height, combo_popup_style,
 };
 
 use super::{AttrKind, AttrSpec, AttrValue, get_attr, is_attr_modified, reset_attr, set_attr};
@@ -100,7 +100,7 @@ pub(super) fn render_attr_row(
                 };
                 let galley = ui.painter().layout(
                     spec.label.to_owned(),
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(FONT_BASE),
                     col,
                     label_w,
                 );
@@ -193,7 +193,7 @@ pub(super) fn render_attr_row(
             // 4. Per-attribute sinusoidal animation toggle (`WAVE_SINE`), aligned to right edge.
             if let Some(anim_key) = spec.anim_key {
                 let mut btn = egui::Button::new(
-                    RichText::new(ic::WAVE_SINE).size(10.5).color(if armed {
+                    RichText::new(ic::WAVE_SINE).size(FONT_MONO).color(if armed {
                         if ui.visuals().dark_mode {
                             Color32::from_rgb(145, 220, 255)
                         } else {

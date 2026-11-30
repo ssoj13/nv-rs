@@ -1,6 +1,6 @@
 # Architecture and runtime flows
 
-Doc sync 2026-11-29 (post-split zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams moved to `csg-render-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), the [single plan](PLAN.md) (status, open items, decisions), the closed [`nv-demo` acceleration plan](audit/2026-11-23/plan1_nvdemo.md) and the archived [workspace remediation plan](audit/2026-11-23/plan2_full.md).
+Doc sync 2026-11-29 (post-split zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams moved to `csg-render-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), the [single plan](PLAN.md) (status, open items, decisions), and the post-split [`nv-demo` bughunt ledger](audit/2026-11-29/plan3_bughunt.md).
 
 ## Build architecture
 

@@ -2,7 +2,7 @@
 
 Consolidated 2026-11-23 from the old `PLAN.md` (M1..M6), `plan1.md`, `plan2.md`, `TODO.md` and `HANDOFF.md`. Nothing was dropped: the full originals are archived verbatim (see [Archive](#archive)). Resume pointer for a new session: [`HANDOFF.md`](HANDOFF.md). Repository guide: [`AGENTS.md`](AGENTS.md); diagrams: [`DIAGRAMS.md`](DIAGRAMS.md).
 
-Item IDs are stable. `<PREFIX>:<id>` points into the per-slice ledgers `audit/2026-11-23/NN_*.md` (prefixes: `OPX` 01, `BLA` 02, `SOL` 03, `LDR` 04, `MED` 05, `IOP` 06, `SYS` 07, `CAM` 08, `RND` 09, `GPU` 10, `APP` 11, `DPY` 12). `Wn.m` are remediation-wave items (full text: `audit/2026-11-23/plan2_full.md`). An item is closed only when its fix is merged AND verified by a gate, never on a worker's self-report.
+Item IDs are stable (`OPX`, `BLA`, `SOL`, `LDR`, `MED`, `IOP`, `SYS`, `CAM`, `RND`, `GPU`, `APP`, `DPY`, `Wn.m`); pre-split 2026-11-23/24 raw ledgers were pruned from the tree and remain preserved in git history (`f516347`). An item is closed only when its fix is merged AND verified by a gate, never on a worker's self-report.
 
 ## 1. Status
 
@@ -218,9 +218,5 @@ Known environment results: NVAPI sees 0 connected displays on this machine (one 
 
 ## Archive
 
-- `audit/2026-11-29/plan3_bughunt.md`: post-split slim `nv-demo` `/bughunt` remediation ledger (all P0/P1/P2 findings from `#458`).
-- `audit/2026-11-23/plan2_full.md`: full workspace bughunt and remediation plan (findings, P0 ledger, decisions table, execution record, refuted findings).
-- `audit/2026-11-23/plan1_nvdemo.md`: closed `nv-demo` bughunt and acceleration plan.
-- `audit/2026-11-23/TODO_final.md`: last execution tracker.
-- `audit/history/PLAN_milestones_M1-M6.md`: old master plan with milestones M1..M6 and backlog.
-- `audit/2026-11-23/*.md`: slice ledgers `01..12`, gate and wave reports.
+- [`audit/2026-11-29/plan3_bughunt.md`](audit/2026-11-29/plan3_bughunt.md): post-split slim `nv-demo` `/bughunt` remediation ledger (CLOSED & VERIFIED at `9b9eb94`).
+- Older pre-split audit folders (`audit/2026-11-23/`, `audit/2026-11-24/`, `audit/history/`, `docs/old/mastermind/`) were removed from the working tree after consolidation into this file and remain available in git history at `f516347`.

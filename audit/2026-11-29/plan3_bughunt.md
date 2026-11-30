@@ -1,7 +1,8 @@
 # Post-Split `nv-rs` & `nv-demo` Bughunt Remediation Ledger (`2026-11-29`)
 
+**Status: CLOSED & VERIFIED (`9b9eb94`)** — all `nv-demo` P0/P1/P2 findings fixed, gated (`409` unit + `4/4` RTX GPU tests incl. live NVRTC `FftBloomPass`, `cargo deny check` PASS, 0 private git deps), fresh `~/.cargo/bin/nv-demo.exe` installed, and pushed to `origin/main`.
+
 Source audit: swarm board `#458` (`bh-nvrs-csgrs`, read-only `/bughunt` on post-split open-source `nv-rs` and `csg-rs@78a3dc9..20b32ee`).
-Scope executed by `@fix-nvrs-demo`: all `crates/nv-demo/**` P0, P1, and P2 findings + regression unit/GPU tests + docs sync. Final compile/clippy/test/GPU/deny gate runs via `@gate-verifier`.
 
 ## 1. Findings Ledger
 
@@ -62,15 +63,15 @@ Scope executed by `@fix-nvrs-demo`: all `crates/nv-demo/**` P0, P1, and P2 findi
 
 ### Out-of-Scope Items Recorded in `#458`
 
-- [ ] **P2-9 — `cupti::ActivityProfiler` `st.panic_msg` leak across sessions** (`crates/cupti/src/activity.rs:631-641, 680-686`) — outside `crates/nv-demo/**` ownership scope; tracked in `PLAN.md` for core `cupti` follow-up.
-- [ ] **P2-11 — `csg-rs` stale `nv-demo` doc references** (`csg-rs/**`) — external companion repository (`csg-rs`), tracked separately.
+- [ ] **P2-9 — `cupti::ActivityProfiler` `st.panic_msg` leak across sessions** (`crates/cupti/src/activity.rs:631-641, 680-686`) — outside `crates/nv-demo/**` ownership scope; tracked in [`PLAN.md`](../../PLAN.md) as `CUPTI:PANIC-RESET`.
+- [x] **P2-11 — `csg-rs` stale `nv-demo` doc references** (`csg-rs/**`) — resolved and synced in `csg-rs @ 20b32ee..3618d8c`.
 
-## 2. Verification Gate (Delegated to `@gate-verifier`)
+## 2. Verification Gate (PASSED at `9b9eb94`)
 
-- `cargo tree --workspace | Select-String ssoj13` -> 0 matches.
-- `cargo deny check licenses sources advisories` -> PASS (0 warnings).
-- `cargo clippy -p nv-demo --no-default-features --all-targets -- -D warnings` -> 0 warnings.
-- `cargo clippy --workspace --all-targets -- -D warnings` -> 0 warnings.
-- `cargo test --release --workspace` -> 100% pass (including 9 new `nv-demo` unit regression tests).
-- `cargo test --release -p nv-demo -- --ignored --test-threads=1` -> 100% pass (including new `optix_bloom_under_ai_off_preserves_accumulation_without_blowout` GPU test).
-- `cargo build --release -p nv-demo` + install fresh `nv-demo.exe`.
+- [x] `cargo tree --workspace | Select-String ssoj13` -> **0 matches**.
+- [x] `cargo deny check licenses sources advisories` -> **PASS (0 warnings)**.
+- [x] `cargo clippy -p nv-demo --no-default-features --all-targets -- -D warnings` -> **PASS (0 warnings)**.
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` -> **PASS (0 warnings)**.
+- [x] `cargo test --release --workspace` -> **PASS (`409` passed / `0` failed)**.
+- [x] `cargo test --release -p nv-demo -- --ignored --test-threads=1` -> **PASS (`4/4` RTX 3080 Ti GPU tests incl. `fft_bloom_cuda_source_compiles_via_nvrtc_with_empty_includes` and `optix_bloom_under_ai_off_preserves_accumulation_without_blowout`)**.
+- [x] Fresh `C:/Users/joss1/.cargo/bin/nv-demo.exe` (`16.3 MB`) built and installed.

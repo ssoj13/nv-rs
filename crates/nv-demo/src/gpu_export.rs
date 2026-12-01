@@ -1513,7 +1513,7 @@ impl VideoRecorder {
     /// Encodes one frame into the MP4 stream with explicit `duration_secs` (real-time or fixed).
     ///
     /// Expects `src_pitch_px * height * bpp` device bytes matching the [`SourcePixelFormat`] passed
-    /// to [`Self::start_with_format`] (or [`Self::start`]).
+    /// to [`Self::start_with_format`].
     pub fn push_frame(
         &mut self,
         src_dev_ptr: u64,

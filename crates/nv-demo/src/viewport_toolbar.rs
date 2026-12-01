@@ -1,11 +1,12 @@
 //! Vendored collapsible, edge-dockable floating viewport toolbar adapted from `csg-studio`
 //! (`egui-widgets-rs` `sl-viewport` ergonomics) with zero private dependencies.
 //!
-//! **What.** Renders a floating glass-pill [`ViewportToolbar`] anchored to any viewport edge
-//! ([`ToolbarEdge`]) with smooth collapse/expand animation, drag-to-edge re-anchoring on the
-//! handle, fixed-width stepper-combos (`AOV`, `Fractal`, `OMM`), a unified `Play / Animation`
-//! popover controlling [`DemoAnimator`], compact camera navigation controls (`NavMode`,
-//! `NavScheme`, `NavFeel`, Reset `F`), `EV` readout, `Split A/B`, and capture/hot-reload buttons.
+//! **What.** Renders a floating glass-pill viewport toolbar ([`show_viewport_toolbar`]) anchored
+//! to any viewport edge ([`ToolbarEdge`]) with smooth collapse/expand animation, drag-to-edge
+//! re-anchoring on the handle, fixed-width stepper-combos (`AOV`, `Fractal`, `OMM`), a unified
+//! `Play / Animation` popover controlling [`DemoAnimator`], compact camera navigation controls
+//! (`NavMode`, `NavScheme`, `NavFeel`, Reset `F`), `EV` readout, `Split A/B`, and
+//! capture/hot-reload buttons.
 //! **Why.** Keeps high-frequency viewport controls one click away inside the viewport without
 //! blocking camera orbit/fly navigation (`ToolbarResponse::contains_pointer`).
 //! **Uses.** `egui`, `egui_phosphor`, `crate::camera`, `crate::demo_anim`, `crate::renderer`,
@@ -33,7 +34,7 @@ const TB_BTN_H: f32 = 22.0;
 const TB_ICON_W: f32 = 24.0;
 const TB_TOGGLE_SIZE: f32 = 22.0;
 
-/// Which edge of the viewport the floating [`ViewportToolbar`] is anchored to.
+/// Which edge of the viewport the floating toolbar ([`show_viewport_toolbar`]) is anchored to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToolbarEdge {
     /// Bottom edge of the viewport.
@@ -73,7 +74,7 @@ impl ToolbarEdge {
     }
 }
 
-/// Persistent UI state for the floating [`ViewportToolbar`].
+/// Persistent UI state for the floating toolbar ([`show_viewport_toolbar`]).
 #[derive(Clone, Debug)]
 pub struct ToolbarState {
     /// Docked viewport edge.

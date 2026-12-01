@@ -3,9 +3,11 @@
 //! hardware telemetry HUD.
 //!
 //! **What.** Renders the top studio chrome bar, `egui_dock` tabs (`Viewport`, `Attributes`,
-//! `Render & Optics`, `Telemetry`), five selectable [`UiTheme`] palettes, width-clamped control
-//! rows (`ROW_H`, `VAL_W`, `ANIM_BTN_W`, `allocate_clamped_ui`), and right-aligned monospace
-//! telemetry readouts + sparklines.
+//! `Render & Optics`, `Telemetry`), five selectable [`UiTheme`] palettes, unified `<= 11.0`
+//! studio typography (`FONT_BASE = 11.0`, `FONT_MONO = 10.5`, `FONT_SMALL = 9.5`,
+//! `FONT_ICON = 12.0` icon-only), Camera `NavMode`/`NavScheme`/`NavFeel` selectors, width-clamped
+//! control rows (`ROW_H`, `VAL_W`, `ANIM_BTN_W`, `allocate_clamped_ui`), and right-aligned
+//! monospace telemetry readouts + sparklines.
 //! **Why.** Gives open-source `nv-demo` the exact studio look-and-feel, DCC Attribute Editor, and
 //! sinusoidal animated attributes of `csg-studio` with zero private git dependencies.
 //! **Uses.** `egui`, `egui_dock`, `egui_phosphor`, `crate::attr_editor`, `crate::camera`,

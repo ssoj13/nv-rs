@@ -353,6 +353,12 @@ impl SharedBuffer {
         &self.cuda_buf
     }
 
+    /// Returns a mutable handle to the underlying CUDA `RawDeviceBuffer` for
+    /// exclusive GPU kernel writes (e.g. `OptixCsgSession::render_into_raw_beauty_f32`).
+    pub fn cuda_buffer_mut(&mut self) -> &mut RawDeviceBuffer {
+        &mut self.cuda_buf
+    }
+
     /// Returns the CUDA device pointer (`CUdeviceptr`) for kernel launches or async copies.
     #[inline]
     pub fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {

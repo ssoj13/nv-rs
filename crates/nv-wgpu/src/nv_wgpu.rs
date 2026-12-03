@@ -19,10 +19,11 @@
 //! - [`format`]: Explicit `wgpu::TextureFormat` <-> CUDA/Vulkan/DXGI mapping table
 //!   and 256-byte (`COPY_BYTES_PER_ROW_ALIGNMENT`) staging layout helpers.
 //!
-//! Raw Vulkan work (ownership/layout barriers, [`InteropContext::submit_vulkan_commands`]) is
-//! recorded into `wgpu` command encoders and submitted with `wgpu::Queue::submit`, never with a
-//! raw `vkQueueSubmit`, so it is safe next to other threads' `wgpu` submits and presents and is
-//! ordered after `wgpu`'s pending buffer/texture writes.
+//! Raw Vulkan work (ownership/layout barriers, [`InteropContext::submit_vulkan_commands`],
+//! [`InteropContext::submit_vulkan_commands_async`]) is recorded into `wgpu` command encoders and
+//! submitted with `wgpu::Queue::submit`, never with a raw `vkQueueSubmit`, so it is safe next to
+//! other threads' `wgpu` submits and presents and is ordered after `wgpu`'s pending buffer/texture
+//! writes.
 //!
 //! Uses `cuda-core`, `cuda-core-ext`, `gpu-info-rs`, `wgpu`, `ash`, and OS handle APIs
 //! (`Win32` NT handles on Windows, `OPAQUE_FD` on Unix).
@@ -98,7 +99,8 @@ pub struct RawVulkanHandles {
     pub get_device_proc_addr: *const c_void,
     /// Raw `VkQueue` handle of `wgpu`'s queue (the only queue `wgpu-hal` creates). A raw
     /// `vkQueueSubmit` on it races `wgpu::Queue::submit` on other threads; submit through
-    /// [`InteropContext::submit_vulkan_commands`] instead.
+    /// [`InteropContext::submit_vulkan_commands`] or
+    /// [`InteropContext::submit_vulkan_commands_async`] instead.
     pub queue: *mut c_void,
     /// Vulkan queue family index of `queue`.
     pub queue_family_index: u32,
@@ -389,6 +391,42 @@ impl InteropContext {
 
     /// Lets `f` record commands into the primary `VkCommandBuffer` of a fresh `wgpu` command
     /// encoder (`*mut c_void` = `VkCommandBuffer`; `f` must not end or free it), submits it with
+    /// `wgpu::Queue::submit`, and returns `(value, submission_index)` without blocking on host
+    /// completion.
+    ///
+    /// Unlike [`Self::submit_vulkan_commands`], the submitted commands remain in flight when this
+    /// returns `Ok`: any raw Vulkan or external native resource referenced by commands recorded
+    /// inside `f` (that is not lifetime-tracked by `wgpu`'s encoder) must stay alive and valid
+    /// until `submission_index` completes (e.g. via [`Self::wait_submission`] or
+    /// `wgpu::Device::poll`), or until the device is idle.
+    ///
+    /// The submission is ordered after `wgpu`'s pending `write_buffer` / `write_texture` uploads
+    /// and is safe next to other threads' `wgpu` submits and presents. `f` runs without any
+    /// `nv-wgpu` lock held, so it may call other `nv-wgpu` functions (they submit separately,
+    /// before this one). Nothing is submitted when `f` fails.
+    pub fn submit_vulkan_commands_async<F, R>(&self, f: F) -> Result<(R, wgpu::SubmissionIndex)>
+    where
+        F: FnOnce(*mut c_void) -> Result<R>,
+    {
+        if self.backend != InteropBackend::Vulkan {
+            return Err(Error::BackendMismatch {
+                expected: "Vulkan",
+                found: self.device.adapter_info().backend,
+            });
+        }
+        if self.is_device_lost() {
+            return Err(Error::Vulkan {
+                call: "submit_vulkan_commands_async",
+                code: ash::vk::Result::ERROR_DEVICE_LOST,
+            });
+        }
+        platform::submit_vulkan_raw(&self.device, &self.queue, None, None, |cmd| {
+            f(cmd.as_raw() as usize as *mut c_void)
+        })
+    }
+
+    /// Lets `f` record commands into the primary `VkCommandBuffer` of a fresh `wgpu` command
+    /// encoder (`*mut c_void` = `VkCommandBuffer`; `f` must not end or free it), submits it with
     /// `wgpu::Queue::submit`, and blocks until that submission completes, so every resource the
     /// commands reference may be dropped once this returns `Ok`.
     ///
@@ -405,22 +443,7 @@ impl InteropContext {
     where
         F: FnOnce(*mut c_void) -> Result<R>,
     {
-        if self.backend != InteropBackend::Vulkan {
-            return Err(Error::BackendMismatch {
-                expected: "Vulkan",
-                found: self.device.adapter_info().backend,
-            });
-        }
-        if self.is_device_lost() {
-            return Err(Error::Vulkan {
-                call: "submit_vulkan_commands",
-                code: ash::vk::Result::ERROR_DEVICE_LOST,
-            });
-        }
-        let (value, index) =
-            platform::submit_vulkan_raw(&self.device, &self.queue, None, None, |cmd| {
-                f(cmd.as_raw() as usize as *mut c_void)
-            })?;
+        let (value, index) = self.submit_vulkan_commands_async(f)?;
         self.wait_submission(
             Some(index),
             VULKAN_SUBMIT_TIMEOUT,
@@ -440,7 +463,8 @@ impl InteropContext {
     /// # Safety
     ///
     /// `cmd_buffer` must be a valid recording `VkCommandBuffer` from
-    /// [`Self::submit_vulkan_commands`], and `image` must be a live `VkImage` on `self.device`.
+    /// [`Self::submit_vulkan_commands`] or [`Self::submit_vulkan_commands_async`], and `image`
+    /// must be a live `VkImage` on `self.device` that outlives execution of `cmd_buffer`.
     pub unsafe fn vk_image_barrier(
         &self,
         cmd_buffer: *mut c_void,

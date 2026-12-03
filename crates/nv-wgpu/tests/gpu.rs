@@ -589,6 +589,70 @@ fn vulkan_raw_commands_allow_nested_barriers() {
         .expect("poll");
 }
 
+/// `submit_vulkan_commands_async` enqueues raw Vulkan work on `wgpu::Queue` without host-blocking,
+/// returns `(value, SubmissionIndex)` that completes via `wait_submission`, propagates closure
+/// errors without submitting, and rejects non-Vulkan backends.
+#[test]
+#[ignore = "GPU"]
+fn vulkan_async_raw_commands_submit_and_wait() {
+    let ctx = open_vulkan_interop();
+    let tex = ctx
+        .create_texture(&SharedTextureDescriptor::d2(
+            16,
+            16,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            false,
+        ))
+        .expect("texture");
+    let raw_img = tex.vk_image_raw().expect("vulkan image handle");
+
+    let err = ctx
+        .submit_vulkan_commands_async(|_cmd| -> nv_wgpu::Result<u32> {
+            Err(Error::InvalidInput("aborted before submit"))
+        })
+        .expect_err("closure error must propagate without submitting");
+    assert!(matches!(err, Error::InvalidInput("aborted before submit")));
+
+    let (tag, index) = ctx
+        .submit_vulkan_commands_async(|cmd| {
+            assert!(!cmd.is_null());
+            // SAFETY: `cmd` is recording and `tex` outlives `wait_submission` below.
+            unsafe {
+                ctx.vk_image_barrier(cmd, raw_img, nv_wgpu::VkImageTransition::UndefinedToGeneral)?;
+                ctx.vk_image_barrier(
+                    cmd,
+                    raw_img,
+                    nv_wgpu::VkImageTransition::GeneralToShaderRead,
+                )?;
+            }
+            Ok(42u32)
+        })
+        .expect("async raw vulkan submit");
+    assert_eq!(tag, 42);
+    ctx.wait_submission(
+        Some(index),
+        nv_wgpu::VULKAN_SUBMIT_TIMEOUT,
+        "vulkan_async_raw_commands_submit_and_wait",
+    )
+    .expect("wait_submission for async raw vulkan commands");
+
+    #[cfg(windows)]
+    {
+        let dx12 = open_dx12_interop();
+        let mismatch = dx12
+            .submit_vulkan_commands_async(|_cmd| Ok(()))
+            .expect_err("DX12 must reject submit_vulkan_commands_async");
+        assert!(matches!(
+            mismatch,
+            Error::BackendMismatch {
+                expected: "Vulkan",
+                ..
+            }
+        ));
+    }
+}
+
 /// Uploads a byte pattern into CUDA level `level` of `tex` and reads it back through CUDA.
 fn cuda_level_round_trip(ctx: &InteropContext, tex: &nv_wgpu::SharedTexture, level: u32) {
     let stream = ctx.cuda_context().new_stream().expect("stream");

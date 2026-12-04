@@ -10,10 +10,15 @@
 //! - [`texture`] — texture objects (filtered reads; arrays, mipmapped arrays, pitched and linear
 //!   buffers) and surface objects (writes).
 //! - [`sparse`] — sparse (tiled) arrays: tile geometry, tile pools, mapping tiles.
-//! - [`host`] — page-locking memory the caller already owns, and managed (unified) memory.
+//! - [`graph`] — explicit CUDA graphs (`cuGraphCreate`), CUDA 12.4/12.8 conditional nodes
+//!   (`IF`/`IF-ELSE`/`WHILE`/`SWITCH`), RAII `cuStreamBeginCaptureToGraph` capture, and
+//!   `GraphExec` (`upload`/`launch`/`update`).
+//! - [`host`] — page-locking memory the caller already owns (`HostRegistration`), owned mapped
+//!   pinned buffers (`MappedPinnedBuffer`, cached or write-combined `DEVICEMAP`), and managed
+//!   (unified) memory (`ManagedBuffer`).
 //! - [`device_id`] — device UUID and Windows LUID, to pair a CUDA device with a Vulkan or DXGI
 //!   adapter.
-//! - [`green`] — green contexts: one GPU split into SM partitions with their own streams.
+//! - [`green`] — green contexts: one GPU split into SM partitions with priority-validated streams.
 //! - [`lease`] — keeps buffers allocated until work a native library queued on them completes.
 //! - [`identity`] — the one context / stream identity rule (by value, not by `Arc`).
 //! - [`scratch`] — the one reusable, budget-bounded, stream-ordered device workspace.
@@ -33,6 +38,7 @@
 pub mod array;
 pub mod device_id;
 pub mod external;
+pub mod graph;
 pub mod green;
 pub mod host;
 pub mod identity;
@@ -46,8 +52,12 @@ pub mod texture;
 pub use array::{Array, ArrayDesc, ArrayFormat, MipmappedArray};
 pub use device_id::{DeviceRef, Luid, device_luid, device_uuid};
 pub use external::{ExternalMemory, ExternalSemaphore, MemoryHandle, SemaphoreHandle};
+pub use graph::{
+    CaptureGuard, CaptureMode, ConditionalHandle, ConditionalNode, ConditionalType, Graph,
+    GraphExec, GraphNode, GraphUpdateStatus,
+};
 pub use green::{GreenContext, split_sms};
-pub use host::{HostRegistration, ManagedBuffer};
+pub use host::{HostRegistration, ManagedBuffer, MappedPinnedBuffer};
 pub use identity::{same_context, same_stream};
 pub use lease::{Access, enqueue_leased};
 pub use scratch::{Scratch, ScratchError};

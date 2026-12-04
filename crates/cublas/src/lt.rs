@@ -957,6 +957,58 @@ impl Drop for LtHandle {
     }
 }
 
+/// Matrix scaling mode for FP8 / MXFP8 / NVFP4 matmuls (`cublasLtMatmulMatrixScale_t`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MatrixScaleMode {
+    /// Single `f32` tensor-wide scale (`CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F`).
+    Scalar32f,
+    /// Block-16 `UE4M3` scales for NVFP4 (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`).
+    Vec16Ue4m3,
+    /// Block-32 `UE8M0` scales for MXFP8/MXFP4 (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`).
+    Vec32Ue8m0,
+    /// Per-row/per-column outer-vector `f32` scales (`CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F`).
+    OuterVec32f,
+    /// 1×128 vector `f32` scales (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F`).
+    Vec128_32f,
+    /// 128×128 block `f32` scales (`CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F`).
+    Blk128x128_32f,
+    /// Per-batch scalar `f32` scales (`CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F`).
+    PerBatchScalar32f,
+    /// Raw `cublasLtMatmulMatrixScale_t` value.
+    Raw(lt_sys::cublasLtMatmulMatrixScale_t),
+}
+
+impl MatrixScaleMode {
+    /// Converts to `cublaslt_sys::cublasLtMatmulMatrixScale_t`.
+    #[inline]
+    pub const fn raw(self) -> lt_sys::cublasLtMatmulMatrixScale_t {
+        match self {
+            Self::Scalar32f => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F
+            }
+            Self::Vec16Ue4m3 => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
+            }
+            Self::Vec32Ue8m0 => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0
+            }
+            Self::OuterVec32f => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
+            }
+            Self::Vec128_32f => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F
+            }
+            Self::Blk128x128_32f => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F
+            }
+            Self::PerBatchScalar32f => {
+                lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F
+            }
+            Self::Raw(v) => v,
+        }
+    }
+}
+
 /// Attribute selector for [`MatmulDesc`] (`cublasLtMatmulDescAttributes_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MatmulDescAttr {
@@ -1306,6 +1358,90 @@ impl MatmulDesc {
     pub fn set_fast_accum(&mut self, fast_accum: bool) -> Result<()> {
         let v: i8 = i8::from(fast_accum);
         self.set_attr(MatmulDescAttr::FastAccum, &v.to_ne_bytes())
+    }
+
+    /// Sets the matrix-A scaling mode (`CUBLASLT_MATMUL_DESC_A_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `AScalePointer` device allocation must cover the extent implied by `mode`.
+    pub unsafe fn set_a_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::AScaleMode, &v.to_ne_bytes())
+    }
+
+    /// Sets the matrix-B scaling mode (`CUBLASLT_MATMUL_DESC_B_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `BScalePointer` device allocation must cover the extent implied by `mode`.
+    pub unsafe fn set_b_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::BScaleMode, &v.to_ne_bytes())
+    }
+
+    /// Sets the output-D scaling mode (`CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `DOutScalePointer` device allocation must cover the extent implied by `mode`.
+    pub unsafe fn set_d_out_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::DOutScaleMode, &v.to_ne_bytes())
+    }
+
+    /// Sets the device scale pointer for matrix A (`CUBLASLT_MATMUL_DESC_A_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid device pointer on the execution context outliving all
+    /// matmuls using this descriptor and matching [`Self::set_a_scale_mode`].
+    pub unsafe fn set_a_scale_pointer(&mut self, scale_ptr: *const c_void) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::AScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device scale pointer for matrix B (`CUBLASLT_MATMUL_DESC_B_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid device pointer on the execution context outliving all
+    /// matmuls using this descriptor and matching [`Self::set_b_scale_mode`].
+    pub unsafe fn set_b_scale_pointer(&mut self, scale_ptr: *const c_void) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::BScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device output-scale pointer for matrix D (`CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid writable device pointer on the execution context
+    /// outliving all matmuls using this descriptor and matching [`Self::set_d_out_scale_mode`].
+    pub unsafe fn set_d_out_scale_pointer(&mut self, scale_ptr: *mut c_void) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::DOutScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
     }
 
     /// Sets the device bias vector pointer (`CUBLASLT_MATMUL_DESC_BIAS_POINTER`).

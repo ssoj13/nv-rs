@@ -7,6 +7,15 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+### 2026-12-04 — Explicit CUDA 12.4/12.8 Conditional Graphs, `MappedPinnedBuffer`, Green Stream Priorities & cuBLASLt FP8/NVFP4
+- **`cuda-core-ext` (`crates/cuda-core-ext/src/{graph,host,green,cuda_core_ext}.rs`)**:
+  - Added `graph` module: safe RAII `Graph` (`cuGraphCreate`, empty/child/event_record/event_wait/kernel/memcpy/memset nodes, `add_dependencies`), CUDA 12.4/12.8 conditional nodes (`ConditionalHandle`, `ConditionalType::{If, IfElse, While, Switch}`, `add_conditional_node` with parent-rooted `Arc<GraphOwner>` body lifetime), RAII `CaptureGuard` (`cuStreamBeginCaptureToGraph`), and `GraphExec` (`upload`, `launch`, `update` via `cuGraphExecUpdate_v2`). Verified live on RTX (`gpu_empty_and_conditional_graph_smoke`).
+  - Added `MappedPinnedBuffer<T: DeviceCopy>` (`cuMemHostAlloc` with `PORTABLE | DEVICEMAP`, cached non-write-combined default for fast CPU seqlock reads and `zeroed_write_combined` for H2D ingress, explicit `free()` + `teardown` `Drop`). Verified live on RTX (`gpu_mapped_pinned_buffer_round_trip`).
+  - Added `GreenContext::stream_with_priority(priority)` validated against `cuCtxGetStreamPriorityRange`; `stream()` delegates to it (SSOT).
+- **`cublas` (`crates/cublas/src/{handle,lt,cublas}.rs`)**:
+  - Extended `DataType` with `F4E2M1`, `F8E4M3`, `F8E5M2`, `Ue8m0` and `element_bits()` for sub-byte packed formats.
+  - Added `lt::MatrixScaleMode` (`Scalar32f`, `Vec16Ue4m3`, `Vec32Ue8m0`, `OuterVec32f`, `Vec128_32f`, `Blk128x128_32f`, `PerBatchScalar32f`) and typed `MatmulDesc` scale mode/pointer setters (`set_{a,b,d_out}_scale_{mode,pointer}`).
+
 ### 2026-11-30 — `nv-demo` Studio Camera Navigation (`Orbit`/`FreeFly`/`Spaceflight`, `Studio`/`Maya`, Damped Inertia) & Unified 11pt Typography
 - **Pure-`glam` Studio Camera Upgrade (`crates/nv-demo/src/{camera,main,viewport_toolbar,ui}.rs`)**:
   - Upgraded `OrbitFlyCamera` to match `csg-studio`'s feel and navigation modes with **zero private git dependencies** (`cargo deny check` clean):

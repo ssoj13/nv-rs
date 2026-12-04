@@ -129,6 +129,14 @@ impl MathMode {
 /// Element data type (`cudaDataType_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
+    /// 4-bit FP4 E2M1 (`CUDA_R_4F_E2M1`, Blackwell NVFP4; packed 2 elements per byte).
+    F4E2M1,
+    /// 8-bit FP8 E4M3 (`CUDA_R_8F_E4M3`).
+    F8E4M3,
+    /// 8-bit FP8 E5M2 (`CUDA_R_8F_E5M2`).
+    F8E5M2,
+    /// 8-bit unsigned E8M0 block-scale exponent (`CUDA_R_8F_UE8M0`).
+    Ue8m0,
     /// 16-bit IEEE float (`CUDA_R_16F`).
     F16,
     /// 16-bit brain float (`CUDA_R_16BF`).
@@ -156,6 +164,10 @@ impl DataType {
     #[inline]
     pub const fn raw(self) -> sys::cudaDataType_t {
         match self {
+            Self::F4E2M1 => sys::cudaDataType_t_CUDA_R_4F_E2M1,
+            Self::F8E4M3 => sys::cudaDataType_t_CUDA_R_8F_E4M3,
+            Self::F8E5M2 => sys::cudaDataType_t_CUDA_R_8F_E5M2,
+            Self::Ue8m0 => sys::cudaDataType_t_CUDA_R_8F_UE8M0,
             Self::F16 => sys::cudaDataType_t_CUDA_R_16F,
             Self::Bf16 => sys::cudaDataType_t_CUDA_R_16BF,
             Self::F32 => sys::cudaDataType_t_CUDA_R_32F,
@@ -175,16 +187,24 @@ impl DataType {
         self.raw() as lt_sys::cudaDataType_t
     }
 
-    /// Size of one element in bytes.
+    /// Size of one element in bits (use this for sub-byte packed formats such as [`Self::F4E2M1`]).
+    #[inline]
+    pub const fn element_bits(self) -> usize {
+        match self {
+            Self::F4E2M1 => 4,
+            Self::F8E4M3 | Self::F8E5M2 | Self::Ue8m0 | Self::I8 | Self::U8 => 8,
+            Self::F16 | Self::Bf16 => 16,
+            Self::F32 | Self::I32 | Self::U32 => 32,
+            Self::F64 | Self::C32F => 64,
+            Self::C64F => 128,
+        }
+    }
+
+    /// Size of one element in whole bytes (`0` for sub-byte packed [`Self::F4E2M1`]; prefer
+    /// [`Self::element_bits`] when handling 4-bit types).
     #[inline]
     pub const fn element_bytes(self) -> usize {
-        match self {
-            Self::I8 | Self::U8 => 1,
-            Self::F16 | Self::Bf16 => 2,
-            Self::F32 | Self::I32 | Self::U32 => 4,
-            Self::F64 | Self::C32F => 8,
-            Self::C64F => 16,
-        }
+        self.element_bits() / 8
     }
 }
 

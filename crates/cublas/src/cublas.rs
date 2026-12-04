@@ -28,8 +28,8 @@ pub use handle::{ComputeType, DataType, GemmAlgo, Handle, MathMode, Operation, P
 pub use lt::{
     AlgoCapAttr, AlgoConfigAttr, BatchMode, EmulationDesc, EmulationDescAttr, Epilogue,
     HeuristicResult, LibraryProperty, LoggerCallback, LtHandle, MatmulAlgo, MatmulDesc,
-    MatmulDescAttr, MatrixLayout, MatrixLayoutAttr, MatrixTransformDesc, MatrixTransformDescAttr,
-    Order, Preference, PreferenceAttr, ReductionScheme, SearchMode,
+    MatmulDescAttr, MatrixLayout, MatrixLayoutAttr, MatrixScaleMode, MatrixTransformDesc,
+    MatrixTransformDescAttr, Order, Preference, PreferenceAttr, ReductionScheme, SearchMode,
 };
 pub use cuda_core_ext::Scratch;
 
@@ -78,6 +78,26 @@ mod tests {
 
         let e4 = Error::Invalid("bad ld");
         assert!(e4.to_string().contains("bad ld"));
+    }
+
+    #[test]
+    fn fp8_and_nvfp4_datatypes_and_scale_modes() {
+        assert_eq!(DataType::F4E2M1.element_bits(), 4);
+        assert_eq!(DataType::F4E2M1.element_bytes(), 0);
+        assert_eq!(DataType::F8E4M3.element_bits(), 8);
+        assert_eq!(DataType::F8E4M3.element_bytes(), 1);
+        assert_eq!(DataType::F8E5M2.element_bits(), 8);
+        assert_eq!(DataType::Ue8m0.element_bits(), 8);
+        assert_eq!(DataType::F8E4M3.raw(), sys::cudaDataType_t_CUDA_R_8F_E4M3);
+        assert_eq!(DataType::F4E2M1.raw(), sys::cudaDataType_t_CUDA_R_4F_E2M1);
+        assert_eq!(
+            MatrixScaleMode::Scalar32f.raw(),
+            lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F
+        );
+        assert_eq!(
+            MatrixScaleMode::Blk128x128_32f.raw(),
+            lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F
+        );
     }
 
     #[test]

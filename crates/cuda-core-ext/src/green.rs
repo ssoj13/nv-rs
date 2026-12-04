@@ -71,17 +71,33 @@ impl GreenContext {
         self.sm_count
     }
 
-    /// A non-blocking stream whose work runs on this partition's SMs.
+    /// A non-blocking stream with default priority (`0`) whose work runs on this partition's SMs.
     pub fn stream(&self) -> Result<Arc<Stream>, DriverError> {
+        self.stream_with_priority(0)
+    }
+
+    /// A non-blocking stream with explicit CUDA `priority` whose work runs on this partition's SMs.
+    ///
+    /// Lower numerical values indicate higher priority (`greatest <= priority <= least`, as
+    /// reported by `cuCtxGetStreamPriorityRange`). Returns `CUDA_ERROR_INVALID_VALUE` if
+    /// `priority` falls outside the device's supported priority range.
+    pub fn stream_with_priority(&self, priority: i32) -> Result<Arc<Stream>, DriverError> {
         self.ctx.bind_to_thread()?;
+        let mut least: i32 = 0;
+        let mut greatest: i32 = 0;
+        // SAFETY: valid out-pointers on the bound context.
+        unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) }.result()?;
+        if priority < greatest || priority > least {
+            return Err(invalid_value());
+        }
         let mut raw: sys::CUstream = std::ptr::null_mut();
-        // SAFETY: valid out-pointer and green context.
+        // SAFETY: valid out-pointer, green context, and validated stream priority.
         unsafe {
             sys::cuGreenCtxStreamCreate(
                 &mut raw,
                 self.green.raw,
                 sys::CUstream_flags_enum_CU_STREAM_NON_BLOCKING,
-                0,
+                priority,
             )
         }
         .result()?;

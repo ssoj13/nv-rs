@@ -1,11 +1,15 @@
-//! Host memory the GPU can reach: page-locking memory the caller already owns, and managed
-//! (unified) memory.
+//! Host memory the GPU can reach: page-locking memory the caller already owns, owned mapped
+//! pinned buffers (`cuMemHostAlloc` + `DEVICEMAP`), and managed (unified) memory.
 //!
 //! **What.** [`HostRegistration`] page-locks a borrowed slice (`cuMemHostRegister`) for the length
-//! of the borrow, optionally mapping it into the device address space; [`ManagedBuffer`] owns
-//! `cuMemAllocManaged` memory readable from host and device.
-//! **Why.** `cuda-core`'s pinned buffers allocate their own memory; decoders and file readers
-//! (ffmpeg-rs, exr-rs) hand over buffers they already own, which registration pins in place.
+//! of the borrow, optionally mapping it into the device address space; [`MappedPinnedBuffer`]
+//! owns `cuMemHostAlloc` page-locked memory mapped into the device address space (cached by
+//! default for fast CPU reads of GPU-written seqlock mailboxes, or write-combined for CPU-write
+//! ingress); [`ManagedBuffer`] owns `cuMemAllocManaged` memory readable from host and device.
+//! **Why.** `cuda-core`'s pinned buffers allocate non-mapped host memory; real-time robotics
+//! egress (`HostMappedSeqSlot<ActionChunk>`) needs owned, cached, `DEVICEMAP` pinned memory with
+//! a stable `CUdeviceptr`, while decoders/file readers hand over caller-owned buffers via
+//! [`HostRegistration`].
 
 use crate::{invalid_value, teardown};
 use cuda_core::sys;
@@ -215,5 +219,176 @@ impl<T: DeviceCopy> Drop for ManagedBuffer<T> {
         let ptr = self.ptr;
         // SAFETY: owned allocation from cuMemAllocManaged, freed with cuMemFree.
         teardown(&self.ctx, || unsafe { sys::cuMemFree_v2(ptr) });
+    }
+}
+
+/// Owned page-locked host memory (`cuMemHostAlloc`) mapped into the CUDA device address space
+/// (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`).
+///
+/// Use [`Self::zeroed`] (cached, non-write-combined) whenever the CPU reads GPU-written payloads
+/// (e.g., lock-free seqlock egress mailboxes). Use [`Self::zeroed_write_combined`] only for
+/// host-write-only ingress buffers (CPU reads from write-combined memory are uncached and slow).
+///
+/// Call [`Self::free`] to receive driver teardown errors directly; [`Drop`] records any failure
+/// on the owning [`Context`] instead of panicking.
+pub struct MappedPinnedBuffer<T: DeviceCopy> {
+    ptr: *mut T,
+    len: usize,
+    device_ptr: sys::CUdeviceptr,
+    ctx: Arc<Context>,
+    freed: bool,
+}
+
+// SAFETY: this buffer exclusively owns its `cuMemHostAlloc` allocation; sending transfers ownership.
+unsafe impl<T: DeviceCopy + Send> Send for MappedPinnedBuffer<T> {}
+// SAFETY: shared access exposes only metadata, raw addresses, and `unsafe fn as_slice`.
+unsafe impl<T: DeviceCopy + Sync> Sync for MappedPinnedBuffer<T> {}
+
+impl<T: DeviceCopy> MappedPinnedBuffer<T> {
+    /// Allocates `len` zeroed elements of `T` in cached (non-write-combined) page-locked host
+    /// memory mapped into the device address space.
+    pub fn zeroed(ctx: &Arc<Context>, len: usize) -> Result<Self, DriverError> {
+        Self::alloc_with_flags(
+            ctx,
+            len,
+            sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP,
+        )
+    }
+
+    /// Allocates `len` zeroed elements of `T` in write-combined page-locked host memory mapped
+    /// into the device address space (optimal for host-write / device-read ingress).
+    pub fn zeroed_write_combined(ctx: &Arc<Context>, len: usize) -> Result<Self, DriverError> {
+        Self::alloc_with_flags(
+            ctx,
+            len,
+            sys::CU_MEMHOSTALLOC_PORTABLE
+                | sys::CU_MEMHOSTALLOC_DEVICEMAP
+                | sys::CU_MEMHOSTALLOC_WRITECOMBINED,
+        )
+    }
+
+    fn alloc_with_flags(ctx: &Arc<Context>, len: usize, flags: u32) -> Result<Self, DriverError> {
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .filter(|b| *b > 0)
+            .ok_or_else(invalid_value)?;
+        ctx.bind_to_thread()?;
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: valid out-pointer and non-zero byte count on the bound context.
+        unsafe { sys::cuMemHostAlloc(&mut raw, bytes, flags) }.result()?;
+        let ptr = raw.cast::<T>();
+        // SAFETY: `ptr` is a newly allocated, aligned, exclusive host buffer of `len` elements.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        let mut device_ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `raw` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP` just above.
+        if let Err(e) = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut device_ptr, raw, 0) }.result()
+        {
+            // SAFETY: free the just-allocated buffer before returning the error.
+            let _ = unsafe { sys::cuMemFreeHost(raw) };
+            return Err(e);
+        }
+        Ok(Self {
+            ptr,
+            len,
+            device_ptr,
+            ctx: ctx.clone(),
+            freed: false,
+        })
+    }
+
+    /// Device address corresponding to the mapped host memory.
+    pub fn device_ptr(&self) -> sys::CUdeviceptr {
+        self.device_ptr
+    }
+
+    /// Raw host pointer for low-level atomic/seqlock readers.
+    pub fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+
+    /// Raw mutable host pointer for low-level atomic/seqlock writers.
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
+
+    /// Number of elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer is empty (never: allocation requires `len > 0`).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Host view of the mapped buffer.
+    ///
+    /// # Safety
+    ///
+    /// No device kernel may concurrently write to this memory without an explicit synchronization
+    /// or lock-free seqlock protocol covering the accessed range.
+    pub unsafe fn as_slice(&self) -> &[T] {
+        // SAFETY: `ptr` is valid for `len` initialized `T: DeviceCopy` elements; caller ensures
+        // no unsynchronized concurrent device writes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Mutable host view of the mapped buffer.
+    ///
+    /// # Safety
+    ///
+    /// No device kernel may concurrently read or write this memory for the lifetime of the slice.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: exclusive `&mut self` borrow; caller ensures no concurrent device access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    /// Frees the page-locked buffer (`cuMemFreeHost`), returning any driver error directly.
+    ///
+    /// Any device work referencing [`Self::device_ptr`] must have completed first.
+    pub fn free(mut self) -> Result<(), DriverError> {
+        self.freed = true;
+        self.ctx.bind_to_thread()?;
+        // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and has not been freed yet.
+        unsafe { sys::cuMemFreeHost(self.ptr.cast()) }.result()
+    }
+}
+
+impl<T: DeviceCopy> Drop for MappedPinnedBuffer<T> {
+    fn drop(&mut self) {
+        if self.freed {
+            return;
+        }
+        self.freed = true;
+        let ptr = self.ptr.cast();
+        // SAFETY: `ptr` was allocated by `cuMemHostAlloc` and not freed by `free()`.
+        teardown(&self.ctx, || unsafe { sys::cuMemFreeHost(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn gpu_mapped_pinned_buffer_round_trip() {
+        let ctx = Context::new(0).expect("CUDA context 0");
+        let mut buf = MappedPinnedBuffer::<u32>::zeroed(&ctx, 16).expect("zeroed mapped pinned");
+        assert_eq!(buf.len(), 16);
+        assert!(!buf.is_empty());
+        assert_ne!(buf.device_ptr(), 0);
+        // SAFETY: no device work is touching this fresh buffer.
+        let slice = unsafe { buf.as_mut_slice() };
+        assert!(slice.iter().all(|&v| v == 0));
+        slice[0] = 0xDEAD_BEEF;
+        // SAFETY: no device work is touching this buffer.
+        assert_eq!(unsafe { buf.as_slice() }[0], 0xDEAD_BEEF);
+        buf.free().expect("explicit free");
+
+        let wc = MappedPinnedBuffer::<f32>::zeroed_write_combined(&ctx, 8)
+            .expect("write-combined mapped pinned");
+        assert_ne!(wc.device_ptr(), 0);
+        drop(wc);
     }
 }

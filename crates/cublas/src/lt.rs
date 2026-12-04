@@ -974,8 +974,8 @@ pub enum MatrixScaleMode {
     Blk128x128_32f,
     /// Per-batch scalar `f32` scales (`CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F`).
     PerBatchScalar32f,
-    /// Raw `cublasLtMatmulMatrixScale_t` value.
-    Raw(lt_sys::cublasLtMatmulMatrixScale_t),
+    /// Raw `cublasLtMatmulMatrixScale_t` value (stored as `i32` for cross-platform ABI parity).
+    Raw(i32),
 }
 
 impl MatrixScaleMode {
@@ -1004,7 +1004,7 @@ impl MatrixScaleMode {
             Self::PerBatchScalar32f => {
                 lt_sys::cublasLtMatmulMatrixScale_t_CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F
             }
-            Self::Raw(v) => v,
+            Self::Raw(v) => v as lt_sys::cublasLtMatmulMatrixScale_t,
         }
     }
 }
@@ -1380,6 +1380,36 @@ impl MatmulDesc {
         self.set_attr(MatmulDescAttr::BScaleMode, &v.to_ne_bytes())
     }
 
+    /// Sets the matrix-C scaling mode (`CUBLASLT_MATMUL_DESC_C_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `CScalePointer` device allocation must cover the extent implied by `mode`.
+    pub unsafe fn set_c_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::CScaleMode, &v.to_ne_bytes())
+    }
+
+    /// Sets the matrix-D scaling mode (`CUBLASLT_MATMUL_DESC_D_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `DScalePointer` device allocation must cover the extent implied by `mode`.
+    pub unsafe fn set_d_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::DScaleMode, &v.to_ne_bytes())
+    }
+
+    /// Sets the epilogue-aux scaling mode (`CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_MODE`).
+    ///
+    /// # Safety
+    ///
+    /// The attached `EpilogueAuxScalePointer` device allocation must cover `mode`.
+    pub unsafe fn set_epilogue_aux_scale_mode(&mut self, mode: MatrixScaleMode) -> Result<()> {
+        let v = mode.raw();
+        self.set_attr(MatmulDescAttr::EpilogueAuxScaleMode, &v.to_ne_bytes())
+    }
+
     /// Sets the output-D scaling mode (`CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE`).
     ///
     /// # Safety
@@ -1422,6 +1452,96 @@ impl MatmulDesc {
                 MatmulDescAttr::BScalePointer.raw(),
                 (&raw const scale_ptr).cast(),
                 size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device scale pointer for matrix C (`CUBLASLT_MATMUL_DESC_C_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid device pointer on the execution context outliving all
+    /// matmuls using this descriptor and matching [`Self::set_c_scale_mode`].
+    pub unsafe fn set_c_scale_pointer(&mut self, scale_ptr: *const c_void) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::CScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device scale pointer for matrix D (`CUBLASLT_MATMUL_DESC_D_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid device pointer on the execution context outliving all
+    /// matmuls using this descriptor and matching [`Self::set_d_scale_mode`].
+    pub unsafe fn set_d_scale_pointer(&mut self, scale_ptr: *const c_void) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::DScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device `AMAX_D` output pointer (`CUBLASLT_MATMUL_DESC_AMAX_D_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `amax_ptr` must be null or a valid writable `f32` device pointer outliving all matmuls.
+    pub unsafe fn set_amax_d_pointer(&mut self, amax_ptr: *mut c_void) -> Result<()> {
+        // SAFETY: `amax_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::AmaxDPointer.raw(),
+                (&raw const amax_ptr).cast(),
+                size_of_val(&amax_ptr),
+            )
+        })
+    }
+
+    /// Sets the device epilogue-aux scale pointer (`CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `scale_ptr` must be null or a valid device pointer matching [`Self::set_epilogue_aux_scale_mode`].
+    pub unsafe fn set_epilogue_aux_scale_pointer(
+        &mut self,
+        scale_ptr: *const c_void,
+    ) -> Result<()> {
+        // SAFETY: `scale_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::EpilogueAuxScalePointer.raw(),
+                (&raw const scale_ptr).cast(),
+                size_of_val(&scale_ptr),
+            )
+        })
+    }
+
+    /// Sets the device epilogue-aux `AMAX` pointer (`CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_AMAX_POINTER`).
+    ///
+    /// # Safety
+    ///
+    /// `amax_ptr` must be null or a valid writable `f32` device pointer outliving all matmuls.
+    pub unsafe fn set_epilogue_aux_amax_pointer(&mut self, amax_ptr: *mut c_void) -> Result<()> {
+        // SAFETY: `amax_ptr` is passed as a pointer-sized attribute value.
+        check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+            lt_sys::cublasLtMatmulDescSetAttribute(
+                self.raw,
+                MatmulDescAttr::EpilogueAuxAmaxPointer.raw(),
+                (&raw const amax_ptr).cast(),
+                size_of_val(&amax_ptr),
             )
         })
     }

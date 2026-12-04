@@ -201,10 +201,20 @@ impl DataType {
     }
 
     /// Size of one element in whole bytes (`0` for sub-byte packed [`Self::F4E2M1`]; prefer
-    /// [`Self::element_bits`] when handling 4-bit types).
+    /// [`Self::element_bits`] or [`Self::checked_bytes`] when handling 4-bit types).
     #[inline]
     pub const fn element_bytes(self) -> usize {
         self.element_bits() / 8
+    }
+
+    /// Checked total byte size for `elems` tightly packed elements (rounds up to whole bytes for
+    /// 4-bit [`Self::F4E2M1`] without premature overflow).
+    #[inline]
+    pub const fn checked_bytes(self, elems: usize) -> Option<usize> {
+        match self.element_bits() {
+            4 => Some(elems.div_ceil(2)),
+            bits => elems.checked_mul(bits / 8),
+        }
     }
 }
 

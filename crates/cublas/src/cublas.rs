@@ -84,6 +84,11 @@ mod tests {
     fn fp8_and_nvfp4_datatypes_and_scale_modes() {
         assert_eq!(DataType::F4E2M1.element_bits(), 4);
         assert_eq!(DataType::F4E2M1.element_bytes(), 0);
+        assert_eq!(DataType::F4E2M1.checked_bytes(0), Some(0));
+        assert_eq!(DataType::F4E2M1.checked_bytes(1), Some(1));
+        assert_eq!(DataType::F4E2M1.checked_bytes(3), Some(2));
+        assert_eq!(DataType::F4E2M1.checked_bytes(4), Some(2));
+        assert_eq!(DataType::F8E4M3.checked_bytes(5), Some(5));
         assert_eq!(DataType::F8E4M3.element_bits(), 8);
         assert_eq!(DataType::F8E4M3.element_bytes(), 1);
         assert_eq!(DataType::F8E5M2.element_bits(), 8);

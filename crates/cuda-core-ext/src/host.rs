@@ -90,8 +90,8 @@ impl<'a, T: DeviceCopy> HostRegistration<'a, T> {
     /// context bind) is returned directly instead of being recorded on the owning [`Context`].
     /// Any device work reading or writing the registered memory must have completed first.
     pub fn unregister(mut self) -> Result<(), DriverError> {
-        self.registered = false;
         self.ctx.bind_to_thread()?;
+        self.registered = false;
         // SAFETY: the range was registered by `new` and has not been unregistered yet; device work
         // touching it must have completed (the caller's stream contract).
         unsafe { sys::cuMemHostUnregister(self.ptr.cast()) }.result()
@@ -232,6 +232,7 @@ impl<T: DeviceCopy> Drop for ManagedBuffer<T> {
 /// Call [`Self::free`] to receive driver teardown errors directly; [`Drop`] records any failure
 /// on the owning [`Context`] instead of panicking.
 pub struct MappedPinnedBuffer<T: DeviceCopy> {
+    alloc_ptr: *mut std::ffi::c_void,
     ptr: *mut T,
     len: usize,
     device_ptr: sys::CUdeviceptr,
@@ -268,26 +269,39 @@ impl<T: DeviceCopy> MappedPinnedBuffer<T> {
     }
 
     fn alloc_with_flags(ctx: &Arc<Context>, len: usize, flags: u32) -> Result<Self, DriverError> {
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .filter(|b| *b > 0)
+        let layout = std::alloc::Layout::array::<T>(len).map_err(|_| invalid_value())?;
+        let data_bytes = layout.size();
+        if data_bytes == 0 || data_bytes > isize::MAX as usize {
+            return Err(invalid_value());
+        }
+        let alloc_bytes = data_bytes
+            .checked_add(layout.align() - 1)
+            .filter(|&b| b <= isize::MAX as usize)
             .ok_or_else(invalid_value)?;
         ctx.bind_to_thread()?;
-        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut alloc_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: valid out-pointer and non-zero byte count on the bound context.
-        unsafe { sys::cuMemHostAlloc(&mut raw, bytes, flags) }.result()?;
-        let ptr = raw.cast::<T>();
-        // SAFETY: `ptr` is a newly allocated, aligned, exclusive host buffer of `len` elements.
-        unsafe { std::ptr::write_bytes(ptr, 0, len) };
-        let mut device_ptr: sys::CUdeviceptr = 0;
-        // SAFETY: `raw` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP` just above.
-        if let Err(e) = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut device_ptr, raw, 0) }.result()
-        {
-            // SAFETY: free the just-allocated buffer before returning the error.
-            let _ = unsafe { sys::cuMemFreeHost(raw) };
+        unsafe { sys::cuMemHostAlloc(&mut alloc_ptr, alloc_bytes, flags) }.result()?;
+        let mut base_device_ptr: sys::CUdeviceptr = 0;
+        // SAFETY: `alloc_ptr` was allocated with `CU_MEMHOSTALLOC_DEVICEMAP` just above.
+        let dev_res =
+            unsafe { sys::cuMemHostGetDevicePointer_v2(&mut base_device_ptr, alloc_ptr, 0) }
+                .result();
+        if let Err(e) = dev_res {
+            // SAFETY: free the just-allocated buffer and record any teardown error on `ctx`.
+            ctx.record_err(unsafe { sys::cuMemFreeHost(alloc_ptr) }.result());
             return Err(e);
         }
+        let align_offset = alloc_ptr.cast::<u8>().align_offset(layout.align());
+        debug_assert!(align_offset < layout.align());
+        // SAFETY: `alloc_bytes >= data_bytes + (align - 1)`, so adding `align_offset` stays in
+        // bounds and yields a pointer aligned to `align_of::<T>()`.
+        let ptr = unsafe { alloc_ptr.cast::<u8>().add(align_offset) }.cast::<T>();
+        // SAFETY: `ptr` is aligned, exclusive, and valid for `len` elements of `T`.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        let device_ptr = base_device_ptr + align_offset as u64;
         Ok(Self {
+            alloc_ptr,
             ptr,
             len,
             device_ptr,
@@ -328,8 +342,8 @@ impl<T: DeviceCopy> MappedPinnedBuffer<T> {
     /// No device kernel may concurrently write to this memory without an explicit synchronization
     /// or lock-free seqlock protocol covering the accessed range.
     pub unsafe fn as_slice(&self) -> &[T] {
-        // SAFETY: `ptr` is valid for `len` initialized `T: DeviceCopy` elements; caller ensures
-        // no unsynchronized concurrent device writes.
+        // SAFETY: `ptr` is aligned and valid for `len` initialized `T: DeviceCopy` elements
+        // (`<= isize::MAX` bytes); caller ensures no unsynchronized concurrent device writes.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
@@ -347,10 +361,10 @@ impl<T: DeviceCopy> MappedPinnedBuffer<T> {
     ///
     /// Any device work referencing [`Self::device_ptr`] must have completed first.
     pub fn free(mut self) -> Result<(), DriverError> {
-        self.freed = true;
         self.ctx.bind_to_thread()?;
-        // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and has not been freed yet.
-        unsafe { sys::cuMemFreeHost(self.ptr.cast()) }.result()
+        self.freed = true;
+        // SAFETY: `self.alloc_ptr` was allocated by `cuMemHostAlloc` and has not been freed yet.
+        unsafe { sys::cuMemFreeHost(self.alloc_ptr) }.result()
     }
 }
 
@@ -360,7 +374,7 @@ impl<T: DeviceCopy> Drop for MappedPinnedBuffer<T> {
             return;
         }
         self.freed = true;
-        let ptr = self.ptr.cast();
+        let ptr = self.alloc_ptr;
         // SAFETY: `ptr` was allocated by `cuMemHostAlloc` and not freed by `free()`.
         teardown(&self.ctx, || unsafe { sys::cuMemFreeHost(ptr) });
     }

@@ -175,8 +175,8 @@ pub(crate) fn require_f32_scale(compute_type: ComputeType) -> Result<()> {
 
 #[inline]
 fn checked_bytes(elems: usize, dtype: DataType) -> Result<usize> {
-    elems
-        .checked_mul(dtype.element_bytes())
+    dtype
+        .checked_bytes(elems)
         .ok_or(Error::Invalid("matrix byte size overflow"))
 }
 

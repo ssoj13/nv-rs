@@ -17,33 +17,72 @@
 use crate::{invalid_value, same_context, teardown};
 use cuda_core::sys;
 use cuda_core::{Context, DriverError, Event, IntoResult, Stream};
-use std::sync::Arc;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-/// Owns a root `CUgraph`; destroyed only after the root [`Graph`] and all conditional body
-/// [`Graph`] handles derived from it have been dropped.
+/// Owns a root `CUgraph` and synchronizes all driver calls touching the root graph or any of its
+/// CUDA-owned conditional body graphs (CUDA `CUgraph` objects are not thread-safe).
 struct GraphOwner {
     raw: sys::CUgraph,
     ctx: Arc<Context>,
+    /// Serializes all `CUgraph` API calls across the root graph and sibling conditional bodies.
+    lock: Mutex<()>,
+    /// Retains `Event` handles referenced by event-record / event-wait nodes so they outlive
+    /// `CUgraph` and any instantiated `GraphExec`.
+    retained_events: Mutex<Vec<Arc<Event>>>,
+    /// True once any conditional node has been added to this graph tree (CUDA forbids using a
+    /// graph containing conditional nodes as a child graph in `cuGraphAddChildGraphNode`).
+    has_conditionals: AtomicBool,
 }
 
-// SAFETY: `CUgraph` is a driver handle destroyed exclusively by this owner.
+// SAFETY: `CUgraph` is a driver handle destroyed exclusively by this owner and serialized by `lock`.
 unsafe impl Send for GraphOwner {}
-// SAFETY: shared ownership only keeps the handle alive; graph mutations require `&Graph` / sync.
+// SAFETY: every `CUgraph` operation acquires `lock`, and `retained_events` is mutex-protected.
 unsafe impl Sync for GraphOwner {}
+
+impl GraphOwner {
+    fn lock_graph(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn retain_event(&self, event: &Arc<Event>) {
+        let mut guard = self
+            .retained_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(event.clone());
+    }
+
+    fn snapshot_events(&self) -> Vec<Arc<Event>> {
+        self.retained_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
 
 impl Drop for GraphOwner {
     fn drop(&mut self) {
         let raw = self.raw;
-        // SAFETY: `raw` is a live root `CUgraph` owned by this `GraphOwner`.
+        // SAFETY: `raw` is a live root `CUgraph` owned by this `GraphOwner`; all derived body
+        // handles have dropped before `Arc<GraphOwner>` reaches zero.
         teardown(&self.ctx, || unsafe { sys::cuGraphDestroy(raw) });
     }
 }
 
 /// Opaque handle to a node inside a [`Graph`].
+///
+/// Layout-identical to `sys::CUgraphNode` (`#[repr(transparent)]`) so slices pass directly to CUDA
+/// graph APIs with zero heap allocations.
+#[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GraphNode {
     raw: sys::CUgraphNode,
 }
+
+const _: () = assert!(size_of::<GraphNode>() == size_of::<sys::CUgraphNode>());
+const _: () = assert!(align_of::<GraphNode>() == align_of::<sys::CUgraphNode>());
 
 // SAFETY: `CUgraphNode` is an opaque driver handle valid for the lifetime of its owning `Graph`.
 unsafe impl Send for GraphNode {}
@@ -55,6 +94,15 @@ impl GraphNode {
     #[inline]
     pub fn raw(self) -> sys::CUgraphNode {
         self.raw
+    }
+}
+
+#[inline]
+fn deps_ptr(deps: &[GraphNode]) -> *const sys::CUgraphNode {
+    if deps.is_empty() {
+        std::ptr::null()
+    } else {
+        deps.as_ptr().cast::<sys::CUgraphNode>()
     }
 }
 
@@ -154,6 +202,10 @@ pub enum GraphUpdateStatus {
     ParametersChanged,
     /// Update not supported for this node kind (`CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED`).
     NotSupported,
+    /// Unsupported function change (`CU_GRAPH_EXEC_UPDATE_ERROR_UNSUPPORTED_FUNCTION_CHANGE`).
+    UnsupportedFunctionChange,
+    /// Node attributes changed (`CU_GRAPH_EXEC_UPDATE_ERROR_ATTRIBUTES_CHANGED`).
+    AttributesChanged,
     /// Unrecognized driver update status code.
     Other(sys::CUgraphExecUpdateResult),
 }
@@ -178,6 +230,12 @@ impl GraphUpdateStatus {
             sys::CUgraphExecUpdateResult_enum_CU_GRAPH_EXEC_UPDATE_ERROR_NOT_SUPPORTED => {
                 Self::NotSupported
             }
+            sys::CUgraphExecUpdateResult_enum_CU_GRAPH_EXEC_UPDATE_ERROR_UNSUPPORTED_FUNCTION_CHANGE => {
+                Self::UnsupportedFunctionChange
+            }
+            sys::CUgraphExecUpdateResult_enum_CU_GRAPH_EXEC_UPDATE_ERROR_ATTRIBUTES_CHANGED => {
+                Self::AttributesChanged
+            }
             other => Self::Other(other),
         }
     }
@@ -196,18 +254,21 @@ pub struct ConditionalNode {
 
 /// A CUDA graph template (`CUgraph`) that can be populated with nodes or stream capture and
 /// instantiated into a [`GraphExec`].
+///
+/// `Graph` is `Send` and deliberately `!Sync` (`CUgraph` is not thread-safe; concurrent access
+/// across sibling conditional body graphs is additionally serialized by `GraphOwner::lock`).
 pub struct Graph {
     raw: sys::CUgraph,
     owner: Arc<GraphOwner>,
+    is_conditional_body: bool,
+    _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
-// SAFETY: `Graph` holds a `CUgraph` handle and keeps the root `GraphOwner` alive via `Arc`.
+// SAFETY: `Graph` owns/borrows a `CUgraph` whose access is serialized by `GraphOwner::lock`.
 unsafe impl Send for Graph {}
-// SAFETY: driver graph APIs are externally synchronized or guarded by context binding.
-unsafe impl Sync for Graph {}
 
 impl Graph {
-    /// Creates an empty CUDA graph (`cuGraphCreate`) associated with `ctx`.
+    /// Creates an empty root CUDA graph (`cuGraphCreate`) associated with `ctx`.
     pub fn new(ctx: &Arc<Context>) -> Result<Self, DriverError> {
         ctx.bind_to_thread()?;
         let mut raw: sys::CUgraph = std::ptr::null_mut();
@@ -216,8 +277,16 @@ impl Graph {
         let owner = Arc::new(GraphOwner {
             raw,
             ctx: ctx.clone(),
+            lock: Mutex::new(()),
+            retained_events: Mutex::new(Vec::new()),
+            has_conditionals: AtomicBool::new(false),
         });
-        Ok(Self { raw, owner })
+        Ok(Self {
+            raw,
+            owner,
+            is_conditional_body: false,
+            _not_sync: PhantomData,
+        })
     }
 
     /// Raw `CUgraph` handle.
@@ -230,6 +299,13 @@ impl Graph {
     #[inline]
     pub fn context(&self) -> &Arc<Context> {
         &self.owner.ctx
+    }
+
+    /// Whether this handle represents a CUDA-owned conditional body graph (cannot be instantiated
+    /// directly or contain event nodes).
+    #[inline]
+    pub fn is_conditional_body(&self) -> bool {
+        self.is_conditional_body
     }
 
     /// Queries the current raw `CUcontext` after binding `self.owner.ctx`.
@@ -246,102 +322,122 @@ impl Graph {
 
     /// Adds an empty synchronization node (`cuGraphAddEmptyNode`).
     pub fn add_empty_node(&self, deps: &[GraphNode]) -> Result<GraphNode, DriverError> {
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        // SAFETY: `self.raw` is a live graph; `dep_ptr` is valid for `dep_raws.len()` entries.
-        unsafe { sys::cuGraphAddEmptyNode(&mut node, self.raw, dep_ptr, dep_raws.len()) }
+        // SAFETY: `self.raw` is a live graph; `deps_ptr` is valid for `deps.len()` entries.
+        unsafe { sys::cuGraphAddEmptyNode(&mut node, self.raw, deps_ptr(deps), deps.len()) }
             .result()?;
         Ok(GraphNode { raw: node })
     }
 
     /// Adds a child graph node (`cuGraphAddChildGraphNode`), cloning `child`'s current topology.
+    ///
+    /// Rejects cross-context graphs, self-nesting (same root `GraphOwner`), conditional body
+    /// graphs, and graphs containing conditional nodes (per CUDA's child-graph constraints).
     pub fn add_child_graph_node(
         &self,
         deps: &[GraphNode],
         child: &Graph,
     ) -> Result<GraphNode, DriverError> {
-        if !same_context(&self.owner.ctx, &child.owner.ctx) {
+        if !same_context(&self.owner.ctx, &child.owner.ctx)
+            || Arc::ptr_eq(&self.owner, &child.owner)
+            || child.is_conditional_body
+            || child.owner.has_conditionals.load(Ordering::Acquire)
+        {
+            return Err(invalid_value());
+        }
+        // Acquire both graph locks in canonical pointer-address order to avoid deadlock.
+        let self_addr = Arc::as_ptr(&self.owner) as usize;
+        let child_addr = Arc::as_ptr(&child.owner) as usize;
+        let (_g1, _g2) = if self_addr < child_addr {
+            (self.owner.lock_graph(), child.owner.lock_graph())
+        } else {
+            (child.owner.lock_graph(), self.owner.lock_graph())
+        };
+        if child.owner.has_conditionals.load(Ordering::Acquire) {
             return Err(invalid_value());
         }
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        // SAFETY: both `self.raw` and `child.raw` are live graphs on the same context.
+        // SAFETY: both `self.raw` and `child.raw` are live graphs on the same context and locked.
         unsafe {
-            sys::cuGraphAddChildGraphNode(&mut node, self.raw, dep_ptr, dep_raws.len(), child.raw)
+            sys::cuGraphAddChildGraphNode(
+                &mut node,
+                self.raw,
+                deps_ptr(deps),
+                deps.len(),
+                child.raw,
+            )
         }
         .result()?;
+        for ev in child.owner.snapshot_events() {
+            self.owner.retain_event(&ev);
+        }
         Ok(GraphNode { raw: node })
     }
 
-    /// Adds an event-record node (`cuGraphAddEventRecordNode`).
+    /// Adds an event-record node (`cuGraphAddEventRecordNode`), retaining `event` for the
+    /// lifetime of this graph and any [`GraphExec`] instantiated from it.
+    ///
+    /// Rejects conditional body graphs (disallowed by CUDA) and events from a different context.
     pub fn add_event_record_node(
         &self,
         deps: &[GraphNode],
-        event: &Event,
+        event: &Arc<Event>,
     ) -> Result<GraphNode, DriverError> {
+        if self.is_conditional_body || !same_context(&self.owner.ctx, event.context()) {
+            return Err(invalid_value());
+        }
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        // SAFETY: `self.raw` is live and `event.cu_event()` is a valid event handle.
+        // SAFETY: `self.raw` is live and `event` is retained on `self.owner` before returning.
         unsafe {
             sys::cuGraphAddEventRecordNode(
                 &mut node,
                 self.raw,
-                dep_ptr,
-                dep_raws.len(),
+                deps_ptr(deps),
+                deps.len(),
                 event.cu_event(),
             )
         }
         .result()?;
+        self.owner.retain_event(event);
         Ok(GraphNode { raw: node })
     }
 
-    /// Adds an event-wait node (`cuGraphAddEventWaitNode`).
+    /// Adds an event-wait node (`cuGraphAddEventWaitNode`), retaining `event` for the lifetime of
+    /// this graph and any [`GraphExec`] instantiated from it.
+    ///
+    /// Rejects conditional body graphs (disallowed by CUDA).
     pub fn add_event_wait_node(
         &self,
         deps: &[GraphNode],
-        event: &Event,
+        event: &Arc<Event>,
     ) -> Result<GraphNode, DriverError> {
+        if self.is_conditional_body {
+            return Err(invalid_value());
+        }
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        // SAFETY: `self.raw` is live and `event.cu_event()` is a valid event handle.
+        // SAFETY: `self.raw` is live and `event` is retained on `self.owner` before returning.
         unsafe {
             sys::cuGraphAddEventWaitNode(
                 &mut node,
                 self.raw,
-                dep_ptr,
-                dep_raws.len(),
+                deps_ptr(deps),
+                deps.len(),
                 event.cu_event(),
             )
         }
         .result()?;
+        self.owner.retain_event(event);
         Ok(GraphNode { raw: node })
     }
 
-    /// Adds directed dependency edges `from[i] -> to[i]` (`cuGraphAddDependencies`).
+    /// Adds directed dependency edges `from[i] -> to[i]` (`cuGraphAddDependencies_v2`).
     pub fn add_dependencies(
         &self,
         from: &[GraphNode],
@@ -353,17 +449,16 @@ impl Graph {
         if from.is_empty() {
             return Ok(());
         }
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let from_raws: Vec<sys::CUgraphNode> = from.iter().map(|n| n.raw).collect();
-        let to_raws: Vec<sys::CUgraphNode> = to.iter().map(|n| n.raw).collect();
-        // SAFETY: `from_raws` and `to_raws` have equal non-zero length and belong to `self.raw`.
+        // SAFETY: `from` and `to` have equal non-zero length and `GraphNode` is repr(transparent).
         unsafe {
             sys::cuGraphAddDependencies_v2(
                 self.raw,
-                from_raws.as_ptr(),
-                to_raws.as_ptr(),
+                deps_ptr(from),
+                deps_ptr(to),
                 std::ptr::null(),
-                from_raws.len(),
+                from.len(),
             )
         }
         .result()
@@ -379,6 +474,7 @@ impl Graph {
         &self,
         default_value: Option<u32>,
     ) -> Result<ConditionalHandle, DriverError> {
+        let _guard = self.owner.lock_graph();
         let cu_ctx = self.current_cu_ctx()?;
         let (val, flags) = match default_value {
             Some(v) => (v, sys::CU_GRAPH_COND_ASSIGN_DEFAULT),
@@ -401,14 +497,9 @@ impl Graph {
         handle: ConditionalHandle,
         kind: ConditionalType,
     ) -> Result<ConditionalNode, DriverError> {
+        let _guard = self.owner.lock_graph();
         let cu_ctx = self.current_cu_ctx()?;
         let (cond_type, size) = kind.raw_and_size()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
 
         // SAFETY: zero-initialized `CUgraphNodeParams` satisfies all `reserved0/1/2 == 0` rules.
         let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
@@ -429,13 +520,15 @@ impl Graph {
             sys::cuGraphAddNode_v2(
                 &mut node,
                 self.raw,
-                dep_ptr,
+                deps_ptr(deps),
                 std::ptr::null(),
-                dep_raws.len(),
+                deps.len(),
                 &mut params,
             )
         }
         .result()?;
+
+        self.owner.has_conditionals.store(true, Ordering::Release);
 
         // SAFETY: `conditional` is the active union member and `phGraph_out` points to `size`
         // valid `CUgraph` handles owned by CUDA for the lifetime of the root `GraphOwner`.
@@ -450,6 +543,8 @@ impl Graph {
             .map(|&raw| Graph {
                 raw,
                 owner: self.owner.clone(),
+                is_conditional_body: true,
+                _not_sync: PhantomData,
             })
             .collect();
 
@@ -471,17 +566,12 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_KERNEL_NODE_PARAMS,
     ) -> Result<GraphNode, DriverError> {
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
         unsafe {
-            sys::cuGraphAddKernelNode_v2(&mut node, self.raw, dep_ptr, dep_raws.len(), params)
+            sys::cuGraphAddKernelNode_v2(&mut node, self.raw, deps_ptr(deps), deps.len(), params)
         }
         .result()?;
         Ok(GraphNode { raw: node })
@@ -498,21 +588,16 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_MEMCPY3D,
     ) -> Result<GraphNode, DriverError> {
+        let _guard = self.owner.lock_graph();
         let cu_ctx = self.current_cu_ctx()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
         unsafe {
             sys::cuGraphAddMemcpyNode(
                 &mut node,
                 self.raw,
-                dep_ptr,
-                dep_raws.len(),
+                deps_ptr(deps),
+                deps.len(),
                 params,
                 cu_ctx,
             )
@@ -532,21 +617,16 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_MEMSET_NODE_PARAMS,
     ) -> Result<GraphNode, DriverError> {
+        let _guard = self.owner.lock_graph();
         let cu_ctx = self.current_cu_ctx()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
         unsafe {
             sys::cuGraphAddMemsetNode(
                 &mut node,
                 self.raw,
-                dep_ptr,
-                dep_raws.len(),
+                deps_ptr(deps),
+                deps.len(),
                 params,
                 cu_ctx,
             )
@@ -558,82 +638,93 @@ impl Graph {
     /// Begins capturing stream operations directly into this graph (or conditional body graph) via
     /// `cuStreamBeginCaptureToGraph`.
     ///
-    /// Call [`CaptureGuard::end`] when done; dropping the guard without calling `end` still ends
-    /// capture via `teardown` so the stream is never left stuck in capture mode.
-    pub fn begin_capture_to_graph<'a>(
-        &self,
-        stream: &'a Stream,
+    /// Borrows `&mut self` for the lifetime of [`CaptureGuard`] so this graph cannot be dropped,
+    /// mutated, or instantiated while capture is active. `CaptureGuard` is `!Send` / `!Sync` so
+    /// `cuStreamEndCapture` always executes on the capturing thread. Rejects the legacy default
+    /// stream (`CU_STREAM_LEGACY`).
+    pub fn begin_capture_to_graph<'s, 'g>(
+        &'g mut self,
+        stream: &'s Stream,
         deps: &[GraphNode],
         mode: CaptureMode,
-    ) -> Result<CaptureGuard<'a>, DriverError> {
-        if !same_context(&self.owner.ctx, stream.context()) {
+    ) -> Result<CaptureGuard<'s, 'g>, DriverError> {
+        if !same_context(&self.owner.ctx, stream.context()) || stream.cu_stream().is_null() {
             return Err(invalid_value());
         }
+        let guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
-        let dep_raws: Vec<sys::CUgraphNode> = deps.iter().map(|d| d.raw).collect();
-        let dep_ptr = if dep_raws.is_empty() {
-            std::ptr::null()
-        } else {
-            dep_raws.as_ptr()
-        };
-        // SAFETY: `stream` and `self.raw` belong to the same bound context; `dep_ptr` is valid.
+        // SAFETY: `stream` is non-legacy and belongs to the same bound context as `self.raw`.
         unsafe {
             sys::cuStreamBeginCaptureToGraph(
                 stream.cu_stream(),
                 self.raw,
-                dep_ptr,
+                deps_ptr(deps),
                 std::ptr::null(),
-                dep_raws.len(),
+                deps.len(),
                 mode.raw(),
             )
         }
         .result()?;
+        drop(guard);
         Ok(CaptureGuard {
             stream,
-            ctx: self.owner.ctx.clone(),
+            graph: self,
             active: true,
+            _not_send_sync: PhantomData,
         })
     }
 
-    /// Instantiates this graph into an executable [`GraphExec`] (`cuGraphInstantiateWithFlags`).
+    /// Instantiates this root graph into an executable [`GraphExec`]
+    /// (`cuGraphInstantiateWithFlags`).
+    ///
+    /// Rejects CUDA-owned conditional body graphs (`is_conditional_body() == true`).
     pub fn instantiate(&self) -> Result<GraphExec, DriverError> {
+        if self.is_conditional_body {
+            return Err(invalid_value());
+        }
+        let _guard = self.owner.lock_graph();
         self.owner.ctx.bind_to_thread()?;
         let mut exec: sys::CUgraphExec = std::ptr::null_mut();
-        // SAFETY: `self.raw` is a live graph on the bound context.
+        // SAFETY: `self.raw` is a live root graph on the bound context.
         unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, self.raw, 0) }.result()?;
         Ok(GraphExec {
             raw: exec,
             ctx: self.owner.ctx.clone(),
+            _retained_events: self.owner.snapshot_events(),
+            _not_sync: PhantomData,
         })
     }
 }
 
-/// RAII guard for an active `cuStreamBeginCaptureToGraph` session.
-pub struct CaptureGuard<'a> {
-    stream: &'a Stream,
-    ctx: Arc<Context>,
+/// RAII guard for an active `cuStreamBeginCaptureToGraph` session (`!Send` and `!Sync`).
+pub struct CaptureGuard<'s, 'g> {
+    stream: &'s Stream,
+    graph: &'g mut Graph,
     active: bool,
+    _not_send_sync: PhantomData<*const ()>,
 }
 
-impl CaptureGuard<'_> {
+impl CaptureGuard<'_, '_> {
     /// Ends stream capture (`cuStreamEndCapture`), returning any driver error directly.
     pub fn end(mut self) -> Result<(), DriverError> {
         self.active = false;
-        self.ctx.bind_to_thread()?;
+        let _guard = self.graph.owner.lock_graph();
+        self.graph.owner.ctx.bind_to_thread()?;
         let mut out_graph: sys::CUgraph = std::ptr::null_mut();
-        // SAFETY: `self.stream` is actively capturing into a graph owned by the caller.
+        // SAFETY: `self.stream` is actively capturing into `self.graph` on this thread.
         unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut out_graph) }.result()
     }
 }
 
-impl Drop for CaptureGuard<'_> {
+impl Drop for CaptureGuard<'_, '_> {
     fn drop(&mut self) {
         if !self.active {
             return;
         }
         self.active = false;
+        let _guard = self.graph.owner.lock_graph();
         let raw_stream = self.stream.cu_stream();
-        teardown(&self.ctx, || {
+        teardown(&self.graph.owner.ctx, || {
             let mut out_graph: sys::CUgraph = std::ptr::null_mut();
             // SAFETY: ending an abandoned capture prevents the stream from staying poisoned.
             unsafe { sys::cuStreamEndCapture(raw_stream, &mut out_graph) }
@@ -642,15 +733,17 @@ impl Drop for CaptureGuard<'_> {
 }
 
 /// An instantiated, launchable CUDA graph (`CUgraphExec`).
+///
+/// `GraphExec` is `Send` and deliberately `!Sync` (`CUgraphExec` is not thread-safe in CUDA).
 pub struct GraphExec {
     raw: sys::CUgraphExec,
     ctx: Arc<Context>,
+    _retained_events: Vec<Arc<Event>>,
+    _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
-// SAFETY: `CUgraphExec` is an owned driver handle; mutable updates require `&mut self`.
+// SAFETY: `CUgraphExec` is an owned driver handle; `!Sync` prevents concurrent cross-thread use.
 unsafe impl Send for GraphExec {}
-// SAFETY: launching a `CUgraphExec` on a stream is externally ordered by the stream.
-unsafe impl Sync for GraphExec {}
 
 impl GraphExec {
     /// Raw `CUgraphExec` handle.
@@ -672,7 +765,8 @@ impl GraphExec {
             return Err(invalid_value());
         }
         self.ctx.bind_to_thread()?;
-        // SAFETY: `self.raw` and `stream` belong to the same bound context.
+        // SAFETY: `self.raw` and `stream` belong to the same bound context; `!Sync` ensures
+        // single-thread access.
         unsafe { sys::cuGraphUpload(self.raw, stream.cu_stream()) }.result()
     }
 
@@ -682,26 +776,33 @@ impl GraphExec {
             return Err(invalid_value());
         }
         self.ctx.bind_to_thread()?;
-        // SAFETY: `self.raw` and `stream` belong to the same bound context.
+        // SAFETY: `self.raw` and `stream` belong to the same bound context; `!Sync` ensures
+        // single-thread access.
         unsafe { sys::cuGraphLaunch(self.raw, stream.cu_stream()) }.result()
     }
 
-    /// Attempts an in-place update from `graph` (`cuGraphExecUpdate_v2`) without re-instantiating.
+    /// Attempts an in-place update from root `graph` (`cuGraphExecUpdate_v2`) without
+    /// re-instantiating.
     ///
-    /// Returns [`GraphUpdateStatus::Success`] if updated in place, or a typed reason why the
-    /// caller must call [`Graph::instantiate`] instead.
+    /// Returns `Ok(GraphUpdateStatus::Success)` if updated in place, `Ok(status)` when CUDA
+    /// reports `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` with a specific constraint reason, or
+    /// `Err(DriverError)` for any other driver error.
     pub fn update(&mut self, graph: &Graph) -> Result<GraphUpdateStatus, DriverError> {
-        if !same_context(&self.ctx, &graph.owner.ctx) {
+        if graph.is_conditional_body || !same_context(&self.ctx, &graph.owner.ctx) {
             return Err(invalid_value());
         }
+        let _guard = graph.owner.lock_graph();
         self.ctx.bind_to_thread()?;
         // SAFETY: zeroed output struct filled by `cuGraphExecUpdate_v2`.
         let mut info: sys::CUgraphExecUpdateResultInfo = unsafe { std::mem::zeroed() };
         // SAFETY: `self.raw` and `graph.raw` belong to the same bound context.
         let res = unsafe { sys::cuGraphExecUpdate_v2(self.raw, graph.raw, &mut info) }.result();
         match res {
-            Ok(()) => Ok(GraphUpdateStatus::from_raw(info.result)),
-            Err(_)
+            Ok(()) => {
+                self._retained_events = graph.owner.snapshot_events();
+                Ok(GraphUpdateStatus::from_raw(info.result))
+            }
+            Err(DriverError(sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE))
                 if info.result
                     != sys::CUgraphExecUpdateResult_enum_CU_GRAPH_EXEC_UPDATE_SUCCESS =>
             {
@@ -715,7 +816,7 @@ impl GraphExec {
 impl Drop for GraphExec {
     fn drop(&mut self) {
         let raw = self.raw;
-        // SAFETY: owned `CUgraphExec` destroyed on drop.
+        // SAFETY: owned `CUgraphExec` destroyed on drop before `_retained_events` drop.
         teardown(&self.ctx, || unsafe { sys::cuGraphExecDestroy(raw) });
     }
 }
@@ -740,6 +841,7 @@ mod tests {
         let stream = ctx.new_stream().expect("CUDA stream");
 
         let g = Graph::new(&ctx).expect("create graph");
+        assert!(!g.is_conditional_body());
         let start = g.add_empty_node(&[]).expect("empty node");
         let handle = g
             .create_conditional_handle(Some(1))
@@ -748,6 +850,8 @@ mod tests {
             .add_conditional_node(&[start], handle, ConditionalType::If)
             .expect("add IF conditional node");
         assert_eq!(cond.bodies.len(), 1);
+        assert!(cond.bodies[0].is_conditional_body());
+        assert!(cond.bodies[0].instantiate().is_err());
         let _body_node = cond.bodies[0].add_empty_node(&[]).expect("body empty node");
 
         let exec = g.instantiate().expect("instantiate conditional graph");

@@ -12,7 +12,7 @@
 use crate::invalid_value;
 use cuda_core::sys;
 use cuda_core::{Context, DriverError, IntoResult, Stream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Owns a `CUgreenCtx`; dropped after the `Context` and every stream built on it.
 struct GreenOwner {
@@ -58,6 +58,9 @@ pub struct GreenContext {
     ctx: Arc<Context>,
     green: Arc<GreenOwner>,
     sm_count: u32,
+    /// Serializes green-context bind / stream creation (a CUDA green context may be current to
+    /// only one thread at a time).
+    lock: Mutex<()>,
 }
 
 impl GreenContext {
@@ -82,13 +85,16 @@ impl GreenContext {
     /// reported by `cuCtxGetStreamPriorityRange`). Returns `CUDA_ERROR_INVALID_VALUE` if
     /// `priority` falls outside the device's supported priority range.
     pub fn stream_with_priority(&self, priority: i32) -> Result<Arc<Stream>, DriverError> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.ctx.bind_to_thread()?;
-        let mut least: i32 = 0;
-        let mut greatest: i32 = 0;
-        // SAFETY: valid out-pointers on the bound context.
-        unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) }.result()?;
-        if priority < greatest || priority > least {
-            return Err(invalid_value());
+        if priority != 0 {
+            let mut least: i32 = 0;
+            let mut greatest: i32 = 0;
+            // SAFETY: valid out-pointers on the bound context.
+            unsafe { sys::cuCtxGetStreamPriorityRange(&mut least, &mut greatest) }.result()?;
+            if priority < greatest || priority > least {
+                return Err(invalid_value());
+            }
         }
         let mut raw: sys::CUstream = std::ptr::null_mut();
         // SAFETY: valid out-pointer, green context, and validated stream priority.
@@ -192,6 +198,7 @@ pub fn split_sms(device: &Context, min_sms: u32) -> Result<Vec<GreenContext>, Dr
             ctx,
             green: owner,
             sm_count,
+            lock: Mutex::new(()),
         });
     }
     Ok(out)

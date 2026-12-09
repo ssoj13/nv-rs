@@ -7,7 +7,7 @@
 
 ## Callers & Dependencies
 - **Callers**: standalone desktop binary (`cargo run -p nv-demo --release`).
-- **Workspace crates**: `optix`, `nv-wgpu`, `nvrtc`, `nvml`, `cufft`, `nvjpeg`, `nvenc`, `cupti`, optional `ngx` (`default = ["ngx"]`).
+- **Workspace crates**: `nv-kit` (`features = ["wgpu"]`, optional `ngx`), `nv-loader` (`optix_sdk`), `optix`, `nv-wgpu`, `nvrtc`, `nvml`, `cuda-core-ext`, optional `ngx` (`default = ["ngx"]`).
 - **Public upstream / crates.io dependencies only**: `cuda-core`, `cuda-bindings` (`NVIDIA/cuda-rust`), `wgpu`, `winit`, `egui`, `egui-wgpu`, `egui-winit`, `egui_dock`, `egui-phosphor`, `glam`, `bytemuck`, `png`, `cc`. Zero private `ssoj13/*` git dependencies.
 
 ## Module Layout
@@ -17,14 +17,10 @@
 - `src/ui.rs`: `csg-studio`-aligned docked studio UI (`egui_dock` 3-column layout: `Telemetry`, `Viewport`, `Attributes`, `Render & Optics`), 5 [`UiTheme`] palettes (`Obsidian | Midnight | Slate | Catppuccin | Light`), unified SSOT typography scale (`FONT_BASE = 11.0`, `FONT_MONO = 10.5`, `FONT_SMALL = 9.5`, all `TextStyle`s `<= 11.0`), `egui-phosphor` Regular icons (100% zero Unicode icons), `Reset Layout`, Camera `NavMode`/`NavScheme`/`NavFeel` selectors, width-clamped property grids, and NVML/CUPTI telemetry + `min..max` sparklines.
 - `src/attr_editor/{mod.rs,widgets.rs}`: Vendored DCC Attribute Editor over [`DemoSettings`] with live search, `Modified only` & `Animated only` filters, collapsible groups, modified-from-default dot + 1-click/RMB reset, scrubby numeric labels (`Ctrl` = 0.1× fine nudge), R/G/B `Vec3` chips, live animated slider indicator, and per-row sinusoidal animation toggle (`WAVE_SINE`).
 - `src/demo_anim.rs`: Vendored sinusoidal [`DemoAnimator`] (`clamp(base + 0.10*(max-min)*amp*sin(2πt/period_s), min, max)`) covering all float and `Vec3` parameters in [`DemoSettings`] from one SSOT `anim_params!` table.
-- `src/viewport_toolbar.rs`: Vendored floating edge-dockable glass-pill `ViewportToolbar` (`Top`/`Bottom` snap, smooth collapse/expand, fixed-width stepper-combos for `AOV`/`Fractal`/`OMM`, LMB/RMB `AI Mode` cycler, compact `NavMode` (`Orbit`/`Fly`/`Space`), `NavScheme` (`Studio`/`Maya`), `NavFeel` (`Crisp`/`Smooth`/`Cine`) & Reset Camera (`F`) controls, `Play / Animation` popover with period/amp/armed-attribute list, `EV`, `Split A/B`, `Hot-Reload F5`, `PNG`/`nvJPEG`/`REC`).
-- `src/fft_bloom.rs`: Stream-bound `cufft` 2D `R2C`/`C2R` optical diffraction bloom pass.
-- `src/gpu_export.rs` & `src/mp4_muxer.rs`: GPU `nvenc` MP4 recording, `nvjpeg` JPEG stills, lossless PNG export, and disk PTX cache helpers.
-- `src/profiler.rs`: Stack-allocated `RingBuffer` frame histories, non-stalling 3-slot `GpuPassProfiler` (`cuEventQuery` for RT Cores / Tensor Cores / CUDA Compute), and NVML / CUPTI / NGX capability probing.
-- `src/optix_sdk.rs`: Single OptiX SDK discovery (`OPTIX_ROOT/include` or highest installed `%ProgramData%/NVIDIA Corporation/OptiX SDK*`), shared between `build.rs` and runtime NVRTC compilation.
-- `src/nvtx.rs` + `nvtx_shim.c`: Optional header-only NVTX3 profiling ranges (`cfg(has_nvtx3)` when `<nvtx3/nvToolsExt.h>` is present, inline Rust no-ops otherwise).
+- `src/viewport_toolbar.rs`: Vendored floating edge-dockable glass-pill `ViewportToolbar` (`Top`/`Bottom` snap, smooth collapse/expand, fixed-width stepper-combos for `AOV`/`Fractal`, 3-state `OMM` toggle `Off | HW OMM | Any-Hit` defaulting to `Off`, LMB/RMB `AI Mode` cycler, compact `NavMode` (`Orbit`/`Fly`/`Space`), `NavScheme` (`Studio`/`Maya`), `NavFeel` (`Crisp`/`Smooth`/`Cine`) & Reset Camera (`F`) controls, `Play / Animation` popover with period/amp/armed-attribute list, `EV`, `Split A/B`, `Hot-Reload F5`, `PNG`/`nvJPEG`/`REC`).
+- **Shared RTX utilities (`nv-kit` & `nv-loader::optix_sdk`)**: `fft_bloom`, `gpu_export`, `mp4_muxer`, `nvtx` (+ `nvtx_shim.c`), `profiler`, and `optix_sdk` are owned once in `crates/nv-kit` and `crates/nv-loader` (see [`../nv-kit/AGENTS.md`](../nv-kit/AGENTS.md)) and imported into `nv-demo` without local copies.
 - `shaders/raytracer.cu` & `shaders/tonemap.cu`: Classic RTX showcase OptiX 9 device kernels and CUDA ACES tonemap / DLSS-RR AOV pack kernels.
-- `build.rs`: Optional `nvcc` PTX precompile, `nvtx_shim.c` compilation, and Windows NGX DLSS DLL staging (`nvngx_dlss.dll` / `nvngx_dlssd.dll`) when present in `.sdk/ngx/` or `NGX_SDK_ROOT`.
+- `build.rs`: Optional `nvcc` PTX precompile using `nv_loader::optix_sdk::include_dir()` and Windows/Linux NGX DLSS runtime staging (`nvngx_dlss.dll` / `nvngx_dlssd.dll`) when present in `.sdk/ngx/` or `NGX_SDK_ROOT`.
 
 ## Invariants & Traps
 - **Strict 448-byte `LaunchParams` / `Params` C ABI**: `LaunchParams` (`src/renderer.rs`) and `Params` (`shaders/raytracer.cu`) are locked by compile-time Rust `size_of`/`offset_of` assertions and CUDA `static_assert(sizeof(Params) == 448)` (`classic_motion` at `64`, `width` at `72`, `jitter_x` at `120`, `cam_pos` at `128`, `prev_cam_pos` at `192`, `fractal_p0` at `256`, `sun_dir` at `352`, `env_params` at `416`). Keep both definitions synchronized when adding launch fields.

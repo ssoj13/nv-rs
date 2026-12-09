@@ -41,6 +41,10 @@ void nv_kit_nvtx_name_thread(const char* name) {
     uint32_t tid = (uint32_t)GetCurrentThreadId();
 #elif defined(__linux__)
     uint32_t tid = (uint32_t)syscall(SYS_gettid);
+#elif defined(__APPLE__)
+    uint64_t tid64 = 0;
+    (void)pthread_threadid_np(NULL, &tid64);
+    uint32_t tid = (uint32_t)tid64;
 #else
     uint32_t tid = (uint32_t)(uintptr_t)pthread_self();
 #endif

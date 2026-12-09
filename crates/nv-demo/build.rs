@@ -17,7 +17,9 @@ use std::process::Command;
 fn find_nvcc() -> Option<PathBuf> {
     let exe = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
     for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
-        if let Ok(root) = env::var(var) {
+        if let Ok(root) = env::var(var)
+            && !root.is_empty()
+        {
             let p = PathBuf::from(root).join("bin").join(exe);
             if p.is_file() {
                 return Some(p);
@@ -82,27 +84,31 @@ fn compile_ptx(
 
 fn stage_dlss_runtime(out_dir: &Path) {
     println!("cargo:rerun-if-env-changed=NGX_SDK_ROOT");
+    let local_sdk = Path::new("../../.sdk/ngx");
+    if local_sdk.is_dir() {
+        println!("cargo:rerun-if-changed={}", local_sdk.display());
+    }
     let ngx_root = env::var_os("NGX_SDK_ROOT")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            let p = Path::new("../../.sdk/ngx");
-            p.is_dir().then(|| p.to_path_buf())
-        });
+        .or_else(|| local_sdk.is_dir().then(|| local_sdk.to_path_buf()));
     let Some(ngx_root) = ngx_root else {
         return;
     };
     let Some(target_dir) = out_dir.ancestors().nth(3) else {
         return;
     };
-    if cfg!(windows) {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
         let rel_dir = ngx_root.join("lib/Windows_x86_64/rel");
         for dll in ["nvngx_dlss.dll", "nvngx_dlssd.dll"] {
             let src = rel_dir.join(dll);
             if src.is_file() {
+                println!("cargo:rerun-if-changed={}", src.display());
                 stage_if_changed(&src, &target_dir.join(dll));
             }
         }
-    } else if cfg!(target_os = "linux") {
+    } else if target_os == "linux" {
         let rel_dir = ngx_root.join("lib/Linux_x86_64/rel");
         if let Ok(entries) = std::fs::read_dir(&rel_dir) {
             for entry in entries.flatten() {
@@ -111,7 +117,9 @@ fn stage_dlss_runtime(out_dir: &Path) {
                 if name_str.starts_with("libnvidia-ngx-dlss.so")
                     || name_str.starts_with("libnvidia-ngx-dlssd.so")
                 {
-                    stage_if_changed(&entry.path(), &target_dir.join(&name));
+                    let src = entry.path();
+                    println!("cargo:rerun-if-changed={}", src.display());
+                    stage_if_changed(&src, &target_dir.join(&name));
                 }
             }
         }
@@ -146,6 +154,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPTIX_ROOT");
     println!("cargo:rerun-if-env-changed=ProgramData");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUDA_ROOT");
     println!("cargo:rerun-if-env-changed=NV_DEMO_STRICT_F32");
     let strict_f32 = env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1");
 

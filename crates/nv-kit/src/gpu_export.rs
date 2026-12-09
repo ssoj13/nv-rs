@@ -1,8 +1,9 @@
 //! GPU-accelerated image (JPEG) and video (MP4 H.264 SDR / HEVC PQ10 HDR10) export from CUDA buffers.
 //!
 //! **What.**
-//! - [`save_jpeg_from_rgba8`] — converts a device `RGBA8` image to interleaved `RGB8` via an
-//!   NVRTC CUDA kernel, encodes it on the GPU with `nvjpeg`, and writes the `.jpg` file to disk.
+//! - [`JpegExporter`] — caller-owned GPU JPEG exporter that converts pitched device images
+//!   (`RGBA8`, `BGRA8`, `scRGB F16`) to interleaved `RGB8` via an NVRTC CUDA kernel, encodes
+//!   with reusable `nvjpeg` state/params, and writes atomically to disk.
 //! - [`VideoRecorder`] — converts each rendered frame on the GPU (`RGBA8 -> NV12` BT.709 for
 //!   [`VideoProfile::SdrH264`], or linear HDR `float4 -> P010` BT.2020 SMPTE ST 2084 PQ for
 //!   [`VideoProfile::Hdr10Pq`]), encodes zero-copy with `nvenc`, and muxes into an
@@ -11,13 +12,16 @@
 //! **Error handling.** All functions return `Result<_, String>` with descriptive messages (for
 //! example when `nvjpeg` or `nvenc` is unavailable on the host system) and never panic.
 
-use std::ffi::{CString, c_void};
+use std::collections::HashSet;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cuda_bindings as cu;
-use cuda_core::{Context as CudaContext, DeviceBuffer, Stream};
+use cuda_core::{
+    Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
+};
 use nvenc::{
     BufferFormat, Codec, EncodeFlags, EncodeInput, EncodeOutcome, EncodeSession, OutputBitstream,
     Preset,
@@ -270,8 +274,8 @@ extern "C" __global__ void rgba8_to_rgb8(
     unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
-    unsigned int s = (y * src_pitch_px + x) * 4u;
-    unsigned int d = (y * w + x) * 3u;
+    size_t s = (static_cast<size_t>(y) * src_pitch_px + x) * 4u;
+    size_t d = (static_cast<size_t>(y) * w + x) * 3u;
     unsigned int r_ch = (swap_rb != 0u) ? 2u : 0u;
     unsigned int b_ch = (swap_rb != 0u) ? 0u : 2u;
     rgb[d + 0u] = rgba[s + r_ch];
@@ -308,7 +312,7 @@ extern "C" __global__ void scrgb_f16_to_rgb8(
     unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h) return;
     ushort4 px = scrgb[static_cast<size_t>(y) * src_pitch_px + x];
-    unsigned int d = (y * w + x) * 3u;
+    size_t d = (static_cast<size_t>(y) * w + x) * 3u;
     rgb[d + 0u] = scrgb_to_srgb_u8(f16_to_f32(px.x));
     rgb[d + 1u] = scrgb_to_srgb_u8(f16_to_f32(px.y));
     rgb[d + 2u] = scrgb_to_srgb_u8(f16_to_f32(px.z));
@@ -317,7 +321,7 @@ extern "C" __global__ void scrgb_f16_to_rgb8(
 
 const RGBA8_TO_NV12_CU: &str = r#"
 __device__ __forceinline__ unsigned char clamp_u8(float v) {
-    if (v < 0.0f) return 0u;
+    if (!(v >= 0.0f)) return 0u;
     if (v > 255.0f) return 255u;
     return static_cast<unsigned char>(v + 0.5f);
 }
@@ -338,20 +342,20 @@ extern "C" __global__ void rgba8_to_nv12(
     unsigned int r_ch = (swap_rb != 0u) ? 2u : 0u;
     unsigned int b_ch = (swap_rb != 0u) ? 0u : 2u;
 
-    unsigned int s = (y * src_pitch_px + x) * 4u;
+    size_t s = (static_cast<size_t>(y) * src_pitch_px + x) * 4u;
     float r = static_cast<float>(rgba[s + r_ch]);
     float g = static_cast<float>(rgba[s + 1u]);
     float b = static_cast<float>(rgba[s + b_ch]);
 
     // BT.709 limited-range luma (Y in [16, 235]).
     float y_val = 16.0f + (0.182586f * r + 0.614231f * g + 0.062007f * b);
-    nv12[y * nv12_pitch + x] = clamp_u8(y_val);
+    nv12[static_cast<size_t>(y) * nv12_pitch + x] = clamp_u8(y_val);
 
     // Subsampled 4:2:0 chroma (2x2 box filter) on even coordinates.
     if ((x & 1u) == 0u && (y & 1u) == 0u) {
-        unsigned int s01 = (y * src_pitch_px + (x + 1u)) * 4u;
-        unsigned int s10 = ((y + 1u) * src_pitch_px + x) * 4u;
-        unsigned int s11 = ((y + 1u) * src_pitch_px + (x + 1u)) * 4u;
+        size_t s01 = (static_cast<size_t>(y) * src_pitch_px + (x + 1u)) * 4u;
+        size_t s10 = (static_cast<size_t>(y + 1u) * src_pitch_px + x) * 4u;
+        size_t s11 = (static_cast<size_t>(y + 1u) * src_pitch_px + (x + 1u)) * 4u;
 
         float r_avg = 0.25f * (r + static_cast<float>(rgba[s01 + r_ch])
             + static_cast<float>(rgba[s10 + r_ch]) + static_cast<float>(rgba[s11 + r_ch]));
@@ -444,7 +448,7 @@ __device__ __forceinline__ float f16_to_f32(unsigned short h) {
 }
 
 __device__ __forceinline__ unsigned short pack_p010(float v10) {
-    float c = v10 < 0.0f ? 0.0f : (v10 > 1023.0f ? 1023.0f : v10);
+    float c = !(v10 >= 0.0f) ? 0.0f : (v10 > 1023.0f ? 1023.0f : v10);
     unsigned int q = static_cast<unsigned int>(c + 0.5f);
     return static_cast<unsigned short>((q & 1023u) << 6u);
 }
@@ -557,8 +561,8 @@ extern "C" __global__ void linear_f32_to_p010_pq(
 }
 "#;
 
-/// Returns an isolated per-user cache directory `<cache_root>/nv-demo/<subdir>`.
-pub fn nv_demo_cache_dir(subdir: &str) -> PathBuf {
+/// Returns an isolated per-user cache directory `<cache_root>/<app_name>/<subdir>`.
+pub fn app_cache_dir(app_name: &str, subdir: &str) -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -573,7 +577,7 @@ pub fn nv_demo_cache_dir(subdir: &str) -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".cache"))
         })
         .unwrap_or_else(std::env::temp_dir);
-    base.join("nv-demo").join(subdir)
+    base.join(app_name).join(subdir)
 }
 
 /// Computes a deterministic 128-bit content hash for PTX disk cache keys.
@@ -611,11 +615,14 @@ pub fn ptx_cache_key_128(
     (h0, h1)
 }
 
-/// 128-bit content digest of every regular file under `dir` (relative path and bytes, in sorted
-/// path order), used to key the PTX cache on the header set that is actually included (an
-/// in-place SDK update changes it, a changed path string alone would not).
+/// 128-bit content digest of every regular file under `dir` (following symlinks with cycle
+/// detection, in sorted path order), used to key the PTX cache on the header set that is actually
+/// included (an in-place SDK update changes it, a changed path string alone would not).
 pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
     let mut files = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let canonical_root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    visited_dirs.insert(canonical_root);
     let mut pending = vec![dir.to_path_buf()];
     while let Some(d) = pending.pop() {
         let entries =
@@ -623,12 +630,14 @@ pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("read_dir {}: {e}", d.display()))?;
             let path = entry.path();
-            let kind = entry
-                .file_type()
-                .map_err(|e| format!("file_type {}: {e}", path.display()))?;
-            if kind.is_dir() {
-                pending.push(path);
-            } else if kind.is_file() {
+            let meta =
+                std::fs::metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if visited_dirs.insert(canon) {
+                    pending.push(path);
+                }
+            } else if meta.is_file() {
                 files.push(path);
             }
         }
@@ -652,19 +661,25 @@ pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
     Ok(out)
 }
 
-/// Queries the installed CUDA driver version once for PTX cache key invalidation across driver upgrades.
+/// Queries the installed CUDA driver version for PTX cache key invalidation across driver upgrades.
+///
+/// Caches the first positive version once CUDA is initialized rather than permanently latching `0`
+/// if called before driver load.
 fn cached_cuda_driver_version() -> i32 {
-    static DRIVER_VER: OnceLock<i32> = OnceLock::new();
-    *DRIVER_VER.get_or_init(|| {
-        let mut ver: i32 = 0;
-        // SAFETY: `ver` is a valid writable `i32`; `cuDriverGetVersion` is thread-safe.
-        let rc = unsafe { cu::cuDriverGetVersion(&mut ver) };
-        if rc == cu::cudaError_enum_CUDA_SUCCESS {
-            ver
-        } else {
-            0
-        }
-    })
+    static DRIVER_VER: AtomicI32 = AtomicI32::new(0);
+    let cached = DRIVER_VER.load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
+    }
+    let mut ver: i32 = 0;
+    // SAFETY: `ver` is a valid writable `i32`; `cuDriverGetVersion` is thread-safe.
+    let rc = unsafe { cu::cuDriverGetVersion(&mut ver) };
+    if rc == cu::cudaError_enum_CUDA_SUCCESS && ver > 0 {
+        DRIVER_VER.store(ver, Ordering::Relaxed);
+        ver
+    } else {
+        0
+    }
 }
 
 /// Location and NVRTC options of one content-addressed PTX cache entry.
@@ -715,7 +730,7 @@ fn ptx_cache_entry(
         .collect();
     static PTX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = PTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = nv_demo_cache_dir("ptx_cache_v1");
+    let dir = app_cache_dir("nv-kit", "ptx_cache_v1");
     let path = dir.join(format!("{safe_stem}_{h0:016x}{h1:016x}.ptx"));
     let tmp_path = dir.join(format!(
         "{safe_stem}_{h0:016x}{h1:016x}.tmp.{}.{seq}",
@@ -741,10 +756,10 @@ fn read_cached_ptx(entry: &PtxCacheEntry) -> Option<Vec<u8>> {
     Some(cached)
 }
 
-/// Maximum cumulative size of cached `.ptx` files retained under `ptx_cache_v1` (`256 MiB`).
-const PTX_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum cumulative size of cached `.ptx` files retained under `ptx_cache_v1` (`512 MiB`).
+const PTX_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of cached `.ptx` files retained under `ptx_cache_v1`.
-const PTX_CACHE_MAX_FILES: usize = 128;
+const PTX_CACHE_MAX_FILES: usize = 256;
 
 /// Enforces `max_bytes` and `max_files` caps on `.ptx` files inside `dir` via oldest-mtime LRU
 /// eviction, skipping `keep_path` and treating all filesystem errors as non-fatal.
@@ -814,18 +829,32 @@ fn compile_and_store_ptx(
         ptx.push(0);
     }
 
-    if std::fs::create_dir_all(&entry.dir).is_ok() && std::fs::write(&entry.tmp_path, &ptx).is_ok() {
-        match std::fs::rename(&entry.tmp_path, &entry.path) {
-            Ok(()) => prune_ptx_cache_dir(
-                &entry.dir,
-                &entry.path,
-                PTX_CACHE_MAX_BYTES,
-                PTX_CACHE_MAX_FILES,
-            ),
+    if std::fs::create_dir_all(&entry.dir).is_ok() {
+        match std::fs::write(&entry.tmp_path, &ptx) {
+            Ok(()) => match std::fs::rename(&entry.tmp_path, &entry.path) {
+                Ok(()) => prune_ptx_cache_dir(
+                    &entry.dir,
+                    &entry.path,
+                    PTX_CACHE_MAX_BYTES,
+                    PTX_CACHE_MAX_FILES,
+                ),
+                Err(_) => {
+                    if let Err(rm_err) = std::fs::remove_file(&entry.tmp_path)
+                        && rm_err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!(
+                            "nv-kit: failed to clean temp PTX cache '{}': {rm_err}",
+                            entry.tmp_path.display()
+                        );
+                    }
+                }
+            },
             Err(_) => {
-                if let Err(rm_err) = std::fs::remove_file(&entry.tmp_path) {
+                if let Err(rm_err) = std::fs::remove_file(&entry.tmp_path)
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
                     eprintln!(
-                        "nv-demo: failed to clean temp PTX cache '{}': {rm_err}",
+                        "nv-kit: failed to clean partial temp PTX cache '{}': {rm_err}",
                         entry.tmp_path.display()
                     );
                 }
@@ -835,12 +864,13 @@ fn compile_and_store_ptx(
     Ok(ptx)
 }
 
-/// Compiles CUDA C++ source via NVRTC with a content-addressed on-disk PTX cache (see
-/// [`ptx_cache_entry`] for the key). Returns a NUL-terminated PTX byte buffer ready for
-/// `cuModuleLoadData` or `optix::Module`.
+/// Compiles CUDA C++ source via NVRTC with a content-addressed on-disk PTX cache (keyed on
+/// `unit_name`, `arch`, CUDA driver version, NVRTC version, options, source, and
+/// `extra_hash_blobs`). Returns a NUL-terminated PTX byte buffer ready for `cuModuleLoadData` or
+/// `optix::Module`.
 ///
 /// Prefer [`load_ptx_cached`] when the caller loads the PTX itself: it evicts a cached image the
-/// driver rejects instead of failing on every start. Only the NVRTC build (no embedded PTX) uses it.
+/// driver rejects instead of failing on every start.
 pub fn compile_ptx_cached(
     src: &str,
     unit_name: &str,
@@ -848,7 +878,10 @@ pub fn compile_ptx_cached(
     include_dirs: &[String],
     extra_hash_blobs: &[&[u8]],
 ) -> Result<Vec<u8>, String> {
-    let math_mode = if std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1") {
+    static STRICT_F32: OnceLock<bool> = OnceLock::new();
+    let strict = *STRICT_F32
+        .get_or_init(|| std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1"));
+    let math_mode = if strict {
         nvrtc::MathMode::StrictF32
     } else {
         nvrtc::MathMode::Fast
@@ -887,7 +920,7 @@ pub struct PtxCompileSpec<'a> {
     pub math_mode: nvrtc::MathMode,
 }
 
-/// Like [`load_ptx_cached_with_math`] using [`nvrtc::MathMode::Fast`] and no virtual headers.
+/// Like [`load_ptx_cached_with_headers`] using [`nvrtc::MathMode::Fast`] and no virtual headers.
 pub fn load_ptx_cached<T>(
     src: &str,
     unit_name: &str,
@@ -910,11 +943,11 @@ pub fn load_ptx_cached<T>(
     )
 }
 
-/// Like `compile_ptx_cached`, then hands the PTX to `load` under `spec.math_mode` with virtual
-/// in-memory `(include_name, header_source)` pairs supplied directly to NVRTC (avoiding
-/// build-machine absolute include paths while automatically hashing every header into the PTX
-/// cache key). When a *cached* image fails to load, the entry is deleted, the source is
-/// recompiled, and loaded once more.
+/// Compiles or loads cached PTX under `spec.math_mode` with virtual in-memory
+/// `(include_name, header_source)` pairs supplied directly to NVRTC (avoiding build-machine
+/// absolute include paths while automatically hashing every header into the PTX cache key), then
+/// hands the PTX to `load`. When a *cached* image fails to load, the entry is deleted, the source
+/// is recompiled, and loaded once more.
 pub fn load_ptx_cached_with_headers<T>(
     spec: &PtxCompileSpec<'_>,
     mut load: impl FnMut(&[u8]) -> Result<T, String>,
@@ -939,7 +972,7 @@ pub fn load_ptx_cached_with_headers<T>(
             Ok(loaded) => return Ok(loaded),
             Err(load_err) => {
                 eprintln!(
-                    "nv-demo: cached PTX '{}' failed to load ({load_err}); recompiling",
+                    "nv-kit: cached PTX '{}' failed to load ({load_err}); recompiling",
                     entry.path.display()
                 );
                 if let Err(rm_err) = std::fs::remove_file(&entry.path)
@@ -981,16 +1014,11 @@ pub fn load_ptx_cached_with_math<T>(
     )
 }
 
-/// RAII wrapper for a CUDA driver module and single entry-point function compiled via NVRTC.
+/// RAII wrapper for a `cuda_core::Module` and single kernel [`Function`] compiled via NVRTC.
 struct CudaKernel {
-    module: cu::CUmodule,
-    func: cu::CUfunction,
-    cuda: Arc<CudaContext>,
+    _module: Arc<Module>,
+    func: Function,
 }
-
-// SAFETY: `CUmodule` and `CUfunction` are owned by `self.cuda` and safe to move across threads
-// provided `self.cuda.bind_to_thread()` is called before launching or unloading.
-unsafe impl Send for CudaKernel {}
 
 impl CudaKernel {
     fn compile(
@@ -999,95 +1027,18 @@ impl CudaKernel {
         unit_name: &str,
         fn_name: &str,
     ) -> Result<Self, String> {
-        cuda.bind_to_thread()
-            .map_err(|e| format!("CUDA bind failed: {e}"))?;
-
         let module = load_ptx_cached(src, unit_name, "compute_75", &[], &[], |ptx| {
-            let mut module: cu::CUmodule = std::ptr::null_mut();
-            // SAFETY: `ptx` is a NUL-terminated PTX image and `cuda` is bound to the current thread.
-            let load_res = unsafe { cu::cuModuleLoadData(&mut module, ptx.as_ptr().cast()) };
-            if load_res != cu::cudaError_enum_CUDA_SUCCESS || module.is_null() {
-                return Err(format!(
-                    "cuModuleLoadData failed for {unit_name}: {load_res:?}"
-                ));
-            }
-            Ok(module)
+            cuda.load_module_from_image(ptx)
+                .map_err(|e| format!("cuModuleLoadData failed for {unit_name}: {e}"))
         })?;
-
-        let c_fn_name = CString::new(fn_name)
-            .map_err(|e| format!("invalid kernel function name {fn_name}: {e}"))?;
-        let mut func: cu::CUfunction = std::ptr::null_mut();
-        // SAFETY: `module` was just loaded on the bound context and `c_fn_name` is NUL-terminated.
-        let fn_res = unsafe { cu::cuModuleGetFunction(&mut func, module, c_fn_name.as_ptr()) };
-        if fn_res != cu::cudaError_enum_CUDA_SUCCESS {
-            // SAFETY: `module` was loaded above and is not yet owned by `Self`.
-            let unload_res = unsafe { cu::cuModuleUnload(module) };
-            if unload_res != cu::cudaError_enum_CUDA_SUCCESS {
-                eprintln!("nv-demo: cuModuleUnload failed on error path: {unload_res:?}");
-            }
-            return Err(format!("cuModuleGetFunction({fn_name}) failed: {fn_res:?}"));
-        }
-
+        let func = module
+            .load_function(fn_name)
+            .map_err(|e| format!("load_function({fn_name}) failed: {e}"))?;
         Ok(Self {
-            module,
+            _module: module,
             func,
-            cuda: cuda.clone(),
         })
     }
-}
-
-impl Drop for CudaKernel {
-    fn drop(&mut self) {
-        if !self.module.is_null() && self.cuda.bind_to_thread().is_ok() {
-            // SAFETY: `self.module` was loaded via `cuModuleLoadData` on `self.cuda`.
-            let rc = unsafe { cu::cuModuleUnload(self.module) };
-            if rc != cu::cudaError_enum_CUDA_SUCCESS {
-                eprintln!("nv-demo: CudaKernel cuModuleUnload failed: {rc:?}");
-            }
-            self.module = std::ptr::null_mut();
-        }
-    }
-}
-
-/// Persistent per-context nvJPEG handle, compiled RGB8 conversion kernels, and reusable staging.
-struct CachedJpegPipeline {
-    ctx_ptr: usize,
-    ctx_weak: Weak<CudaContext>,
-    handle: Arc<NvjpegHandle>,
-    alloc_stream: Arc<Stream>,
-    rgba8_kernel: Option<CudaKernel>,
-    scrgb_kernel: Option<CudaKernel>,
-    rgb_buf: Option<DeviceBuffer<u8>>,
-    rgb_cap_bytes: usize,
-    bitstream: Vec<u8>,
-}
-
-static JPEG_CACHE: OnceLock<Mutex<Option<CachedJpegPipeline>>> = OnceLock::new();
-
-/// Converts a tightly packed CUDA `RGBA8` device buffer (`w x h`) to JPEG using `nvjpeg`.
-///
-/// `rgba_dev_ptr` must point to a valid CUDA device allocation of at least `w * h * 4` bytes on
-/// `cuda`. `quality` must be in `1..=100`.
-pub fn save_jpeg_from_rgba8(
-    cuda: &Arc<CudaContext>,
-    stream: &Stream,
-    rgba_dev_ptr: u64,
-    w: u32,
-    h: u32,
-    path: &Path,
-    quality: u8,
-) -> Result<(), String> {
-    save_jpeg_from_pitched(
-        cuda,
-        stream,
-        rgba_dev_ptr,
-        w,
-        h,
-        w,
-        SourcePixelFormat::Rgba8,
-        path,
-        quality,
-    )
 }
 
 /// RAII guard synchronizing a borrowed CUDA [`Stream`] on error/unwind once async GPU work
@@ -1114,241 +1065,274 @@ impl Drop for StreamRefSyncOnError<'_> {
         if self.armed
             && let Err(err) = self.stream.synchronize()
         {
-            eprintln!("csg-render-optix: gpu_export stream synchronize on error failed: {err}");
+            eprintln!("nv-kit: gpu_export stream synchronize on error failed: {err}");
         }
     }
 }
 
-/// Converts a pitched CUDA device buffer (`src_pitch_px >= w`) in [`SourcePixelFormat`] to JPEG
-/// using `nvjpeg` and writes it to `path`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit CUDA context, stream, pitched source descriptor, format, output path, and quality"
-)]
-pub fn save_jpeg_from_pitched(
-    cuda: &Arc<CudaContext>,
-    stream: &Stream,
-    src_dev_ptr: u64,
-    w: u32,
-    h: u32,
-    src_pitch_px: u32,
-    fmt: SourcePixelFormat,
-    path: &Path,
-    quality: u8,
-) -> Result<(), String> {
-    if src_dev_ptr == 0 {
-        return Err("src_dev_ptr is null".to_string());
-    }
-    if w == 0 || h == 0 {
-        return Err("image dimensions must be non-zero".to_string());
-    }
-    if src_pitch_px < w {
-        return Err(format!("JPEG source pitch ({src_pitch_px}) < width ({w})"));
-    }
-    if !(1..=100).contains(&quality) {
-        return Err(format!("JPEG quality {quality} must be in 1..=100"));
-    }
+/// Caller-owned GPU JPEG exporter reusing one `nvjpeg` handle, encoder state/params, color
+/// conversion kernels, staging buffer, and bitstream scratch with zero global singletons.
+pub struct JpegExporter {
+    cuda: Arc<CudaContext>,
+    // Drop order: `state` and `params` reference `handle` (held via `Arc`) and drop before `rgb_buf`.
+    state: EncoderState,
+    params: EncoderParams,
+    _handle: Arc<NvjpegHandle>,
+    last_quality: u8,
+    rgba8_kernel: Option<CudaKernel>,
+    scrgb_kernel: Option<CudaKernel>,
+    rgb_buf: Option<DeviceBuffer<u8>>,
+    rgb_cap_bytes: usize,
+    bitstream: Vec<u8>,
+}
 
-    cuda.bind_to_thread()
-        .map_err(|e| format!("CUDA bind failed: {e}"))?;
-
-    let rgb_bytes = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| "RGB8 buffer size overflow".to_string())?;
-
-    let cache_mutex = JPEG_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache_mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let ctx_ptr = cuda.cu_ctx() as usize;
-    let ctx_matches = guard
-        .as_ref()
-        .is_some_and(|c| c.ctx_ptr == ctx_ptr && c.ctx_weak.upgrade().is_some());
-    if !ctx_matches {
-        // Drop any stale pipeline from a destroyed context before creating a new handle.
-        *guard = None;
+impl JpegExporter {
+    /// Initializes a reusable GPU JPEG encoder bound to `cuda`, configuring 4:2:0 subsampling on
+    /// `stream`.
+    pub fn new(cuda: &Arc<CudaContext>, stream: &Stream) -> Result<Self, String> {
+        if !cuda_core_ext::same_context(stream.context(), cuda) {
+            return Err("JpegExporter stream belongs to a different CUDA context".to_string());
+        }
+        cuda.bind_to_thread()
+            .map_err(|e| format!("CUDA bind failed: {e}"))?;
         let handle = NvjpegHandle::new(cuda).map_err(|e| format!("nvJPEG init failed: {e}"))?;
-        let alloc_stream = cuda
-            .new_stream()
-            .map_err(|e| format!("CUDA stream creation failed: {e}"))?;
-        *guard = Some(CachedJpegPipeline {
-            ctx_ptr,
-            ctx_weak: Arc::downgrade(cuda),
-            handle,
-            alloc_stream,
+        let mut params = EncoderParams::new(&handle, stream)
+            .map_err(|e| format!("nvJPEG encoder params failed: {e}"))?;
+        params
+            .set_sampling_factors(ChromaSubsampling::Yuv420, stream)
+            .map_err(|e| format!("nvJPEG set_sampling_factors failed: {e}"))?;
+        let state = EncoderState::new(&handle, stream)
+            .map_err(|e| format!("nvJPEG encoder state failed: {e}"))?;
+        Ok(Self {
+            cuda: cuda.clone(),
+            state,
+            params,
+            _handle: handle,
+            last_quality: 0,
             rgba8_kernel: None,
             scrgb_kernel: None,
             rgb_buf: None,
             rgb_cap_bytes: 0,
             bitstream: Vec::new(),
-        });
-    }
-    let cached = guard
-        .as_mut()
-        .ok_or_else(|| "JPEG cache initialization failed".to_string())?;
-
-    if rgb_bytes > cached.rgb_cap_bytes || cached.rgb_buf.is_none() {
-        let alloc_bytes = rgb_bytes.max(4096);
-        if cached.rgb_buf.is_some() {
-            stream
-                .synchronize()
-                .map_err(|e| format!("CUDA stream sync before RGB8 resize failed: {e}"))?;
-        }
-        let new_buf = DeviceBuffer::<u8>::zeroed(&cached.alloc_stream, alloc_bytes)
-            .map_err(|e| format!("CUDA RGB8 allocation failed: {e}"))?;
-        // Declared after `new_buf` so any panic/error drains `alloc_stream` before `new_buf` drops.
-        let mut alloc_guard = StreamRefSyncOnError::new(&cached.alloc_stream);
-        let sync_res = cached.alloc_stream.synchronize();
-        alloc_guard.disarm();
-        drop(alloc_guard);
-        sync_res.map_err(|e| format!("CUDA alloc stream sync failed: {e}"))?;
-        cached.rgb_buf = Some(new_buf);
-        cached.rgb_cap_bytes = alloc_bytes;
+        })
     }
 
-    let (kernel_func, mut swap_rb) = match fmt {
-        SourcePixelFormat::Rgba8 => {
-            if cached.rgba8_kernel.is_none() {
-                cached.rgba8_kernel = Some(CudaKernel::compile(
-                    cuda,
-                    RGBA8_TO_RGB8_CU,
-                    "rgba8_to_rgb8.cu",
-                    "rgba8_to_rgb8",
-                )?);
-            }
-            (
-                cached
-                    .rgba8_kernel
-                    .as_ref()
-                    .ok_or_else(|| "rgba8_to_rgb8 kernel missing".to_string())?
-                    .func,
-                0u32,
+    /// Converts a tightly packed CUDA `RGBA8` device buffer (`w x h`) to JPEG using `nvjpeg` and
+    /// writes it atomically to `path`.
+    ///
+    /// # Safety
+    /// `rgba_dev_ptr` must be a valid CUDA device allocation on `self`'s CUDA context spanning at
+    /// least `w * h * 4` bytes and remain live until this call returns.
+    pub unsafe fn save_jpeg_from_rgba8(
+        &mut self,
+        stream: &Stream,
+        rgba_dev_ptr: u64,
+        w: u32,
+        h: u32,
+        path: &Path,
+        quality: u8,
+    ) -> Result<(), String> {
+        // SAFETY: forwarded directly from caller's contract with `src_pitch_px == w` and `Rgba8`.
+        unsafe {
+            self.save_jpeg_from_pitched(
+                stream,
+                rgba_dev_ptr,
+                w,
+                h,
+                w,
+                SourcePixelFormat::Rgba8,
+                path,
+                quality,
             )
         }
-        SourcePixelFormat::Bgra8 => {
-            if cached.rgba8_kernel.is_none() {
-                cached.rgba8_kernel = Some(CudaKernel::compile(
-                    cuda,
-                    RGBA8_TO_RGB8_CU,
-                    "rgba8_to_rgb8.cu",
-                    "rgba8_to_rgb8",
-                )?);
-            }
-            (
-                cached
-                    .rgba8_kernel
-                    .as_ref()
-                    .ok_or_else(|| "rgba8_to_rgb8 kernel missing".to_string())?
-                    .func,
-                1u32,
-            )
+    }
+
+    /// Converts a pitched CUDA device buffer (`src_pitch_px >= w`) in [`SourcePixelFormat`] to JPEG
+    /// using `nvjpeg` and writes it atomically to `path`.
+    ///
+    /// # Safety
+    /// `src_dev_ptr` must be a valid device allocation on `self`'s CUDA context aligned to the
+    /// pixel type of `fmt` (8 B for `ScrgbF16`), spanning at least
+    /// `src_pitch_px * h * fmt.bytes_per_pixel()` bytes, and remain live until this call returns.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit stream, pitched source descriptor, format, output path, and quality"
+    )]
+    pub unsafe fn save_jpeg_from_pitched(
+        &mut self,
+        stream: &Stream,
+        src_dev_ptr: u64,
+        w: u32,
+        h: u32,
+        src_pitch_px: u32,
+        fmt: SourcePixelFormat,
+        path: &Path,
+        quality: u8,
+    ) -> Result<(), String> {
+        if src_dev_ptr == 0 {
+            return Err("src_dev_ptr is null".to_string());
         }
-        SourcePixelFormat::ScrgbF16 => {
-            if cached.scrgb_kernel.is_none() {
-                cached.scrgb_kernel = Some(CudaKernel::compile(
-                    cuda,
-                    SCRGB_F16_TO_RGB8_CU,
-                    "scrgb_f16_to_rgb8.cu",
-                    "scrgb_f16_to_rgb8",
-                )?);
-            }
-            (
-                cached
-                    .scrgb_kernel
-                    .as_ref()
-                    .ok_or_else(|| "scrgb_f16_to_rgb8 kernel missing".to_string())?
-                    .func,
-                0u32,
-            )
+        if w == 0 || h == 0 {
+            return Err("image dimensions must be non-zero".to_string());
         }
-        SourcePixelFormat::LinearRgbaF32 => {
+        if src_pitch_px < w {
+            return Err(format!("JPEG source pitch ({src_pitch_px}) < width ({w})"));
+        }
+        if !(1..=100).contains(&quality) {
+            return Err(format!("JPEG quality {quality} must be in 1..=100"));
+        }
+        if matches!(fmt, SourcePixelFormat::LinearRgbaF32) {
             return Err("nvJPEG does not accept raw LinearRgbaF32 directly".to_string());
         }
-    };
+        if !cuda_core_ext::same_context(stream.context(), &self.cuda) {
+            return Err("JPEG export stream belongs to a different CUDA context".to_string());
+        }
 
-    let rgb_buf = cached
-        .rgb_buf
-        .as_ref()
-        .ok_or_else(|| "CUDA RGB8 staging buffer missing".to_string())?;
-    let mut src_ptr = src_dev_ptr;
-    let mut dst_ptr = rgb_buf.cu_deviceptr();
-    let mut width = w;
-    let mut height = h;
-    let mut pitch_px = src_pitch_px;
-    let mut args: [*mut c_void; 6] = [
-        (&raw mut src_ptr).cast(),
-        (&raw mut dst_ptr).cast(),
-        (&raw mut width).cast(),
-        (&raw mut height).cast(),
-        (&raw mut pitch_px).cast(),
-        (&raw mut swap_rb).cast(),
-    ];
-    let gx = w.div_ceil(16);
-    let gy = h.div_ceil(16);
-    let handle = &cached.handle;
-    let mut params = EncoderParams::new(handle, stream)
-        .map_err(|e| format!("nvJPEG encoder params failed: {e}"))?;
-    params
-        .set_quality(quality, stream)
-        .map_err(|e| format!("nvJPEG set_quality failed: {e}"))?;
-    params
-        .set_sampling_factors(ChromaSubsampling::Yuv420, stream)
-        .map_err(|e| format!("nvJPEG set_sampling_factors failed: {e}"))?;
+        self.cuda
+            .bind_to_thread()
+            .map_err(|e| format!("CUDA bind failed: {e}"))?;
 
-    let mut state = EncoderState::new(handle, stream)
-        .map_err(|e| format!("nvJPEG encoder state failed: {e}"))?;
-    let pitch = (w as usize)
-        .checked_mul(3)
-        .ok_or_else(|| "RGB8 pitch overflow".to_string())?;
-    let planes = ImagePlanes::interleaved(rgb_buf, w, h, 3, pitch)
-        .map_err(|e| format!("nvJPEG ImagePlanes failed: {e}"))?;
+        let rgb_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "RGB8 buffer size overflow".to_string())?;
+        let pitch = (w as usize)
+            .checked_mul(3)
+            .ok_or_else(|| "RGB8 pitch overflow".to_string())?;
 
-    // Declared AFTER `params`, `state`, and `planes` so on any kernel or nvJPEG failure
-    // `stream.synchronize()` runs BEFORE `state`/`params` drop and before caller-owned
-    // `src_dev_ptr` can be freed or overwritten (`BH7-RS-23`).
-    let mut stream_guard = StreamRefSyncOnError::new(stream);
-    // SAFETY: Both `rgba8_to_rgb8` and `scrgb_f16_to_rgb8` take
-    // `(const ptr*, u8*, u32 w, u32 h, u32 src_pitch_px, u32 swap_rb)` with valid device pointers
-    // of at least `src_pitch_px * h * bpp` and `w * h * 3` bytes respectively; `rgb_buf` lives past
-    // `stream.synchronize()`.
-    let launch_res = unsafe {
-        cu::cuLaunchKernel(
-            kernel_func,
-            gx,
-            gy,
-            1,
-            16,
-            16,
-            1,
-            0,
-            stream.cu_stream(),
-            args.as_mut_ptr(),
-            std::ptr::null_mut(),
-        )
-    };
-    if launch_res != cu::cudaError_enum_CUDA_SUCCESS {
-        return Err(format!("RGB8 conversion cuLaunchKernel failed: {launch_res:?}"));
+        if rgb_bytes > self.rgb_cap_bytes || self.rgb_buf.is_none() {
+            let alloc_bytes = rgb_bytes.max(4096);
+            if self.rgb_buf.is_some() {
+                stream
+                    .synchronize()
+                    .map_err(|e| format!("CUDA stream sync before RGB8 resize failed: {e}"))?;
+            }
+            // `DeviceBuffer::zeroed` already synchronizes `stream` before returning.
+            let new_buf = DeviceBuffer::<u8>::zeroed(stream, alloc_bytes)
+                .map_err(|e| format!("CUDA RGB8 allocation failed: {e}"))?;
+            self.rgb_buf = Some(new_buf);
+            self.rgb_cap_bytes = alloc_bytes;
+        }
+
+        let swap_rb: u32 = match fmt {
+            SourcePixelFormat::Rgba8 => {
+                if self.rgba8_kernel.is_none() {
+                    self.rgba8_kernel = Some(CudaKernel::compile(
+                        &self.cuda,
+                        RGBA8_TO_RGB8_CU,
+                        "rgba8_to_rgb8.cu",
+                        "rgba8_to_rgb8",
+                    )?);
+                }
+                0
+            }
+            SourcePixelFormat::Bgra8 => {
+                if self.rgba8_kernel.is_none() {
+                    self.rgba8_kernel = Some(CudaKernel::compile(
+                        &self.cuda,
+                        RGBA8_TO_RGB8_CU,
+                        "rgba8_to_rgb8.cu",
+                        "rgba8_to_rgb8",
+                    )?);
+                }
+                1
+            }
+            SourcePixelFormat::ScrgbF16 => {
+                if self.scrgb_kernel.is_none() {
+                    self.scrgb_kernel = Some(CudaKernel::compile(
+                        &self.cuda,
+                        SCRGB_F16_TO_RGB8_CU,
+                        "scrgb_f16_to_rgb8.cu",
+                        "scrgb_f16_to_rgb8",
+                    )?);
+                }
+                0
+            }
+            SourcePixelFormat::LinearRgbaF32 => unreachable!("rejected at entry"),
+        };
+
+        if self.last_quality != quality {
+            self.params
+                .set_quality(quality, stream)
+                .map_err(|e| format!("nvJPEG set_quality failed: {e}"))?;
+            self.last_quality = quality;
+        }
+
+        let kernel_func = match fmt {
+            SourcePixelFormat::Rgba8 | SourcePixelFormat::Bgra8 => &self
+                .rgba8_kernel
+                .as_ref()
+                .ok_or_else(|| "rgba8_to_rgb8 kernel missing".to_string())?
+                .func,
+            SourcePixelFormat::ScrgbF16 => &self
+                .scrgb_kernel
+                .as_ref()
+                .ok_or_else(|| "scrgb_f16_to_rgb8 kernel missing".to_string())?
+                .func,
+            SourcePixelFormat::LinearRgbaF32 => unreachable!("rejected at entry"),
+        };
+        let rgb_buf = self
+            .rgb_buf
+            .as_ref()
+            .ok_or_else(|| "CUDA RGB8 staging buffer missing".to_string())?;
+        let planes = ImagePlanes::interleaved(rgb_buf, w, h, 3, pitch)
+            .map_err(|e| format!("nvJPEG ImagePlanes failed: {e}"))?;
+
+        let mut src_ptr = src_dev_ptr;
+        let mut dst_ptr = rgb_buf.cu_deviceptr();
+        let mut width = w;
+        let mut height = h;
+        let mut pitch_px = src_pitch_px;
+        let mut swap_arg = swap_rb;
+        let mut args: [*mut c_void; 6] = [
+            (&raw mut src_ptr).cast(),
+            (&raw mut dst_ptr).cast(),
+            (&raw mut width).cast(),
+            (&raw mut height).cast(),
+            (&raw mut pitch_px).cast(),
+            (&raw mut swap_arg).cast(),
+        ];
+        let gx = w.div_ceil(16);
+        let gy = h.div_ceil(16);
+
+        // Synchronize `stream` on any error/unwind once GPU work referencing caller-owned
+        // `src_dev_ptr` and `self.rgb_buf` has been enqueued (`BH7-RS-23`).
+        let mut stream_guard = StreamRefSyncOnError::new(stream);
+        // SAFETY: Both `rgba8_to_rgb8` and `scrgb_f16_to_rgb8` take
+        // `(const ptr*, u8*, u32 w, u32 h, u32 src_pitch_px, u32 swap_rb)`. Caller guarantees
+        // `src_dev_ptr` validity/alignment/extent; `rgb_buf` spans `>= w * h * 3` bytes and lives
+        // past `stream.synchronize()`.
+        unsafe {
+            launch_kernel_on_stream(
+                kernel_func,
+                (gx, gy, 1),
+                (16, 16, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .map_err(|e| format!("RGB8 conversion launch failed: {e}"))?;
+
+        self.state
+            .encode_image(&self.params, &planes, InputFormat::Rgbi, w, h, stream)
+            .map_err(|e| format!("nvJPEG encode_image failed: {e}"))?;
+
+        self.bitstream.clear();
+        self.state
+            .retrieve_bitstream_into(&mut self.bitstream, stream)
+            .map_err(|e| format!("nvJPEG retrieve_bitstream failed: {e}"))?;
+
+        let sync_res = stream.synchronize();
+        stream_guard.disarm();
+        drop(stream_guard);
+        sync_res.map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
+
+        // Same-directory temp file + flush + sync + rename (creates the parent directory): a crash
+        // never leaves a truncated `.jpg`.
+        write_bytes_atomic(path, &self.bitstream, "jpg.tmp")
+            .map_err(|e| format!("failed to write JPEG '{}': {e}", path.display()))
     }
-
-    state
-        .encode_image(&params, &planes, InputFormat::Rgbi, w, h, stream)
-        .map_err(|e| format!("nvJPEG encode_image failed: {e}"))?;
-
-    cached.bitstream.clear();
-    state
-        .retrieve_bitstream_into(&mut cached.bitstream, stream)
-        .map_err(|e| format!("nvJPEG retrieve_bitstream failed: {e}"))?;
-
-    let sync_res = stream.synchronize();
-    stream_guard.disarm();
-    drop(stream_guard);
-    sync_res.map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
-
-    // Same-directory temp file + flush + sync + rename (creates the parent directory): a crash
-    // never leaves a truncated `.jpg`.
-    write_bytes_atomic(path, &cached.bitstream, "jpg.tmp")
-        .map_err(|e| format!("failed to write JPEG '{}': {e}", path.display()))
 }
 
 /// Writes `bytes` to `path` atomically via a same-directory temp file, `flush`, `sync_all`, and
@@ -1358,15 +1342,25 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<()
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
+        return Err(format!(
+            "output path '{}' ends with a directory separator",
+            path.display()
+        ));
+    }
+    if tmp_ext.is_empty() {
+        return Err("atomic write temporary extension must be non-empty".to_string());
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("output path '{}' has no file name", path.display()))?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {} failed: {e}", parent.display()))?;
     }
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("output path '{}' has no file name", path.display()))?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = std::ffi::OsString::from(".");
     tmp_name.push(name);
@@ -1510,7 +1504,7 @@ impl VideoRecorder {
             }
             (VideoProfile::Hdr10Pq, SourcePixelFormat::Rgba8 | SourcePixelFormat::Bgra8) => {
                 return Err(
-                    "PQ10 HDR10 recording requires an HDR scRGB FP16 source (switch View to HDR or Video to SDR/Auto)"
+                    "PQ10 HDR10 recording requires an HDR ScrgbF16 or LinearRgbaF32 source"
                         .to_string(),
                 );
             }
@@ -1567,11 +1561,9 @@ impl VideoRecorder {
         let stream = cuda
             .new_stream()
             .map_err(|e| format!("CUDA stream creation failed: {e}"))?;
+        // `DeviceBuffer::zeroed` already synchronizes `stream` before returning.
         let yuv_buf = DeviceBuffer::<u8>::zeroed(&stream, yuv_bytes)
             .map_err(|e| format!("CUDA YUV allocation failed: {e}"))?;
-        stream
-            .synchronize()
-            .map_err(|e| format!("CUDA stream sync failed: {e}"))?;
 
         // SAFETY: `yuv_buf` is allocated on `cuda` with `yuv_pitch_bytes * h * 3 / 2` bytes and is
         // declared after `yuv_res` in `VideoRecorder` so it outlives `yuv_res`.
@@ -1613,7 +1605,13 @@ impl VideoRecorder {
     ///
     /// Expects `src_pitch_px * height * bpp` device bytes matching the [`SourcePixelFormat`] passed
     /// to [`Self::start_with_format`].
-    pub fn push_frame(
+    ///
+    /// # Safety
+    /// `src_dev_ptr` must be a valid CUDA device allocation on `self`'s CUDA context aligned to
+    /// the pixel type of the configured [`SourcePixelFormat`] (8 B for `ScrgbF16`, 16 B for
+    /// `LinearRgbaF32`), spanning at least `src_pitch_px * height * bpp` bytes, and remain live
+    /// until this call returns.
+    pub unsafe fn push_frame(
         &mut self,
         src_dev_ptr: u64,
         src_pitch_px: u32,
@@ -1626,6 +1624,11 @@ impl VideoRecorder {
             return Err(format!(
                 "video source pitch ({src_pitch_px}) < width ({})",
                 self.width
+            ));
+        }
+        if !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return Err(format!(
+                "video frame duration {duration_secs} must be finite and positive"
             ));
         }
 
@@ -1653,26 +1656,20 @@ impl VideoRecorder {
         ];
         // SAFETY: All four conversion kernels (`rgba8_to_nv12`, `scrgb_f16_to_nv12`,
         // `scrgb_f16_to_p010_pq`, `linear_f32_to_p010_pq`) share the exact 7-argument ABI
-        // `(const ptr*, dst ptr*, u32 w, u32 h, u32 src_pitch_px, u32 dst_pitch_elems, u32 swap_rb)`
-        // with valid device buffers; `self.stream.synchronize()` completes before NVENC maps `yuv_buf`.
-        let launch_res = unsafe {
-            cu::cuLaunchKernel(
-                self.kernel.func,
-                gx,
-                gy,
-                1,
-                16,
-                16,
-                1,
+        // `(const ptr*, dst ptr*, u32 w, u32 h, u32 src_pitch_px, u32 dst_pitch_elems, u32 swap_rb)`.
+        // Caller guarantees `src_dev_ptr` validity/alignment/extent; `self.stream.synchronize()`
+        // completes before NVENC maps `yuv_buf`.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.kernel.func,
+                (gx, gy, 1),
+                (16, 16, 1),
                 0,
-                self.stream.cu_stream(),
-                args.as_mut_ptr(),
-                std::ptr::null_mut(),
+                &self.stream,
+                &mut args,
             )
-        };
-        if launch_res != cu::cudaError_enum_CUDA_SUCCESS {
-            return Err(format!("YUV conversion cuLaunchKernel failed: {launch_res:?}"));
         }
+        .map_err(|e| format!("YUV conversion launch failed: {e}"))?;
 
         self.stream
             .synchronize()
@@ -1830,7 +1827,7 @@ mod tests {
             base,
             ptx_cache_key_128("test.cu", "compute_75", 12080, "void f(){}", &[b"hdr_v2"])
         );
-        assert!(nv_demo_cache_dir("ptx_cache_v1").ends_with("ptx_cache_v1"));
+        assert!(app_cache_dir("nv-kit", "ptx_cache_v1").ends_with("ptx_cache_v1"));
     }
 
     #[test]
@@ -1947,6 +1944,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read first"), b"first-pass");
         write_bytes_atomic(&path, b"second-pass", "tmp").expect("replace atomic write");
         assert_eq!(std::fs::read(&path).expect("read second"), b"second-pass");
+        assert!(write_bytes_atomic(Path::new("nested/dir/"), b"x", "tmp").is_err());
+        assert!(write_bytes_atomic(&path, b"x", "").is_err());
         std::fs::remove_dir_all(&dir).expect("cleanup atomic test dir");
     }
 

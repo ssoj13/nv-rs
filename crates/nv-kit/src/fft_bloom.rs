@@ -14,7 +14,7 @@
 //! `Off`, `OptiX`, `DLSS SR`, and post-upscale `DLSS RR`, and zero per-frame host or device heap
 //! allocations after initial sizing.
 //!
-//! **Used by** `csg-render-optix` (`renderer.rs`) and `csg-studio` (post-DLSS-RR HDR bloom).
+//! **Used by** `nv-demo`, `csg-render-optix`, and `csg-studio`.
 
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
@@ -34,6 +34,13 @@ static __forceinline__ __device__ float sanitize_radiance(float v) {
         return 0.0f;
     }
     return fminf(fmaxf(v, 0.0f), 65504.0f);
+}
+
+static __forceinline__ __device__ float sanitize_f16_composite(float v) {
+    if (isnan(v) || v <= 0.0f) {
+        return 0.0f;
+    }
+    return fminf(v, 65504.0f);
 }
 
 static __forceinline__ __device__ float f16_to_f32(unsigned short h) {
@@ -60,10 +67,15 @@ static __forceinline__ __device__ void accum_bright_tap(
     float& acc_b
 ) {
     float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
-    float soft = lum - safe_thresh + knee;
-    soft = fminf(fmaxf(soft, 0.0f), 2.0f * knee);
-    soft = (soft * soft) * inv_4knee;
-    float contrib = fmaxf(soft, lum - safe_thresh);
+    float contrib;
+    if (knee > 0.0f) {
+        float soft = lum - safe_thresh + knee;
+        soft = fminf(fmaxf(soft, 0.0f), 2.0f * knee);
+        soft = (soft * soft) * inv_4knee;
+        contrib = fmaxf(soft, lum - safe_thresh);
+    } else {
+        contrib = fmaxf(lum - safe_thresh, 0.0f);
+    }
     if (contrib > 0.0f && lum > 1e-6f) {
         float scale = contrib / lum;
         acc_r += cr * scale;
@@ -97,8 +109,8 @@ extern "C" __global__ void bright_pass_extract(
         float safe_thresh = (((__float_as_uint(threshold) & 0x7F800000u) == 0x7F800000u) || !isfinite(threshold))
             ? 1.0f
             : fmaxf(threshold, 0.0f);
-        float knee = fmaxf(safe_thresh * 0.25f, 1e-4f);
-        float inv_4knee = 0.25f / knee;
+        float knee = (safe_thresh > 0.0f) ? fmaxf(safe_thresh * 0.25f, 1e-4f) : 0.0f;
+        float inv_4knee = (knee > 0.0f) ? (0.25f / knee) : 0.0f;
 
         // 2x2 box downsample with per-tap NaN/+Inf guard and soft-knee bright-pass extraction.
         float acc_r = 0.0f;
@@ -167,8 +179,8 @@ extern "C" __global__ void bright_pass_extract_f16(
         float safe_thresh = (((__float_as_uint(threshold) & 0x7F800000u) == 0x7F800000u) || !isfinite(threshold))
             ? 1.0f
             : fmaxf(threshold, 0.0f);
-        float knee = fmaxf(safe_thresh * 0.25f, 1e-4f);
-        float inv_4knee = 0.25f / knee;
+        float knee = (safe_thresh > 0.0f) ? fmaxf(safe_thresh * 0.25f, 1e-4f) : 0.0f;
+        float inv_4knee = (knee > 0.0f) ? (0.25f / knee) : 0.0f;
 
         // 2x2 box downsample over packed RGBA16F linear HDR pixels with soft-knee bright-pass.
         float acc_r = 0.0f;
@@ -415,15 +427,16 @@ extern "C" __global__ void composite_bloom_f16(
 
     size_t dst_idx = (size_t)y * (size_t)w + (size_t)x;
     ushort4 dst = color[dst_idx];
-    float r = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.x)) + br * intensity);
-    float g = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.y)) + bg * intensity);
-    float b = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.z)) + bb * intensity);
+    float r = sanitize_f16_composite(sanitize_radiance(f16_to_f32(dst.x)) + br * intensity);
+    float g = sanitize_f16_composite(sanitize_radiance(f16_to_f32(dst.y)) + bg * intensity);
+    float b = sanitize_f16_composite(sanitize_radiance(f16_to_f32(dst.z)) + bb * intensity);
     color[dst_idx] = make_ushort4(f32_to_f16(r), f32_to_f16(g), f32_to_f16(b), dst.w);
 }
 "#;
 
-/// Returns the smallest even 7-smooth integer (`2^a * 3^b * 5^c * 7^d`, `a >= 1`) `>= n.max(2)`.
-pub(crate) fn next_7_smooth_even(n: u32) -> u32 {
+/// Returns the smallest even 7-smooth integer (`2^a * 3^b * 5^c * 7^d`, `a >= 1`) `>= n.max(2)`,
+/// or `None` if it exceeds `u32::MAX`.
+pub(crate) fn checked_next_7_smooth_even(n: u32) -> Option<u32> {
     let target = u64::from(n.max(2));
     let mut best = u64::MAX;
     let mut p2 = 2u64;
@@ -454,19 +467,27 @@ pub(crate) fn next_7_smooth_even(n: u32) -> u32 {
         }
         p2 = p2.saturating_mul(2);
     }
-    u32::try_from(best).unwrap_or(u32::MAX - 1)
+    u32::try_from(best).ok()
 }
 
 /// Computes half-resolution working dimensions `(bw, bh)` and zero-wrap 7-smooth FFT dimensions
 /// `(fft_w, fft_h)` covering an input image of size `(w, h)`.
-pub(crate) fn compute_bloom_dims(w: u32, h: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn compute_bloom_dims(w: u32, h: u32) -> Result<(u32, u32, u32, u32), String> {
     let bw = w.div_ceil(2).max(1);
     let bh = h.div_ceil(2).max(1);
     let min_dim = bw.min(bh);
     let pad = ((min_dim as f32 * 0.25).ceil() as u32).max(32);
-    let fft_w = next_7_smooth_even(bw.saturating_add(pad).max(64));
-    let fft_h = next_7_smooth_even(bh.saturating_add(pad).max(64));
-    (bw, bh, fft_w, fft_h)
+    let target_w = bw
+        .checked_add(pad)
+        .ok_or_else(|| format!("bloom FFT width overflow for w={w}"))?;
+    let target_h = bh
+        .checked_add(pad)
+        .ok_or_else(|| format!("bloom FFT height overflow for h={h}"))?;
+    let fft_w = checked_next_7_smooth_even(target_w.max(64))
+        .ok_or_else(|| format!("bloom FFT width exceeds u32::MAX for w={w}"))?;
+    let fft_h = checked_next_7_smooth_even(target_h.max(64))
+        .ok_or_else(|| format!("bloom FFT height exceeds u32::MAX for h={h}"))?;
+    Ok((bw, bh, fft_w, fft_h))
 }
 
 /// Returns `true` when bloom execution should be skipped (invalid dimensions, null pointer, or
@@ -585,18 +606,20 @@ impl FftBloomPass {
         fft_w: u32,
         fft_h: u32,
     ) -> Result<&mut BloomState, String> {
-        let needs_rebuild = match &self.state {
-            Some(s) => s.fft_w != fft_w || s.fft_h != fft_h,
-            None => true,
-        };
+        let stream_changed = !cuda_core_ext::same_stream(stream, self.scratch.stream());
+        let needs_rebuild = stream_changed
+            || match &self.state {
+                Some(s) => s.fft_w != fft_w || s.fft_h != fft_h,
+                None => true,
+            };
 
         if needs_rebuild {
             if self.state.is_some() {
-                // Drain any in-flight cuFFT / bloom kernels on `stream` before dropping old plans
-                // and device buffers (`BH7-RS-23`).
-                stream
-                    .synchronize()
-                    .map_err(|e| format!("FFT bloom stream synchronize before resize failed: {e}"))?;
+                // Drain any in-flight cuFFT / bloom kernels on the *previous* stream bound to
+                // `self.scratch` before dropping old plans and stream-ordered device buffers.
+                self.scratch.stream().synchronize().map_err(|e| {
+                    format!("FFT bloom previous-stream synchronize before resize failed: {e}")
+                })?;
             }
             // Drop old plans and buffers before allocating new ones so peak VRAM stays bounded.
             self.state = None;
@@ -701,11 +724,16 @@ impl FftBloomPass {
     /// Enqueues the half-resolution 2D FFT diffraction bloom pass in-place on `color_ptr`
     /// (`float4` RGBA32F, `w * h`) strictly asynchronously on `stream` (zero mid-frame host
     /// synchronization; hardware timing is recorded by [`crate::profiler::GpuPassProfiler`]).
+    ///
+    /// # Safety
+    /// `color_ptr` must be a valid, 16-byte-aligned device allocation on `self`'s CUDA context
+    /// spanning at least `w * h * 16` bytes (`float4`), and must remain live and free of
+    /// unsynchronized concurrent access until all work enqueued on `stream` completes.
     #[expect(
         clippy::too_many_arguments,
         reason = "public API signature matches renderer pass parameters"
     )]
-    pub fn apply(
+    pub unsafe fn apply(
         &mut self,
         stream: &Arc<Stream>,
         color_ptr: u64,
@@ -721,11 +749,16 @@ impl FftBloomPass {
     /// Enqueues the half-resolution 2D FFT diffraction bloom pass in-place on `rgba16f_ptr`
     /// (packed `ushort4` RGBA16F linear HDR, `w * h`), sharing the exact same `cuFFT` plans and
     /// procedural N-blade aperture PSF spectrum as [`Self::apply`].
+    ///
+    /// # Safety
+    /// `rgba16f_ptr` must be a valid, 8-byte-aligned device allocation on `self`'s CUDA context
+    /// spanning at least `w * h * 8` bytes (`ushort4`), and must remain live and free of
+    /// unsynchronized concurrent access until all work enqueued on `stream` completes.
     #[expect(
         clippy::too_many_arguments,
         reason = "public API signature matches apply and renderer pass parameters"
     )]
-    pub fn apply_f16(
+    pub unsafe fn apply_f16(
         &mut self,
         stream: &Arc<Stream>,
         rgba16f_ptr: u64,
@@ -756,8 +789,14 @@ impl FftBloomPass {
         if should_skip_bloom(w, h, color_ptr, intensity) {
             return Ok(());
         }
+        if !cuda_core_ext::same_context(stream.context(), &self.cuda) {
+            return Err("FftBloomPass stream belongs to a different CUDA context".to_owned());
+        }
+        self.cuda
+            .bind_to_thread()
+            .map_err(|e| format!("FftBloomPass bind_to_thread failed: {e}"))?;
         let threshold = sanitize_threshold(threshold);
-        let (bw, bh, fft_w, fft_h) = compute_bloom_dims(w, h);
+        let (bw, bh, fft_w, fft_h) = compute_bloom_dims(w, h)?;
 
         self.ensure_size(stream, fft_w, fft_h)?;
         let state = self
@@ -962,6 +1001,17 @@ impl FftBloomPass {
     }
 }
 
+impl Drop for FftBloomPass {
+    fn drop(&mut self) {
+        if self.state.is_some() {
+            let s = self.scratch.stream();
+            if let Err(err) = s.synchronize() {
+                s.context().record_err(Err::<(), _>(err));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,23 +1035,30 @@ mod tests {
             2160, 2190, 3840,
         ];
         for &n in &samples {
-            let s = next_7_smooth_even(n);
-            assert!(s >= n.max(2), "next_7_smooth_even({n}) = {s} < target");
-            assert!(s.is_multiple_of(2), "next_7_smooth_even({n}) = {s} must be even");
-            assert!(is_7_smooth(s), "next_7_smooth_even({n}) = {s} is not 7-smooth");
+            let s = checked_next_7_smooth_even(n).expect("sample must fit in u32");
+            assert!(s >= n.max(2), "checked_next_7_smooth_even({n}) = {s} < target");
+            assert!(
+                s.is_multiple_of(2),
+                "checked_next_7_smooth_even({n}) = {s} must be even"
+            );
+            assert!(
+                is_7_smooth(s),
+                "checked_next_7_smooth_even({n}) = {s} is not 7-smooth"
+            );
             // Verify minimality: no even 7-smooth number exists strictly between n.max(2) and s.
             for cand in (n.max(2)..s).filter(|c| c.is_multiple_of(2)) {
                 assert!(
                     !is_7_smooth(cand),
-                    "next_7_smooth_even({n}) = {s} skipped smaller even 7-smooth {cand}"
+                    "checked_next_7_smooth_even({n}) = {s} skipped smaller even 7-smooth {cand}"
                 );
             }
         }
+        assert_eq!(checked_next_7_smooth_even(u32::MAX), None);
     }
 
     #[test]
     fn compute_bloom_dims_half_res_padding_and_vram_savings() {
-        let (bw_1080, bh_1080, fw_1080, fh_1080) = compute_bloom_dims(1920, 1080);
+        let (bw_1080, bh_1080, fw_1080, fh_1080) = compute_bloom_dims(1920, 1080).unwrap();
         assert_eq!((bw_1080, bh_1080), (960, 540));
         assert!(is_7_smooth(fw_1080) && is_7_smooth(fh_1080));
         assert!(fw_1080 - bw_1080 >= 135, "1080p x wrap padding too small");
@@ -1011,7 +1068,7 @@ mod tests {
             "1080p half-res 7-smooth must use >4x fewer FFT elements than 2048^2"
         );
 
-        let (bw_4k, bh_4k, fw_4k, fh_4k) = compute_bloom_dims(3840, 2160);
+        let (bw_4k, bh_4k, fw_4k, fh_4k) = compute_bloom_dims(3840, 2160).unwrap();
         assert_eq!((bw_4k, bh_4k), (1920, 1080));
         assert!(is_7_smooth(fw_4k) && is_7_smooth(fh_4k));
         assert!(fw_4k - bw_4k >= 270, "4K x wrap padding too small");
@@ -1022,7 +1079,7 @@ mod tests {
         );
 
         // Odd dimensions round up cleanly without dropping border pixels.
-        let (bw_odd, bh_odd, fw_odd, fh_odd) = compute_bloom_dims(127, 65);
+        let (bw_odd, bh_odd, fw_odd, fh_odd) = compute_bloom_dims(127, 65).unwrap();
         assert_eq!((bw_odd, bh_odd), (64, 33));
         assert!(fw_odd >= bw_odd + 32 && fh_odd >= bh_odd + 32);
     }
@@ -1081,9 +1138,10 @@ mod tests {
             .arch("compute_75")
             .std("c++17")
             .math_mode(nvrtc::MathMode::Fast);
-        let ptx_text = prog
-            .compile(&opts)
+        prog.compile(&opts)
             .expect("FFT_BLOOM_CU must compile cleanly via NVRTC with empty include dirs");
+        let ptx = prog.ptx().expect("retrieve compiled fft_bloom.cu PTX");
+        let ptx_text = String::from_utf8_lossy(&ptx);
         for entry in [
             "bright_pass_extract",
             "bright_pass_extract_f16",

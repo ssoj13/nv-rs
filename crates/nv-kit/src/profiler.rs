@@ -16,14 +16,14 @@
 //!   Windows or missing runtimes, and polls NVML + CUPTI telemetry.
 //!
 //! **Why.** Eliminates blocking mid-frame stream syncs while surfacing exact hardware GPU pass
-//! timings across RTX RT Cores, Tensor Cores, and CUDA Compute SMs in the `nv-demo` UI.
-//! **Used by** `nv-demo` (`main.rs`, `renderer.rs`, `ui.rs`).
+//! timings across RTX RT Cores, Tensor Cores, and CUDA Compute SMs.
+//! **Used by** `nv-demo`, `csg-render-optix`, and `csg-studio`.
 
 use std::cell::Cell;
 use std::sync::Arc;
 
 use cuda_bindings as cu;
-use cuda_core::{Context as CudaContext, Stream};
+use cuda_core::{Context as CudaContext, IntoResult as _, Stream};
 use cupti::{ActivityKind, ActivityProfiler, ActivityRecord};
 #[cfg(feature = "ngx")]
 use ngx::NgxVulkan;
@@ -63,6 +63,19 @@ fn sanitize_ms(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
+const STAGE_START: u8 = 1 << 0;
+const STAGE_ACCEL_END: u8 = 1 << 1;
+const STAGE_RT_END: u8 = 1 << 2;
+const STAGE_DENOISE_END: u8 = 1 << 3;
+const STAGE_BLOOM_END: u8 = 1 << 4;
+const STAGE_FRAME_END: u8 = 1 << 5;
+const ALL_STAGES_MASK: u8 = STAGE_START
+    | STAGE_ACCEL_END
+    | STAGE_RT_END
+    | STAGE_DENOISE_END
+    | STAGE_BLOOM_END
+    | STAGE_FRAME_END;
+
 /// Six hardware CUDA timing events capturing all stage boundaries for one in-flight frame.
 struct FrameEventSlot {
     start: cu::CUevent,
@@ -72,14 +85,16 @@ struct FrameEventSlot {
     bloom_end: cu::CUevent,
     frame_end: cu::CUevent,
     pending: bool,
-    /// First failed `cuEventRecord` of the frame in flight; its timings are not reported.
-    record_failed: Cell<Option<cu::CUresult>>,
+    /// Bitmask of `STAGE_*` events successfully recorded in the active frame.
+    recorded_mask: Cell<u8>,
+    /// First failed `bind_to_thread` / `cuEventRecord` of the frame in flight; its timings are not reported.
+    record_failed: Cell<Option<(&'static str, cu::CUresult)>>,
 }
 
 impl FrameEventSlot {
     /// Creates all six events on the bound context; on failure the events created so far are
     /// destroyed before the error is returned.
-    fn new() -> Result<Self, String> {
+    fn new(ctx: &CudaContext) -> Result<Self, String> {
         let mut slot = Self {
             start: std::ptr::null_mut(),
             accel_end: std::ptr::null_mut(),
@@ -88,6 +103,7 @@ impl FrameEventSlot {
             bloom_end: std::ptr::null_mut(),
             frame_end: std::ptr::null_mut(),
             pending: false,
+            recorded_mask: Cell::new(0),
             record_failed: Cell::new(None),
         };
         let created = (|| -> Result<(), String> {
@@ -111,13 +127,13 @@ impl FrameEventSlot {
         match created {
             Ok(()) => Ok(slot),
             Err(err) => {
-                slot.destroy();
+                slot.destroy(ctx);
                 Err(err)
             }
         }
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&mut self, ctx: &CudaContext) {
         for ev in [
             &mut self.start,
             &mut self.accel_end,
@@ -131,21 +147,32 @@ impl FrameEventSlot {
                 // which the caller has bound to this thread.
                 let rc = unsafe { cu::cuEventDestroy_v2(*ev) };
                 if rc != cu::cudaError_enum_CUDA_SUCCESS {
-                    eprintln!("nv-demo: GpuPassProfiler cuEventDestroy failed ({rc:?})");
+                    ctx.record_err(rc.result());
+                    eprintln!("nv-kit: GpuPassProfiler cuEventDestroy failed ({rc:?})");
                 }
                 *ev = std::ptr::null_mut();
             }
         }
         self.pending = false;
+        self.recorded_mask.set(0);
     }
 
-    /// Records `ev` on `stream`, remembering the first failure of this frame.
+    /// Binds `ctx` and records `ev` on `stream`, remembering the first failure of this frame.
     #[inline]
-    fn record(&self, ev: cu::CUevent, stream: &Stream) {
-        if let Err(rc) = record_event(ev, stream)
-            && self.record_failed.get().is_none()
-        {
-            self.record_failed.set(Some(rc));
+    fn record_stage(&self, ctx: &CudaContext, stage_bit: u8, ev: cu::CUevent, stream: &Stream) {
+        if let Err(err) = ctx.bind_to_thread() {
+            if self.record_failed.get().is_none() {
+                self.record_failed.set(Some(("bind_to_thread", err.0)));
+            }
+            return;
+        }
+        match record_event(ev, stream) {
+            Ok(()) => self.recorded_mask.set(self.recorded_mask.get() | stage_bit),
+            Err(rc) => {
+                if self.record_failed.get().is_none() {
+                    self.record_failed.set(Some(("cuEventRecord", rc)));
+                }
+            }
         }
     }
 }
@@ -169,19 +196,19 @@ impl GpuPassProfiler {
     pub fn new(cuda: &Arc<CudaContext>) -> Result<Self, String> {
         cuda.bind_to_thread()
             .map_err(|e| format!("GpuPassProfiler bind_to_thread failed: {e}"))?;
-        let mut s0 = FrameEventSlot::new()?;
-        let mut s1 = match FrameEventSlot::new() {
+        let mut s0 = FrameEventSlot::new(cuda)?;
+        let mut s1 = match FrameEventSlot::new(cuda) {
             Ok(s) => s,
             Err(err) => {
-                s0.destroy();
+                s0.destroy(cuda);
                 return Err(err);
             }
         };
-        let s2 = match FrameEventSlot::new() {
+        let s2 = match FrameEventSlot::new(cuda) {
             Ok(s) => s,
             Err(err) => {
-                s0.destroy();
-                s1.destroy();
+                s0.destroy(cuda);
+                s1.destroy(cuda);
                 return Err(err);
             }
         };
@@ -200,8 +227,9 @@ impl GpuPassProfiler {
         let slot = self.write_idx;
         let s = &mut self.slots[slot];
         s.pending = false;
+        s.recorded_mask.set(0);
         s.record_failed.set(None);
-        s.record(s.start, stream);
+        s.record_stage(&self.ctx, STAGE_START, s.start, stream);
         slot
     }
 
@@ -209,7 +237,7 @@ impl GpuPassProfiler {
     #[inline]
     pub fn mark_accel_end(&self, slot: usize, stream: &Stream) {
         if let Some(s) = self.slots.get(slot) {
-            s.record(s.accel_end, stream);
+            s.record_stage(&self.ctx, STAGE_ACCEL_END, s.accel_end, stream);
         }
     }
 
@@ -217,7 +245,7 @@ impl GpuPassProfiler {
     #[inline]
     pub fn mark_rt_end(&self, slot: usize, stream: &Stream) {
         if let Some(s) = self.slots.get(slot) {
-            s.record(s.rt_end, stream);
+            s.record_stage(&self.ctx, STAGE_RT_END, s.rt_end, stream);
         }
     }
 
@@ -225,7 +253,7 @@ impl GpuPassProfiler {
     #[inline]
     pub fn mark_denoise_end(&self, slot: usize, stream: &Stream) {
         if let Some(s) = self.slots.get(slot) {
-            s.record(s.denoise_end, stream);
+            s.record_stage(&self.ctx, STAGE_DENOISE_END, s.denoise_end, stream);
         }
     }
 
@@ -233,7 +261,7 @@ impl GpuPassProfiler {
     #[inline]
     pub fn mark_bloom_end(&self, slot: usize, stream: &Stream) {
         if let Some(s) = self.slots.get(slot) {
-            s.record(s.bloom_end, stream);
+            s.record_stage(&self.ctx, STAGE_BLOOM_END, s.bloom_end, stream);
         }
     }
 
@@ -242,7 +270,7 @@ impl GpuPassProfiler {
     #[inline]
     pub fn mark_frame_end(&mut self, slot: usize, stream: &Stream) {
         if let Some(s) = self.slots.get_mut(slot) {
-            s.record(s.frame_end, stream);
+            s.record_stage(&self.ctx, STAGE_FRAME_END, s.frame_end, stream);
             s.pending = true;
         }
         self.write_idx = (slot + 1) % GPU_PROFILER_SLOTS;
@@ -251,9 +279,18 @@ impl GpuPassProfiler {
     /// Polls all completed pending slots using non-blocking `cuEventQuery` (never blocks or calls
     /// `cuEventSynchronize`) and returns the latest resolved [`GpuPassSample`].
     ///
-    /// A frame whose event record or query failed is dropped (the previous sample stays), so a
-    /// stale event can never be reported as a timing.
+    /// A frame whose event record, stage completeness, query, or elapsed-time call failed is
+    /// dropped (the previous sample stays), so a stale or partial event can never corrupt timings.
     pub fn poll_completed(&mut self) -> GpuPassSample {
+        if let Err(err) = self.ctx.bind_to_thread() {
+            if !self.error_reported {
+                self.error_reported = true;
+                eprintln!(
+                    "nv-kit: GpuPassProfiler bind_to_thread failed ({err}); dropping GPU pass timings for affected frames"
+                );
+            }
+            return self.latest;
+        }
         // Walk chronologically from oldest slot (`write_idx`) to newest so `self.latest` always
         // reflects the most recent completed frame.
         for offset in 0..GPU_PROFILER_SLOTS {
@@ -262,35 +299,35 @@ impl GpuPassProfiler {
             if !slot.pending {
                 continue;
             }
-            // SAFETY: `slot.frame_end` is a valid `CUevent` created on `self.ctx`.
+            // SAFETY: `slot.frame_end` is a valid `CUevent` created on `self.ctx`, bound above.
             let status = unsafe { cu::cuEventQuery(slot.frame_end) };
             if status == cu::cudaError_enum_CUDA_ERROR_NOT_READY {
                 continue;
             }
             slot.pending = false;
-            let failure = if status == cu::cudaError_enum_CUDA_SUCCESS {
-                slot.record_failed.get().map(|rc| ("cuEventRecord", rc))
-            } else {
-                Some(("cuEventQuery", status))
-            };
-            match failure {
-                None => {
-                    self.latest = GpuPassSample {
-                        accel_ms: elapsed_ms(slot.start, slot.accel_end),
-                        rt_cores_ms: elapsed_ms(slot.accel_end, slot.rt_end),
-                        tensor_cores_ms: elapsed_ms(slot.rt_end, slot.denoise_end),
-                        bloom_ms: elapsed_ms(slot.denoise_end, slot.bloom_end),
-                        tonemap_ms: elapsed_ms(slot.bloom_end, slot.frame_end),
-                    };
-                }
-                Some((call, rc)) => {
-                    if !self.error_reported {
-                        self.error_reported = true;
-                        eprintln!(
-                            "nv-demo: GpuPassProfiler {call} failed ({rc:?}); dropping GPU pass timings for affected frames"
-                        );
+            let failure: Option<(&'static str, cu::CUresult)> =
+                if status != cu::cudaError_enum_CUDA_SUCCESS {
+                    Some(("cuEventQuery", status))
+                } else if let Some(failed) = slot.record_failed.get() {
+                    Some(failed)
+                } else if slot.recorded_mask.get() != ALL_STAGES_MASK {
+                    Some(("incomplete_stage_mask", cu::cudaError_enum_CUDA_ERROR_NOT_READY))
+                } else {
+                    match resolve_slot_sample(slot) {
+                        Ok(sample) => {
+                            self.latest = sample;
+                            None
+                        }
+                        Err(rc) => Some(("cuEventElapsedTime_v2", rc)),
                     }
-                }
+                };
+            if let Some((call, rc)) = failure
+                && !self.error_reported
+            {
+                self.error_reported = true;
+                eprintln!(
+                    "nv-kit: GpuPassProfiler {call} failed ({rc:?}); dropping GPU pass timings for affected frames"
+                );
             }
         }
         self.latest
@@ -299,18 +336,28 @@ impl GpuPassProfiler {
 
 impl Drop for GpuPassProfiler {
     fn drop(&mut self) {
-        if self.ctx.bind_to_thread().is_ok() {
+        if cuda_core_ext::teardown::bind(&self.ctx) {
             for slot in &mut self.slots {
-                slot.destroy();
+                slot.destroy(&self.ctx);
             }
         }
     }
 }
 
+fn resolve_slot_sample(slot: &FrameEventSlot) -> Result<GpuPassSample, cu::CUresult> {
+    Ok(GpuPassSample {
+        accel_ms: elapsed_ms(slot.start, slot.accel_end)?,
+        rt_cores_ms: elapsed_ms(slot.accel_end, slot.rt_end)?,
+        tensor_cores_ms: elapsed_ms(slot.rt_end, slot.denoise_end)?,
+        bloom_ms: elapsed_ms(slot.denoise_end, slot.bloom_end)?,
+        tonemap_ms: elapsed_ms(slot.bloom_end, slot.frame_end)?,
+    })
+}
+
 #[inline]
 fn record_event(ev: cu::CUevent, stream: &Stream) -> Result<(), cu::CUresult> {
     if ev.is_null() {
-        return Ok(());
+        return Err(cu::cudaError_enum_CUDA_ERROR_INVALID_HANDLE);
     }
     // SAFETY: `ev` is a valid timing event on the active context and `stream` is live.
     let rc = unsafe { cu::cuEventRecord(ev, stream.cu_stream()) };
@@ -322,18 +369,18 @@ fn record_event(ev: cu::CUevent, stream: &Stream) -> Result<(), cu::CUresult> {
 }
 
 #[inline]
-fn elapsed_ms(start: cu::CUevent, end: cu::CUevent) -> f32 {
+fn elapsed_ms(start: cu::CUevent, end: cu::CUevent) -> Result<f32, cu::CUresult> {
     if start.is_null() || end.is_null() {
-        return 0.0;
+        return Err(cu::cudaError_enum_CUDA_ERROR_INVALID_HANDLE);
     }
     let mut ms = 0.0f32;
-    // SAFETY: caller verified `frame_end` completed via `cuEventQuery == CUDA_SUCCESS`, so both
-    // `start` and `end` (recorded earlier on the same stream) are complete.
+    // SAFETY: caller verified `frame_end` completed via `cuEventQuery == CUDA_SUCCESS` and all
+    // 6 stages were recorded on `self.ctx` (bound to the current thread).
     let res = unsafe { cu::cuEventElapsedTime_v2(&mut ms, start, end) };
     if res == cu::cudaError_enum_CUDA_SUCCESS {
-        sanitize_ms(ms)
+        Ok(sanitize_ms(ms))
     } else {
-        0.0
+        Err(res)
     }
 }
 
@@ -454,16 +501,6 @@ pub struct FrameTimings {
     pub cuda_compute_ms: RingBuffer<HISTORY_LEN>,
     /// Instantaneous frames per second.
     pub fps: RingBuffer<HISTORY_LEN>,
-    /// Articulated crowd simulation step duration in milliseconds.
-    pub crowd_step_ms: RingBuffer<HISTORY_LEN>,
-    /// Articulated crowd bone synthesis throughput in thousands of bones per second (`kBones/s`).
-    pub crowd_kbones_s: RingBuffer<HISTORY_LEN>,
-    /// Lane-graph vehicle traffic simulation step duration in milliseconds.
-    pub traffic_step_ms: RingBuffer<HISTORY_LEN>,
-    /// Mean fleet traffic flow speed in km/h.
-    pub traffic_avg_kmh: RingBuffer<HISTORY_LEN>,
-    /// Combined active pedestrian safety events (`traffic_aeb_active + traffic_yield_active`).
-    pub traffic_ped_events: RingBuffer<HISTORY_LEN>,
 }
 
 impl FrameTimings {
@@ -478,11 +515,6 @@ impl FrameTimings {
             tensor_cores_ms: RingBuffer::new(),
             cuda_compute_ms: RingBuffer::new(),
             fps: RingBuffer::new(),
-            crowd_step_ms: RingBuffer::new(),
-            crowd_kbones_s: RingBuffer::new(),
-            traffic_step_ms: RingBuffer::new(),
-            traffic_avg_kmh: RingBuffer::new(),
-            traffic_ped_events: RingBuffer::new(),
         }
     }
 
@@ -511,23 +543,6 @@ impl FrameTimings {
         self.tensor_cores_ms.push(sanitize_ms(tensor_cores_ms));
         self.cuda_compute_ms.push(sanitize_ms(cuda_compute_ms));
         self.fps.push(sanitize_ms(fps));
-    }
-
-    /// Records one frame's sanitized simulation sparkline histories with zero heap allocations.
-    #[inline]
-    pub fn record_sim_metrics(
-        &mut self,
-        crowd_step_ms: f32,
-        crowd_kbones_s: f32,
-        traffic_step_ms: f32,
-        traffic_avg_kmh: f32,
-        traffic_ped_events: u32,
-    ) {
-        self.crowd_step_ms.push(sanitize_ms(crowd_step_ms));
-        self.crowd_kbones_s.push(sanitize_ms(crowd_kbones_s));
-        self.traffic_step_ms.push(sanitize_ms(traffic_step_ms));
-        self.traffic_avg_kmh.push(sanitize_ms(traffic_avg_kmh));
-        self.traffic_ped_events.push(traffic_ped_events as f32);
     }
 }
 
@@ -667,12 +682,16 @@ impl Profiler {
         let Some(ref prof) = self.cupti_profiler else {
             return self.last_kernel_us;
         };
-        if prof.flush(false).is_err() {
-            return self.last_kernel_us;
+        if let Err(err) = prof.flush(false) {
+            self.cupti_status = format!("Error (flush): {err}");
+            self.last_kernel_us = 0.0;
+            return 0.0;
         }
         self.cupti_records.clear();
-        if prof.drain_records_into(&mut self.cupti_records).is_err() {
-            return self.last_kernel_us;
+        if let Err(err) = prof.drain_records_into(&mut self.cupti_records) {
+            self.cupti_status = format!("Error (drain): {err}");
+            self.last_kernel_us = 0.0;
+            return 0.0;
         }
         let mut total_ns = 0u64;
         let mut saw_kernel = false;
@@ -685,9 +704,11 @@ impl Profiler {
                 saw_kernel = true;
             }
         }
-        if saw_kernel {
-            self.last_kernel_us = total_ns as f32 / 1_000.0;
-        }
+        self.last_kernel_us = if saw_kernel {
+            total_ns as f32 / 1_000.0
+        } else {
+            0.0
+        };
         self.last_kernel_us
     }
 
@@ -837,21 +858,9 @@ mod tests {
     }
 
     #[test]
-    fn frame_timings_record_sim_metrics_sanitizes_and_tracks_crowd_and_traffic() {
-        let mut ft = FrameTimings::new();
-        ft.record_sim_metrics(0.32, 120.0, 0.18, 36.0, 5);
-        assert!((ft.crowd_step_ms.latest() - 0.32).abs() < 1e-6);
-        assert!((ft.crowd_kbones_s.latest() - 120.0).abs() < 1e-3);
-        assert!((ft.traffic_step_ms.latest() - 0.18).abs() < 1e-6);
-        assert!((ft.traffic_avg_kmh.latest() - 36.0).abs() < 1e-4);
-        assert!((ft.traffic_ped_events.latest() - 5.0).abs() < 1e-6);
-
-        ft.record_sim_metrics(f32::NAN, f32::NAN, -0.5, f32::INFINITY, 0);
-        assert_eq!(ft.crowd_step_ms.latest(), 0.0);
-        assert_eq!(ft.crowd_kbones_s.latest(), 0.0);
-        assert_eq!(ft.traffic_step_ms.latest(), 0.0);
-        assert_eq!(ft.traffic_avg_kmh.latest(), 0.0);
-        assert_eq!(ft.traffic_ped_events.latest(), 0.0);
-        assert_eq!(ft.crowd_step_ms.len(), 2);
+    fn elapsed_ms_rejects_null_events_instead_of_masking_as_zero() {
+        let err = elapsed_ms(std::ptr::null_mut(), std::ptr::null_mut()).unwrap_err();
+        assert_eq!(err, cu::cudaError_enum_CUDA_ERROR_INVALID_HANDLE);
+        assert_eq!(ALL_STAGES_MASK.count_ones(), 6);
     }
 }

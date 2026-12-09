@@ -53,6 +53,13 @@ struct PartialFile {
 impl PartialFile {
     /// Builds a unique hidden sibling path of `dst` (same directory, so the rename is atomic).
     fn sibling_of(dst: &Path) -> Result<PathBuf, String> {
+        let raw = dst.as_os_str().to_string_lossy();
+        if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
+            return Err(format!(
+                "MP4 output path '{}' ends with a directory separator",
+                dst.display()
+            ));
+        }
         let name = dst
             .file_name()
             .ok_or_else(|| format!("MP4 output path '{}' has no file name", dst.display()))?;
@@ -87,7 +94,7 @@ impl Drop for PartialFile {
         {
             // Drop cannot return the error; report it like the other export-worker failures.
             eprintln!(
-                "nv-demo: failed to remove partial MP4 '{}': {e}",
+                "nv-kit: failed to remove partial MP4 '{}': {e}",
                 self.tmp.display()
             );
         }
@@ -347,7 +354,8 @@ impl Mp4Muxer {
         self.mdat_bytes_written += u64::from(sample_size);
         self.pending_ticks = 0;
 
-        let sample_num_1based = (self.sample_sizes.len() as u32).saturating_add(1);
+        let sample_num_1based = u32::try_from(self.sample_sizes.len() + 1)
+            .map_err(|_| "MP4 sample count exceeds u32::MAX".to_string())?;
         self.sample_sizes.push(sample_size);
         self.sample_offsets.push(offset);
         self.sample_durations.push(duration);
@@ -445,47 +453,47 @@ impl Mp4Muxer {
                     .pps
                     .as_deref()
                     .ok_or_else(|| "missing HEVC PPS for hvcC".to_string())?;
-                build_stsd_hvc1(self.width, self.height, vps, sps, pps)
+                build_stsd_hvc1(self.width, self.height, vps, sps, pps)?
             }
         };
 
-        let stts = build_stts(&self.sample_durations);
+        let stts = build_stts(&self.sample_durations)?;
         let stsc = build_stsc_one_sample_per_chunk();
-        let stsz = build_stsz(&self.sample_sizes);
-        let co64 = build_co64(&self.sample_offsets);
+        let stsz = build_stsz(&self.sample_sizes)?;
+        let co64 = build_co64(&self.sample_offsets)?;
 
         let mut stbl_body = Vec::new();
         stbl_body.extend_from_slice(&stsd);
         stbl_body.extend_from_slice(&stts);
         if !self.sync_samples.is_empty() {
-            stbl_body.extend_from_slice(&build_stss(&self.sync_samples));
+            stbl_body.extend_from_slice(&build_stss(&self.sync_samples)?);
         }
         stbl_body.extend_from_slice(&stsc);
         stbl_body.extend_from_slice(&stsz);
         stbl_body.extend_from_slice(&co64);
-        let stbl = make_box(b"stbl", &stbl_body);
+        let stbl = try_make_box(b"stbl", &stbl_body)?;
 
         let mut minf_body = Vec::new();
         minf_body.extend_from_slice(&vmhd);
         minf_body.extend_from_slice(&dinf);
         minf_body.extend_from_slice(&stbl);
-        let minf = make_box(b"minf", &minf_body);
+        let minf = try_make_box(b"minf", &minf_body)?;
 
         let mut mdia_body = Vec::new();
         mdia_body.extend_from_slice(&mdhd);
         mdia_body.extend_from_slice(&hdlr);
         mdia_body.extend_from_slice(&minf);
-        let mdia = make_box(b"mdia", &mdia_body);
+        let mdia = try_make_box(b"mdia", &mdia_body)?;
 
         let mut trak_body = Vec::new();
         trak_body.extend_from_slice(&tkhd);
         trak_body.extend_from_slice(&mdia);
-        let trak = make_box(b"trak", &trak_body);
+        let trak = try_make_box(b"trak", &trak_body)?;
 
         let mut moov_body = Vec::new();
         moov_body.extend_from_slice(&mvhd);
         moov_body.extend_from_slice(&trak);
-        Ok(make_box(b"moov", &moov_body))
+        try_make_box(b"moov", &moov_body)
     }
 }
 
@@ -508,7 +516,39 @@ fn strip_epb(nal: &[u8]) -> Vec<u8> {
     out
 }
 
+fn try_make_box(fourcc: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, String> {
+    let total = 8usize
+        .checked_add(payload.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            format!(
+                "MP4 box '{}' size ({} bytes) exceeds u32::MAX",
+                String::from_utf8_lossy(fourcc),
+                payload.len()
+            )
+        })?;
+    let mut v = Vec::with_capacity(total as usize);
+    v.extend_from_slice(&total.to_be_bytes());
+    v.extend_from_slice(fourcc);
+    v.extend_from_slice(payload);
+    Ok(v)
+}
+
+fn try_make_full_box(
+    fourcc: &[u8; 4],
+    version: u8,
+    flags: u32,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::with_capacity(4 + payload.len());
+    let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
+    body.extend_from_slice(&vf.to_be_bytes());
+    body.extend_from_slice(payload);
+    try_make_box(fourcc, &body)
+}
+
 fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    debug_assert!(8 + payload.len() <= u32::MAX as usize);
     let size = (8 + payload.len()) as u32;
     let mut v = Vec::with_capacity(size as usize);
     v.extend_from_slice(&size.to_be_bytes());
@@ -814,19 +854,27 @@ fn build_stsd_avc1(width: u16, height: u16, sps: &[u8], pps: &[u8]) -> Result<Ve
     Ok(make_full_box(b"stsd", 0, 0, &stsd_body))
 }
 
-fn build_stsd_hvc1(width: u16, height: u16, vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
+fn build_stsd_hvc1(
+    width: u16,
+    height: u16,
+    vps: &[u8],
+    sps: &[u8],
+    pps: &[u8],
+) -> Result<Vec<u8>, String> {
     // Extract 12-byte profile_tier_level from SPS RBSP (starts at byte 3 after 2B NAL header + 1B VPS/sublayer byte).
     let rbsp = strip_epb(sps);
-    let (ptl_byte0, ptl_compat, ptl_constraint, general_level_idc) = if rbsp.len() >= 15 {
-        let mut compat = [0u8; 4];
-        compat.copy_from_slice(&rbsp[4..8]);
-        let mut constraint = [0u8; 6];
-        constraint.copy_from_slice(&rbsp[8..14]);
-        (rbsp[3], compat, constraint, rbsp[14])
-    } else {
-        // Fallback: Main 10 profile (idc = 2), Level 5.1 (153)
-        (0x02u8, [0x20, 0x00, 0x00, 0x00], [0x90, 0, 0, 0, 0, 0], 153u8)
-    };
+    if rbsp.len() < 15 {
+        return Err(format!(
+            "HEVC SPS RBSP of {} bytes is too short for hvcC profile_tier_level (need >= 15)",
+            rbsp.len()
+        ));
+    }
+    let mut ptl_compat = [0u8; 4];
+    ptl_compat.copy_from_slice(&rbsp[4..8]);
+    let mut ptl_constraint = [0u8; 6];
+    ptl_constraint.copy_from_slice(&rbsp[8..14]);
+    let ptl_byte0 = rbsp[3];
+    let general_level_idc = rbsp[14];
 
     let mut hvcc_body = Vec::with_capacity(48 + vps.len() + sps.len() + pps.len());
     hvcc_body.push(1); // configurationVersion
@@ -843,13 +891,15 @@ fn build_stsd_hvc1(width: u16, height: u16, vps: &[u8], sps: &[u8], pps: &[u8]) 
     hvcc_body.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4B)
     hvcc_body.push(3); // numOfArrays: VPS, SPS, PPS
 
-    for (nal_type, data) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
+    for (nal_type, label, data) in [(32u8, "VPS", vps), (33u8, "SPS", sps), (34u8, "PPS", pps)] {
+        let len = u16::try_from(data.len())
+            .map_err(|_| format!("HEVC {label} length {} exceeds u16::MAX", data.len()))?;
         hvcc_body.push(0x80 | (nal_type & 0x3F)); // array_completeness=1
         hvcc_body.extend_from_slice(&1u16.to_be_bytes()); // numNalus = 1
-        hvcc_body.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        hvcc_body.extend_from_slice(&len.to_be_bytes());
         hvcc_body.extend_from_slice(data);
     }
-    let hvcc = make_box(b"hvcC", &hvcc_body);
+    let hvcc = try_make_box(b"hvcC", &hvcc_body)?;
 
     // BT.2020 SMPTE ST 2084 PQ limited-range `colr` + HDR10 static metadata (`mdcv`, `clli`).
     let colr = build_colr_nclx(9, 16, 9, false);
@@ -867,36 +917,41 @@ fn build_stsd_hvc1(width: u16, height: u16, vps: &[u8], sps: &[u8], pps: &[u8]) 
     let mut stsd_body = Vec::with_capacity(4 + entry.len());
     stsd_body.extend_from_slice(&1u32.to_be_bytes());
     stsd_body.extend_from_slice(&entry);
-    make_full_box(b"stsd", 0, 0, &stsd_body)
+    try_make_full_box(b"stsd", 0, 0, &stsd_body)
 }
 
-fn build_stts(durations: &[u32]) -> Vec<u8> {
+fn build_stts(durations: &[u32]) -> Result<Vec<u8>, String> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     for &d in durations {
         if let Some(last) = runs.last_mut()
             && last.1 == d
+            && let Some(next_count) = last.0.checked_add(1)
         {
-            last.0 += 1;
+            last.0 = next_count;
             continue;
         }
         runs.push((1, d));
     }
+    let entry_count = u32::try_from(runs.len())
+        .map_err(|_| format!("MP4 stts entry count {} exceeds u32::MAX", runs.len()))?;
     let mut body = Vec::with_capacity(4 + runs.len() * 8);
-    body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    body.extend_from_slice(&entry_count.to_be_bytes());
     for (count, delta) in runs {
         body.extend_from_slice(&count.to_be_bytes());
         body.extend_from_slice(&delta.to_be_bytes());
     }
-    make_full_box(b"stts", 0, 0, &body)
+    try_make_full_box(b"stts", 0, 0, &body)
 }
 
-fn build_stss(sync_samples: &[u32]) -> Vec<u8> {
+fn build_stss(sync_samples: &[u32]) -> Result<Vec<u8>, String> {
+    let entry_count = u32::try_from(sync_samples.len())
+        .map_err(|_| format!("MP4 stss entry count {} exceeds u32::MAX", sync_samples.len()))?;
     let mut body = Vec::with_capacity(4 + sync_samples.len() * 4);
-    body.extend_from_slice(&(sync_samples.len() as u32).to_be_bytes());
+    body.extend_from_slice(&entry_count.to_be_bytes());
     for &idx in sync_samples {
         body.extend_from_slice(&idx.to_be_bytes());
     }
-    make_full_box(b"stss", 0, 0, &body)
+    try_make_full_box(b"stss", 0, 0, &body)
 }
 
 fn build_stsc_one_sample_per_chunk() -> Vec<u8> {
@@ -908,23 +963,27 @@ fn build_stsc_one_sample_per_chunk() -> Vec<u8> {
     make_full_box(b"stsc", 0, 0, &body)
 }
 
-fn build_stsz(sizes: &[u32]) -> Vec<u8> {
+fn build_stsz(sizes: &[u32]) -> Result<Vec<u8>, String> {
+    let sample_count = u32::try_from(sizes.len())
+        .map_err(|_| format!("MP4 stsz sample count {} exceeds u32::MAX", sizes.len()))?;
     let mut body = Vec::with_capacity(8 + sizes.len() * 4);
     body.extend_from_slice(&0u32.to_be_bytes()); // variable sample sizes
-    body.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+    body.extend_from_slice(&sample_count.to_be_bytes());
     for &s in sizes {
         body.extend_from_slice(&s.to_be_bytes());
     }
-    make_full_box(b"stsz", 0, 0, &body)
+    try_make_full_box(b"stsz", 0, 0, &body)
 }
 
-fn build_co64(offsets: &[u64]) -> Vec<u8> {
+fn build_co64(offsets: &[u64]) -> Result<Vec<u8>, String> {
+    let entry_count = u32::try_from(offsets.len())
+        .map_err(|_| format!("MP4 co64 entry count {} exceeds u32::MAX", offsets.len()))?;
     let mut body = Vec::with_capacity(4 + offsets.len() * 8);
-    body.extend_from_slice(&(offsets.len() as u32).to_be_bytes());
+    body.extend_from_slice(&entry_count.to_be_bytes());
     for &off in offsets {
         body.extend_from_slice(&off.to_be_bytes());
     }
-    make_full_box(b"co64", 0, 0, &body)
+    try_make_full_box(b"co64", 0, 0, &body)
 }
 
 #[cfg(test)]
@@ -1307,5 +1366,18 @@ mod tests {
         assert_eq!(mux.finish().unwrap(), 1);
         assert!(path.is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hvcc_rejects_short_sps_and_oversized_parameter_sets() {
+        let short_sps = [0x42, 0x01, 0x01, 0x02];
+        assert!(build_stsd_hvc1(64, 64, &[0x40, 0x01], &short_sps, &[0x44, 0x01]).is_err());
+
+        let valid_sps = [
+            0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0, 0, 0, 0, 0, 0x99,
+        ];
+        let huge = vec![0x40u8; usize::from(u16::MAX) + 1];
+        assert!(build_stsd_hvc1(64, 64, &huge, &valid_sps, &[0x44, 0x01]).is_err());
+        assert!(PartialFile::sibling_of(Path::new("renders/out.mp4/")).is_err());
     }
 }

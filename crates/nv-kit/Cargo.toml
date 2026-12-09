@@ -26,6 +26,7 @@ nvml = { path = "../nvml" }
 cupti = { path = "../cupti" }
 ngx = { path = "../ngx", optional = true }
 wgpu = { workspace = true, optional = true }
+cuda-core-ext = { path = "../cuda-core-ext" }
 cuda-core = { workspace = true }
 cuda-bindings = { workspace = true }
 

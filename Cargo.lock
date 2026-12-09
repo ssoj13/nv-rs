@@ -1963,6 +1963,7 @@ dependencies = [
  "cc",
  "cuda-bindings",
  "cuda-core",
+ "cuda-core-ext",
  "cufft",
  "cupti",
  "ngx",

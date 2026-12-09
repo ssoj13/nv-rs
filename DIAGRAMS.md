@@ -82,7 +82,22 @@ flowchart TD
   Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / NVENC MP4 / nvJPEG & PNG"]
 ```
 
-The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nvrtc`, `cufft`, `nvenc`, `nvjpeg`, `nvml`, `cupti`, `ngx`, `nv-wgpu`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-rs/DIAGRAMS.md`.
+The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nv-kit`, `nv-loader`, `nv-wgpu`, `nvrtc`, `nvml`, `ngx`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-rs/DIAGRAMS.md`.
+
+## Shared headless RTX utility layer (`nv-kit` + `nv-loader::optix_sdk` SSOT)
+
+```mermaid
+flowchart TD
+  OptixSdk["nv-loader::optix_sdk::include_dir()"] --> Kit["crates/nv-kit (default = [], optional ngx & wgpu)"]
+  OptixSdk --> DemoBuild["nv-demo/build.rs (nvcc PTX)"]
+  OptixSdk --> CsgBuild["csg-render-optix/build.rs (nvcc PTX)"]
+  Wrappers["cufft / nvenc / nvjpeg / nvrtc / nvml / cupti / opt. ngx"] --> Kit
+  Kit --> KitMods["mp4_muxer | gpu_export | fft_bloom | profiler | nvtx (+ nvtx_shim.c) | optix_sdk"]
+  KitMods --> NvDemo["nv-rs/crates/nv-demo (wgpu + opt. ngx)"]
+  KitMods --> CsgOptix["csg-rs/crates/csg-render-optix (headless default, opt. wgpu)"]
+```
+
+`nv-kit` eliminates ~5,500 LOC of duplicated utilities between `nv-demo` and `csg-render-optix` while preserving strict `--no-default-features` `wgpu`-free headless isolation in `csg-render-optix` and zero private git dependencies in `nv-rs`. See [`plan3.md`](plan3.md) for the 2026-12-09 `/bughunt` audit of this layer.
 
 ## Systemic defects found by the workspace audit (`plan2_full.md`, 2026-11-23)
 

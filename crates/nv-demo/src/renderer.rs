@@ -1827,7 +1827,7 @@ impl OptixRig {
             .ok()
             .is_some_and(|v| v.trim() == "0");
         if !env_cache_path && !env_cache_off {
-            let dir = crate::gpu_export::nv_demo_cache_dir("optix_cache");
+            let dir = crate::gpu_export::app_cache_dir("nv-demo", "optix_cache");
             if std::fs::create_dir_all(&dir).is_ok()
                 && let Err(e) = optix_ctx.set_cache_location(&dir)
             {
@@ -2506,15 +2506,19 @@ impl OptixRig {
             }
             if let Some(ref mut bloom) = self.bloom {
                 let _nvtx = crate::nvtx::NvtxRange::new(c"cuFFT Bloom", crate::nvtx::COLOR_BLOOM);
-                bloom.apply(
-                    &self.stream,
-                    display_src_ptr,
-                    width,
-                    height,
-                    settings.bloom_threshold,
-                    settings.bloom_intensity,
-                    settings.bloom_blades,
-                )?;
+                // SAFETY: `display_src_ptr` points to `self.buffers.denoised_f32` (`float4`,
+                // `width * height * 16` bytes) allocated on `self.cuda` and ordered on `self.stream`.
+                unsafe {
+                    bloom.apply(
+                        &self.stream,
+                        display_src_ptr,
+                        width,
+                        height,
+                        settings.bloom_threshold,
+                        settings.bloom_intensity,
+                        settings.bloom_blades,
+                    )?;
+                }
             }
         }
         if let (Some(prof), Some(slot)) = (self.gpu_profiler.as_ref(), prof_slot) {

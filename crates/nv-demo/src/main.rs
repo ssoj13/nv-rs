@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use egui_dock::{DockState, Style as DockStyle};
 use nv_wgpu::{InteropContext, SharedBuffer, SharedBufferDescriptor};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -48,8 +48,8 @@ use crate::camera::{
 };
 use crate::demo_anim::DemoAnimator;
 use crate::gpu_export::{
-    SourcePixelFormat, VideoProfile, VideoRecorder, align_even_dims, copy_pitch_for_width,
-    save_jpeg_from_pitched, save_jpeg_from_rgba8, unpack_pitched_to_rgba8, write_bytes_atomic,
+    JpegExporter, SourcePixelFormat, VideoProfile, VideoRecorder, align_even_dims, app_cache_dir,
+    copy_pitch_for_width, unpack_pitched_to_rgba8, write_bytes_atomic,
 };
 use crate::profiler::{GpuTelemetry, Profiler};
 use crate::renderer::{
@@ -860,6 +860,7 @@ impl ExportWorker {
                 let jpeg_stream = cuda_w
                     .new_stream()
                     .unwrap_or_else(|_| cuda_w.default_stream());
+                let mut jpeg_exporter: Option<JpegExporter> = None;
                 let mut recorder: Option<(VideoRecorder, PathBuf, u64)> = None;
                 let mut png_scratch = Vec::new();
                 while let Ok(job) = rx.recv() {
@@ -889,29 +890,45 @@ impl ExportWorker {
                             path,
                             quality,
                         } => {
-                            let res = if fmt == SourcePixelFormat::Rgba8 && pitch_px == w {
-                                save_jpeg_from_rgba8(
-                                    &cuda_w,
-                                    &jpeg_stream,
-                                    dev.ptr,
-                                    w,
-                                    h,
-                                    &path,
-                                    quality,
-                                )
-                            } else {
-                                save_jpeg_from_pitched(
-                                    &cuda_w,
-                                    &jpeg_stream,
-                                    dev.ptr,
-                                    w,
-                                    h,
-                                    pitch_px,
-                                    fmt,
-                                    &path,
-                                    quality,
-                                )
-                            };
+                            let res = (|| -> Result<(), String> {
+                                if jpeg_exporter.is_none() {
+                                    jpeg_exporter = Some(JpegExporter::new(&cuda_w, &jpeg_stream)?);
+                                }
+                                let exp = jpeg_exporter
+                                    .as_mut()
+                                    .ok_or_else(|| "JPEG exporter unavailable".to_string())?;
+                                if fmt == SourcePixelFormat::Rgba8 && pitch_px == w {
+                                    // SAFETY: `dev` is a pooled CUDA device buffer allocated on `cuda_w`
+                                    // for `w * h * 4` bytes and remains owned by this worker until
+                                    // `save_jpeg_from_rgba8` synchronizes and returns.
+                                    unsafe {
+                                        exp.save_jpeg_from_rgba8(
+                                            &jpeg_stream,
+                                            dev.ptr,
+                                            w,
+                                            h,
+                                            &path,
+                                            quality,
+                                        )
+                                    }
+                                } else {
+                                    // SAFETY: `dev` is a pooled CUDA device buffer allocated on `cuda_w`
+                                    // for `pitch_px * h * fmt.bytes_per_pixel()` bytes and remains owned
+                                    // by this worker until `save_jpeg_from_pitched` synchronizes.
+                                    unsafe {
+                                        exp.save_jpeg_from_pitched(
+                                            &jpeg_stream,
+                                            dev.ptr,
+                                            w,
+                                            h,
+                                            pitch_px,
+                                            fmt,
+                                            &path,
+                                            quality,
+                                        )
+                                    }
+                                }
+                            })();
                             if res.is_err()
                                 && let Err(sync_err) = jpeg_stream.synchronize()
                             {
@@ -955,7 +972,10 @@ impl ExportWorker {
                             if let Some((ref mut rec, _, rec_gen)) = recorder
                                 && rec_gen == gen_id
                             {
-                                match rec.push_frame(dev.ptr, pitch_px, duration_secs) {
+                                // SAFETY: `dev` is an owned device buffer on `cuda_w` sized for
+                                // `pitch_px * rec.height * bpp` bytes and stays live until
+                                // `push_frame` synchronizes and returns.
+                                match unsafe { rec.push_frame(dev.ptr, pitch_px, duration_secs) } {
                                     Ok(()) => {
                                         rec_frames_w.store(rec.frame_count(), Ordering::Relaxed);
                                     }
@@ -3039,10 +3059,172 @@ impl Drop for DemoApp {
     }
 }
 
+// --- Persisted window geometry (size, outer position, maximized state) ---
+
+const MIN_WINDOW_W: u32 = 640;
+const MIN_WINDOW_H: u32 = 400;
+const MAX_WINDOW_DIM: u32 = 16_384;
+const WINDOW_GEOM_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowGeometry {
+    x: Option<i32>,
+    y: Option<i32>,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+impl WindowGeometry {
+    fn config_path() -> PathBuf {
+        app_cache_dir("nv-demo", "window.cfg")
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut x = None;
+        let mut y = None;
+        let mut width = None;
+        let mut height = None;
+        let mut maximized = false;
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "x" => x = v.parse::<i32>().ok(),
+                "y" => y = v.parse::<i32>().ok(),
+                "width" => width = v.parse::<u32>().ok(),
+                "height" => height = v.parse::<u32>().ok(),
+                "maximized" => maximized = v == "1" || v.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+        let w = width?.clamp(MIN_WINDOW_W, MAX_WINDOW_DIM);
+        let h = height?.clamp(MIN_WINDOW_H, MAX_WINDOW_DIM);
+        Some(Self {
+            x,
+            y,
+            width: w,
+            height: h,
+            maximized,
+        })
+    }
+
+    fn to_config_string(self) -> String {
+        let mut out = String::with_capacity(96);
+        if let (Some(x), Some(y)) = (self.x, self.y) {
+            out.push_str(&format!("x={x}\ny={y}\n"));
+        }
+        out.push_str(&format!(
+            "width={}\nheight={}\nmaximized={}\n",
+            self.width.clamp(MIN_WINDOW_W, MAX_WINDOW_DIM),
+            self.height.clamp(MIN_WINDOW_H, MAX_WINDOW_DIM),
+            u8::from(self.maximized),
+        ));
+        out
+    }
+
+    fn load() -> Option<Self> {
+        let text = std::fs::read_to_string(Self::config_path()).ok()?;
+        Self::parse(&text)
+    }
+
+    fn save(self) {
+        let path = Self::config_path();
+        if let Err(err) = write_bytes_atomic(&path, self.to_config_string().as_bytes(), "cfg.tmp") {
+            eprintln!(
+                "nv-demo: failed to save window geometry '{}': {err}",
+                path.display()
+            );
+        }
+    }
+
+    /// Returns `true` when the saved top title-bar strip intersects at least one attached monitor
+    /// by `>= 64 x 16` physical pixels, preventing off-screen restoration after monitor changes.
+    fn is_position_visible(x: i32, y: i32, width: u32, monitors: &[(i32, i32, u32, u32)]) -> bool {
+        if monitors.is_empty() {
+            return true;
+        }
+        let wx0 = i64::from(x);
+        let wy0 = i64::from(y);
+        let wx1 = wx0 + i64::from(width.max(MIN_WINDOW_W));
+        let wy1 = wy0 + 48;
+        monitors.iter().any(|&(mx, my, mw, mh)| {
+            let mx0 = i64::from(mx);
+            let my0 = i64::from(my);
+            let mx1 = mx0 + i64::from(mw);
+            let my1 = my0 + i64::from(mh);
+            let ox = wx1.min(mx1) - wx0.max(mx0);
+            let oy = wy1.min(my1) - wy0.max(my0);
+            ox >= 64 && oy >= 16
+        })
+    }
+}
+
 // --- winit ApplicationHandler ---
 
 struct AppHost {
     app: Option<DemoApp>,
+    window_geom: Option<WindowGeometry>,
+    window_geom_dirty_at: Option<Instant>,
+}
+
+impl AppHost {
+    fn capture_window_geometry(&mut self, mark_dirty: bool) {
+        let Some(ref app) = self.app else {
+            return;
+        };
+        if app.window.is_minimized() == Some(true) {
+            return;
+        }
+        let maximized = app.window.is_maximized();
+        let sz = app.window.inner_size();
+        if sz.width == 0 || sz.height == 0 {
+            return;
+        }
+        let mut geom = self.window_geom.unwrap_or(WindowGeometry {
+            x: None,
+            y: None,
+            width: sz.width.clamp(MIN_WINDOW_W, MAX_WINDOW_DIM),
+            height: sz.height.clamp(MIN_WINDOW_H, MAX_WINDOW_DIM),
+            maximized,
+        });
+        geom.maximized = maximized;
+        if !maximized {
+            geom.width = sz.width.clamp(MIN_WINDOW_W, MAX_WINDOW_DIM);
+            geom.height = sz.height.clamp(MIN_WINDOW_H, MAX_WINDOW_DIM);
+            if let Ok(pos) = app.window.outer_position()
+                && pos.x > -16_000
+                && pos.y > -16_000
+            {
+                geom.x = Some(pos.x);
+                geom.y = Some(pos.y);
+            }
+        }
+        if self.window_geom != Some(geom) {
+            self.window_geom = Some(geom);
+            if mark_dirty {
+                self.window_geom_dirty_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn flush_window_geometry(&mut self) {
+        self.capture_window_geometry(false);
+        self.window_geom_dirty_at = None;
+        if let Some(geom) = self.window_geom {
+            geom.save();
+        }
+    }
+}
+
+impl Drop for AppHost {
+    fn drop(&mut self) {
+        if self.window_geom_dirty_at.is_some() {
+            self.flush_window_geometry();
+        }
+    }
 }
 
 impl ApplicationHandler for AppHost {
@@ -3050,12 +3232,37 @@ impl ApplicationHandler for AppHost {
         if self.app.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default()
+        let saved = WindowGeometry::load();
+        let mut attrs = WindowAttributes::default()
             .with_title("nv-demo — Open-Source OptiX 9 RTX Showcase")
-            .with_inner_size(LogicalSize::new(1440.0, 860.0));
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW_W as f64, MIN_WINDOW_H as f64));
+        if let Some(geom) = saved {
+            attrs = attrs
+                .with_inner_size(PhysicalSize::new(geom.width, geom.height))
+                .with_maximized(geom.maximized);
+            if let (Some(x), Some(y)) = (geom.x, geom.y) {
+                let monitors: Vec<(i32, i32, u32, u32)> = event_loop
+                    .available_monitors()
+                    .map(|m| {
+                        let p = m.position();
+                        let s = m.size();
+                        (p.x, p.y, s.width, s.height)
+                    })
+                    .collect();
+                if WindowGeometry::is_position_visible(x, y, geom.width, &monitors) {
+                    attrs = attrs.with_position(PhysicalPosition::new(x, y));
+                }
+            }
+            self.window_geom = Some(geom);
+        } else {
+            attrs = attrs.with_inner_size(LogicalSize::new(1440.0, 860.0));
+        }
         match event_loop.create_window(attrs) {
             Ok(win) => match DemoApp::new(Arc::new(win)) {
-                Ok(app) => self.app = Some(app),
+                Ok(app) => {
+                    self.app = Some(app);
+                    self.capture_window_geometry(false);
+                }
                 Err(e) => {
                     eprintln!("nv-demo startup error: {e}");
                     event_loop.exit();
@@ -3075,6 +3282,7 @@ impl ApplicationHandler for AppHost {
         event: WindowEvent,
     ) {
         if matches!(event, WindowEvent::CloseRequested) {
+            self.flush_window_geometry();
             drop(self.app.take());
             event_loop.exit();
             return;
@@ -3100,11 +3308,16 @@ impl ApplicationHandler for AppHost {
             }
         }
 
+        let mut track_geom = false;
         match event {
             WindowEvent::Resized(sz) => {
                 if sz.width > 0 && sz.height > 0 {
                     app.reconfigure_surface_if_needed(sz.width, sz.height);
+                    track_geom = true;
                 }
+            }
+            WindowEvent::Moved(_) => {
+                track_geom = true;
             }
             WindowEvent::Focused(false) => {
                 app.keys_held.clear();
@@ -3214,9 +3427,17 @@ impl ApplicationHandler for AppHost {
             }
             _ => {}
         }
+        if track_geom {
+            self.capture_window_geometry(true);
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(dirty_at) = self.window_geom_dirty_at
+            && dirty_at.elapsed() >= WINDOW_GEOM_SAVE_DEBOUNCE
+        {
+            self.flush_window_geometry();
+        }
         if let Some(ref app) = self.app {
             app.window.request_redraw();
         }
@@ -3256,7 +3477,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut host = AppHost { app: None };
+    let mut host = AppHost {
+        app: None,
+        window_geom: None,
+        window_geom_dirty_at: None,
+    };
     if let Err(e) = event_loop.run_app(&mut host) {
         eprintln!("nv-demo event loop error: {e}");
         std::process::exit(1);
@@ -3299,5 +3524,34 @@ mod tests {
         assert!(!should_return_buffer_after_wait(true, true));
         assert!(!should_return_buffer_after_wait(false, false));
         assert!(!should_return_buffer_after_wait(true, false));
+    }
+
+    #[test]
+    fn window_geometry_roundtrip_clamping_and_monitor_visibility() {
+        let g = WindowGeometry {
+            x: Some(-1200),
+            y: Some(40),
+            width: 1920,
+            height: 1080,
+            maximized: true,
+        };
+        let parsed = WindowGeometry::parse(&g.to_config_string()).expect("parse saved geometry");
+        assert_eq!(parsed, g);
+
+        // Tiny dimensions clamp safely to minimums; missing dimensions fail cleanly.
+        let clamped = WindowGeometry::parse("width=100\nheight=50\nmaximized=0\n")
+            .expect("clamped parse");
+        assert_eq!(clamped.width, MIN_WINDOW_W);
+        assert_eq!(clamped.height, MIN_WINDOW_H);
+        assert_eq!(clamped.x, None);
+        assert!(WindowGeometry::parse("x=10\ny=20\n").is_none());
+
+        // Visibility check keeps on-screen windows (including negative-X left monitor) and rejects
+        // unplugged off-screen positions.
+        let monitors = [(-1920, 0, 1920, 1080), (0, 0, 2560, 1440)];
+        assert!(WindowGeometry::is_position_visible(100, 100, 1440, &monitors));
+        assert!(WindowGeometry::is_position_visible(-1800, 50, 1440, &monitors));
+        assert!(!WindowGeometry::is_position_visible(4000, 100, 1440, &monitors));
+        assert!(!WindowGeometry::is_position_visible(-32000, -32000, 1440, &monitors));
     }
 }

@@ -13,6 +13,7 @@
 
 use std::ffi::{CString, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cuda_bindings as cu;
@@ -55,6 +56,7 @@ impl SourcePixelFormat {
     }
 
     /// Maps a `wgpu::TextureFormat` to its matching [`SourcePixelFormat`], if supported.
+    #[cfg(feature = "wgpu")]
     #[inline]
     pub const fn from_wgpu(fmt: wgpu::TextureFormat) -> Option<Self> {
         match fmt {
@@ -556,7 +558,7 @@ extern "C" __global__ void linear_f32_to_p010_pq(
 "#;
 
 /// Returns an isolated per-user cache directory `<cache_root>/nv-demo/<subdir>`.
-pub(crate) fn nv_demo_cache_dir(subdir: &str) -> PathBuf {
+pub fn nv_demo_cache_dir(subdir: &str) -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -575,7 +577,7 @@ pub(crate) fn nv_demo_cache_dir(subdir: &str) -> PathBuf {
 }
 
 /// Computes a deterministic 128-bit content hash for PTX disk cache keys.
-pub(crate) fn ptx_cache_key_128(
+pub fn ptx_cache_key_128(
     unit_name: &str,
     arch: &str,
     driver_ver: i32,
@@ -612,7 +614,7 @@ pub(crate) fn ptx_cache_key_128(
 /// 128-bit content digest of every regular file under `dir` (relative path and bytes, in sorted
 /// path order), used to key the PTX cache on the header set that is actually included (an
 /// in-place SDK update changes it, a changed path string alone would not).
-pub(crate) fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
+pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(d) = pending.pop() {
@@ -676,7 +678,7 @@ struct PtxCacheEntry {
 /// Builds the NVRTC options for `unit_name` and the cache entry they key: the key covers
 /// `unit_name`, `arch`, the CUDA driver version, the NVRTC version, the full NVRTC option list
 /// (including include directories), `src`, and `extra_hash_blobs` (included header bytes such as
-/// `shaders/raytracer.cu`, or OptiX SDK version tags).
+/// `csg_eval.cuh`, or OptiX SDK version tags).
 fn ptx_cache_entry(
     src: &str,
     unit_name: &str,
@@ -711,11 +713,13 @@ fn ptx_cache_entry(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
+    static PTX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = nv_demo_cache_dir("ptx_cache_v1");
     let path = dir.join(format!("{safe_stem}_{h0:016x}{h1:016x}.ptx"));
     let tmp_path = dir.join(format!(
-        "{safe_stem}_{h0:016x}{h1:016x}.tmp.{}",
-        std::process::id()
+        "{safe_stem}_{h0:016x}{h1:016x}.tmp.{}.{seq}",
+        std::process::id(),
     ));
     Ok(PtxCacheEntry {
         dir,
@@ -790,14 +794,16 @@ fn prune_ptx_cache_dir(dir: &Path, keep_path: &Path, max_bytes: u64, max_files: 
     }
 }
 
-/// Compiles `src` with NVRTC and stores the PTX in the cache entry (best effort: a read-only cache
-/// directory never fails compilation), enforcing the `256 MiB` / `128-file` mtime-LRU cap.
+/// Compiles `src` with NVRTC (supplying virtual in-memory `headers`) and stores the PTX in the
+/// cache entry (best effort: a read-only cache directory never fails compilation), enforcing the
+/// `256 MiB` / `128-file` mtime-LRU cap.
 fn compile_and_store_ptx(
     src: &str,
     unit_name: &str,
+    headers: &[(&str, &str)],
     entry: &PtxCacheEntry,
 ) -> Result<Vec<u8>, String> {
-    let mut prog = nvrtc::Program::new(src, Some(unit_name), &[])
+    let mut prog = nvrtc::Program::new(src, Some(unit_name), headers)
         .map_err(|e| format!("NVRTC program creation failed for {unit_name}: {e}"))?;
     prog.compile(&entry.opts)
         .map_err(|e| format!("NVRTC compile failed for {unit_name}: {e}"))?;
@@ -835,8 +841,7 @@ fn compile_and_store_ptx(
 ///
 /// Prefer [`load_ptx_cached`] when the caller loads the PTX itself: it evicts a cached image the
 /// driver rejects instead of failing on every start. Only the NVRTC build (no embedded PTX) uses it.
-#[cfg(not(has_embedded_ptx))]
-pub(crate) fn compile_ptx_cached(
+pub fn compile_ptx_cached(
     src: &str,
     unit_name: &str,
     arch: &str,
@@ -859,11 +864,31 @@ pub(crate) fn compile_ptx_cached(
     if let Some(cached) = read_cached_ptx(&entry) {
         return Ok(cached);
     }
-    compile_and_store_ptx(src, unit_name, &entry)
+    compile_and_store_ptx(src, unit_name, &[], &entry)
 }
 
-/// Like [`load_ptx_cached_with_math`] using [`nvrtc::MathMode::Fast`].
-pub(crate) fn load_ptx_cached<T>(
+/// Compilation inputs for [`load_ptx_cached_with_headers`], carrying both external SDK include
+/// directories (OptiX/CUDA) and virtual in-memory `(include_name, header_source)` headers supplied
+/// directly to NVRTC so shipped binaries never depend on build-machine source-tree paths.
+pub struct PtxCompileSpec<'a> {
+    /// CUDA C++ source code to compile via NVRTC.
+    pub src: &'a str,
+    /// Logical translation unit name (used in diagnostics and cache key).
+    pub unit_name: &'a str,
+    /// Virtual target architecture (e.g. `"compute_75"`).
+    pub arch: &'a str,
+    /// External SDK include directories passed to NVRTC (`-I`).
+    pub include_dirs: &'a [String],
+    /// Virtual in-memory `(include_name, header_source)` headers supplied to NVRTC.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// Additional content blobs hashed into the PTX cache key (e.g. SDK version tags).
+    pub extra_hash_blobs: &'a [&'a [u8]],
+    /// Floating-point math precision mode (`Fast` vs `StrictF32`).
+    pub math_mode: nvrtc::MathMode,
+}
+
+/// Like [`load_ptx_cached_with_math`] using [`nvrtc::MathMode::Fast`] and no virtual headers.
+pub fn load_ptx_cached<T>(
     src: &str,
     unit_name: &str,
     arch: &str,
@@ -871,36 +896,43 @@ pub(crate) fn load_ptx_cached<T>(
     extra_hash_blobs: &[&[u8]],
     load: impl FnMut(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
-    load_ptx_cached_with_math(
-        src,
-        unit_name,
-        arch,
-        include_dirs,
-        extra_hash_blobs,
-        nvrtc::MathMode::Fast,
+    load_ptx_cached_with_headers(
+        &PtxCompileSpec {
+            src,
+            unit_name,
+            arch,
+            include_dirs,
+            headers: &[],
+            extra_hash_blobs,
+            math_mode: nvrtc::MathMode::Fast,
+        },
         load,
     )
 }
 
-/// Like `compile_ptx_cached`, then hands the PTX to `load` under `math_mode` (distinct cache
-/// entries for [`nvrtc::MathMode::Fast`] vs [`nvrtc::MathMode::StrictF32`]). When a *cached*
-/// image fails to load, the entry is deleted, the source is recompiled, and loaded once more.
-pub(crate) fn load_ptx_cached_with_math<T>(
-    src: &str,
-    unit_name: &str,
-    arch: &str,
-    include_dirs: &[String],
-    extra_hash_blobs: &[&[u8]],
-    math_mode: nvrtc::MathMode,
+/// Like `compile_ptx_cached`, then hands the PTX to `load` under `spec.math_mode` with virtual
+/// in-memory `(include_name, header_source)` pairs supplied directly to NVRTC (avoiding
+/// build-machine absolute include paths while automatically hashing every header into the PTX
+/// cache key). When a *cached* image fails to load, the entry is deleted, the source is
+/// recompiled, and loaded once more.
+pub fn load_ptx_cached_with_headers<T>(
+    spec: &PtxCompileSpec<'_>,
     mut load: impl FnMut(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
+    let mut hash_blobs: Vec<&[u8]> =
+        Vec::with_capacity(spec.extra_hash_blobs.len() + spec.headers.len() * 2);
+    hash_blobs.extend_from_slice(spec.extra_hash_blobs);
+    for &(name, body) in spec.headers {
+        hash_blobs.push(name.as_bytes());
+        hash_blobs.push(body.as_bytes());
+    }
     let entry = ptx_cache_entry(
-        src,
-        unit_name,
-        arch,
-        include_dirs,
-        extra_hash_blobs,
-        math_mode,
+        spec.src,
+        spec.unit_name,
+        spec.arch,
+        spec.include_dirs,
+        &hash_blobs,
+        spec.math_mode,
     )?;
     if let Some(cached) = read_cached_ptx(&entry) {
         match load(&cached) {
@@ -910,17 +942,43 @@ pub(crate) fn load_ptx_cached_with_math<T>(
                     "nv-demo: cached PTX '{}' failed to load ({load_err}); recompiling",
                     entry.path.display()
                 );
-                std::fs::remove_file(&entry.path).map_err(|rm_err| {
-                    format!(
+                if let Err(rm_err) = std::fs::remove_file(&entry.path)
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!(
                         "cached PTX '{}' failed to load ({load_err}) and could not be removed: {rm_err}",
                         entry.path.display()
-                    )
-                })?;
+                    ));
+                }
             }
         }
     }
-    let ptx = compile_and_store_ptx(src, unit_name, &entry)?;
+    let ptx = compile_and_store_ptx(spec.src, spec.unit_name, spec.headers, &entry)?;
     load(&ptx)
+}
+
+/// Like [`load_ptx_cached_with_headers`] with no virtual in-memory headers.
+pub fn load_ptx_cached_with_math<T>(
+    src: &str,
+    unit_name: &str,
+    arch: &str,
+    include_dirs: &[String],
+    extra_hash_blobs: &[&[u8]],
+    math_mode: nvrtc::MathMode,
+    load: impl FnMut(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    load_ptx_cached_with_headers(
+        &PtxCompileSpec {
+            src,
+            unit_name,
+            arch,
+            include_dirs,
+            headers: &[],
+            extra_hash_blobs,
+            math_mode,
+        },
+        load,
+    )
 }
 
 /// RAII wrapper for a CUDA driver module and single entry-point function compiled via NVRTC.
@@ -1032,6 +1090,35 @@ pub fn save_jpeg_from_rgba8(
     )
 }
 
+/// RAII guard synchronizing a borrowed CUDA [`Stream`] on error/unwind once async GPU work
+/// referencing temporary or caller-owned buffers has been enqueued (`BH7-RS-23`).
+struct StreamRefSyncOnError<'a> {
+    stream: &'a Stream,
+    armed: bool,
+}
+
+impl<'a> StreamRefSyncOnError<'a> {
+    #[inline]
+    fn new(stream: &'a Stream) -> Self {
+        Self { stream, armed: true }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StreamRefSyncOnError<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(err) = self.stream.synchronize()
+        {
+            eprintln!("csg-render-optix: gpu_export stream synchronize on error failed: {err}");
+        }
+    }
+}
+
 /// Converts a pitched CUDA device buffer (`src_pitch_px >= w`) in [`SourcePixelFormat`] to JPEG
 /// using `nvjpeg` and writes it to `path`.
 #[expect(
@@ -1103,12 +1190,19 @@ pub fn save_jpeg_from_pitched(
 
     if rgb_bytes > cached.rgb_cap_bytes || cached.rgb_buf.is_none() {
         let alloc_bytes = rgb_bytes.max(4096);
+        if cached.rgb_buf.is_some() {
+            stream
+                .synchronize()
+                .map_err(|e| format!("CUDA stream sync before RGB8 resize failed: {e}"))?;
+        }
         let new_buf = DeviceBuffer::<u8>::zeroed(&cached.alloc_stream, alloc_bytes)
             .map_err(|e| format!("CUDA RGB8 allocation failed: {e}"))?;
-        cached
-            .alloc_stream
-            .synchronize()
-            .map_err(|e| format!("CUDA alloc stream sync failed: {e}"))?;
+        // Declared after `new_buf` so any panic/error drains `alloc_stream` before `new_buf` drops.
+        let mut alloc_guard = StreamRefSyncOnError::new(&cached.alloc_stream);
+        let sync_res = cached.alloc_stream.synchronize();
+        alloc_guard.disarm();
+        drop(alloc_guard);
+        sync_res.map_err(|e| format!("CUDA alloc stream sync failed: {e}"))?;
         cached.rgb_buf = Some(new_buf);
         cached.rgb_cap_bytes = alloc_bytes;
     }
@@ -1192,6 +1286,28 @@ pub fn save_jpeg_from_pitched(
     ];
     let gx = w.div_ceil(16);
     let gy = h.div_ceil(16);
+    let handle = &cached.handle;
+    let mut params = EncoderParams::new(handle, stream)
+        .map_err(|e| format!("nvJPEG encoder params failed: {e}"))?;
+    params
+        .set_quality(quality, stream)
+        .map_err(|e| format!("nvJPEG set_quality failed: {e}"))?;
+    params
+        .set_sampling_factors(ChromaSubsampling::Yuv420, stream)
+        .map_err(|e| format!("nvJPEG set_sampling_factors failed: {e}"))?;
+
+    let mut state = EncoderState::new(handle, stream)
+        .map_err(|e| format!("nvJPEG encoder state failed: {e}"))?;
+    let pitch = (w as usize)
+        .checked_mul(3)
+        .ok_or_else(|| "RGB8 pitch overflow".to_string())?;
+    let planes = ImagePlanes::interleaved(rgb_buf, w, h, 3, pitch)
+        .map_err(|e| format!("nvJPEG ImagePlanes failed: {e}"))?;
+
+    // Declared AFTER `params`, `state`, and `planes` so on any kernel or nvJPEG failure
+    // `stream.synchronize()` runs BEFORE `state`/`params` drop and before caller-owned
+    // `src_dev_ptr` can be freed or overwritten (`BH7-RS-23`).
+    let mut stream_guard = StreamRefSyncOnError::new(stream);
     // SAFETY: Both `rgba8_to_rgb8` and `scrgb_f16_to_rgb8` take
     // `(const ptr*, u8*, u32 w, u32 h, u32 src_pitch_px, u32 swap_rb)` with valid device pointers
     // of at least `src_pitch_px * h * bpp` and `w * h * 3` bytes respectively; `rgb_buf` lives past
@@ -1215,23 +1331,6 @@ pub fn save_jpeg_from_pitched(
         return Err(format!("RGB8 conversion cuLaunchKernel failed: {launch_res:?}"));
     }
 
-    let handle = &cached.handle;
-    let mut params = EncoderParams::new(handle, stream)
-        .map_err(|e| format!("nvJPEG encoder params failed: {e}"))?;
-    params
-        .set_quality(quality, stream)
-        .map_err(|e| format!("nvJPEG set_quality failed: {e}"))?;
-    params
-        .set_sampling_factors(ChromaSubsampling::Yuv420, stream)
-        .map_err(|e| format!("nvJPEG set_sampling_factors failed: {e}"))?;
-
-    let mut state = EncoderState::new(handle, stream)
-        .map_err(|e| format!("nvJPEG encoder state failed: {e}"))?;
-    let pitch = (w as usize)
-        .checked_mul(3)
-        .ok_or_else(|| "RGB8 pitch overflow".to_string())?;
-    let planes = ImagePlanes::interleaved(rgb_buf, w, h, 3, pitch)
-        .map_err(|e| format!("nvJPEG ImagePlanes failed: {e}"))?;
     state
         .encode_image(&params, &planes, InputFormat::Rgbi, w, h, stream)
         .map_err(|e| format!("nvJPEG encode_image failed: {e}"))?;
@@ -1241,9 +1340,10 @@ pub fn save_jpeg_from_pitched(
         .retrieve_bitstream_into(&mut cached.bitstream, stream)
         .map_err(|e| format!("nvJPEG retrieve_bitstream failed: {e}"))?;
 
-    stream
-        .synchronize()
-        .map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
+    let sync_res = stream.synchronize();
+    stream_guard.disarm();
+    drop(stream_guard);
+    sync_res.map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
 
     // Same-directory temp file + flush + sync + rename (creates the parent directory): a crash
     // never leaves a truncated `.jpg`.
@@ -1255,7 +1355,6 @@ pub fn save_jpeg_from_pitched(
 /// `rename`, creating parent directories when needed.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<(), String> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1822,6 +1921,7 @@ mod tests {
     #[test]
     fn unpack_pitched_linear_rgba_f32_maps_paper_white_and_zero() {
         assert_eq!(SourcePixelFormat::LinearRgbaF32.bytes_per_pixel(), 16);
+        #[cfg(feature = "wgpu")]
         assert_eq!(
             SourcePixelFormat::from_wgpu(wgpu::TextureFormat::Rgba32Float),
             Some(SourcePixelFormat::LinearRgbaF32)
@@ -1841,12 +1941,39 @@ mod tests {
 
     #[test]
     fn write_bytes_atomic_creates_and_replaces_target_cleanly() {
-        let dir = std::env::temp_dir().join(format!("nv_demo_atomic_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nv_kit_atomic_{}", std::process::id()));
         let path = dir.join("nested").join("sample.bin");
         write_bytes_atomic(&path, b"first-pass", "tmp").expect("initial atomic write");
         assert_eq!(std::fs::read(&path).expect("read first"), b"first-pass");
         write_bytes_atomic(&path, b"second-pass", "tmp").expect("replace atomic write");
         assert_eq!(std::fs::read(&path).expect("read second"), b"second-pass");
         std::fs::remove_dir_all(&dir).expect("cleanup atomic test dir");
+    }
+
+    #[test]
+    fn bh7_rs23_ptx_cache_entry_generates_unique_temp_paths_across_calls() {
+        let e1 = ptx_cache_entry(
+            "__global__ void k() {}",
+            "unit.cu",
+            "compute_75",
+            &[],
+            &[],
+            nvrtc::MathMode::Fast,
+        )
+        .expect("ptx_cache_entry 1");
+        let e2 = ptx_cache_entry(
+            "__global__ void k() {}",
+            "unit.cu",
+            "compute_75",
+            &[],
+            &[],
+            nvrtc::MathMode::Fast,
+        )
+        .expect("ptx_cache_entry 2");
+        assert_eq!(e1.path, e2.path, "final cache path must remain deterministic");
+        assert_ne!(
+            e1.tmp_path, e2.tmp_path,
+            "concurrent calls must use distinct temp files to avoid multi-thread rename races"
+        );
     }
 }

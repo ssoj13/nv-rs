@@ -387,6 +387,12 @@ impl<const N: usize> RingBuffer<N> {
         self.len
     }
 
+    /// Returns `true` when no samples have been pushed yet.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Returns the most recently pushed sample, or `0.0` if empty.
     #[inline]
     pub fn latest(&self) -> f32 {
@@ -448,6 +454,16 @@ pub struct FrameTimings {
     pub cuda_compute_ms: RingBuffer<HISTORY_LEN>,
     /// Instantaneous frames per second.
     pub fps: RingBuffer<HISTORY_LEN>,
+    /// Articulated crowd simulation step duration in milliseconds.
+    pub crowd_step_ms: RingBuffer<HISTORY_LEN>,
+    /// Articulated crowd bone synthesis throughput in thousands of bones per second (`kBones/s`).
+    pub crowd_kbones_s: RingBuffer<HISTORY_LEN>,
+    /// Lane-graph vehicle traffic simulation step duration in milliseconds.
+    pub traffic_step_ms: RingBuffer<HISTORY_LEN>,
+    /// Mean fleet traffic flow speed in km/h.
+    pub traffic_avg_kmh: RingBuffer<HISTORY_LEN>,
+    /// Combined active pedestrian safety events (`traffic_aeb_active + traffic_yield_active`).
+    pub traffic_ped_events: RingBuffer<HISTORY_LEN>,
 }
 
 impl FrameTimings {
@@ -462,6 +478,11 @@ impl FrameTimings {
             tensor_cores_ms: RingBuffer::new(),
             cuda_compute_ms: RingBuffer::new(),
             fps: RingBuffer::new(),
+            crowd_step_ms: RingBuffer::new(),
+            crowd_kbones_s: RingBuffer::new(),
+            traffic_step_ms: RingBuffer::new(),
+            traffic_avg_kmh: RingBuffer::new(),
+            traffic_ped_events: RingBuffer::new(),
         }
     }
 
@@ -490,6 +511,23 @@ impl FrameTimings {
         self.tensor_cores_ms.push(sanitize_ms(tensor_cores_ms));
         self.cuda_compute_ms.push(sanitize_ms(cuda_compute_ms));
         self.fps.push(sanitize_ms(fps));
+    }
+
+    /// Records one frame's sanitized simulation sparkline histories with zero heap allocations.
+    #[inline]
+    pub fn record_sim_metrics(
+        &mut self,
+        crowd_step_ms: f32,
+        crowd_kbones_s: f32,
+        traffic_step_ms: f32,
+        traffic_avg_kmh: f32,
+        traffic_ped_events: u32,
+    ) {
+        self.crowd_step_ms.push(sanitize_ms(crowd_step_ms));
+        self.crowd_kbones_s.push(sanitize_ms(crowd_kbones_s));
+        self.traffic_step_ms.push(sanitize_ms(traffic_step_ms));
+        self.traffic_avg_kmh.push(sanitize_ms(traffic_avg_kmh));
+        self.traffic_ped_events.push(traffic_ped_events as f32);
     }
 }
 
@@ -796,5 +834,24 @@ mod tests {
             tonemap_ms: -0.5,
         };
         assert!((bad.cuda_compute_ms() - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn frame_timings_record_sim_metrics_sanitizes_and_tracks_crowd_and_traffic() {
+        let mut ft = FrameTimings::new();
+        ft.record_sim_metrics(0.32, 120.0, 0.18, 36.0, 5);
+        assert!((ft.crowd_step_ms.latest() - 0.32).abs() < 1e-6);
+        assert!((ft.crowd_kbones_s.latest() - 120.0).abs() < 1e-3);
+        assert!((ft.traffic_step_ms.latest() - 0.18).abs() < 1e-6);
+        assert!((ft.traffic_avg_kmh.latest() - 36.0).abs() < 1e-4);
+        assert!((ft.traffic_ped_events.latest() - 5.0).abs() < 1e-6);
+
+        ft.record_sim_metrics(f32::NAN, f32::NAN, -0.5, f32::INFINITY, 0);
+        assert_eq!(ft.crowd_step_ms.latest(), 0.0);
+        assert_eq!(ft.crowd_kbones_s.latest(), 0.0);
+        assert_eq!(ft.traffic_step_ms.latest(), 0.0);
+        assert_eq!(ft.traffic_avg_kmh.latest(), 0.0);
+        assert_eq!(ft.traffic_ped_events.latest(), 0.0);
+        assert_eq!(ft.crowd_step_ms.len(), 2);
     }
 }

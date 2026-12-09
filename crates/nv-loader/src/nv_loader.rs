@@ -33,6 +33,7 @@ use std::time::Instant;
 
 pub mod catalog;
 pub mod diag;
+pub mod optix_sdk;
 
 /// Where a library ships, which decides where it is searched for (after the `NV_DLL_DIRS` /
 /// [`add_search_dir`] directories, which come first for every group).

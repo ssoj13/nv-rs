@@ -7,6 +7,11 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+### 2026-12-09 — Shared Headless `nv-kit` Crate, `nv-loader::optix_sdk` & `nv-demo` Deduplication
+- **`nv-loader` (`crates/nv-loader/src/optix_sdk.rs`)**: Added unified `<optix.h>` SDK discovery usable by both runtime NVRTC loaders and `build.rs` scripts without `#[path]` duplication.
+- **`nv-kit` (`crates/nv-kit/`)**: Extracted 6 duplicated RTX application utility modules into a single 100% open-source headless SSOT crate (optional `ngx` and `wgpu` features, zero GUI/private deps): `mp4_muxer` (with parent-dir creation), `gpu_export` (including `BH7-RS-23` unique PTX temp paths, `StreamRefSyncOnError`, `PtxCompileSpec`, `load_ptx_cached_with_headers`, and `pub write_bytes_atomic`), `fft_bloom` (`FftBloomPass` F32 & zero-copy F16 HDR), `profiler` (`GpuPassProfiler`, `FrameTimings::record_sim_metrics`, NVML/CUPTI telemetry), `nvtx` (`nvtx_shim.c`), and `optix_sdk` re-export.
+- **`nv-demo` (`crates/nv-demo/`)**: Migrated to `nv-kit` + `nv-loader::optix_sdk`, removing 7 duplicated source/C files (~5 000 LOC) while gaining `apply_f16` bloom and `BH7-RS-23` PTX/stream-sync hardening; converted OMM halo toolbar control to a 3-state toggle defaulting to `Off`.
+
 ### 2026-12-04 — Explicit CUDA 12.4/12.8 Conditional Graphs, `MappedPinnedBuffer`, Green Stream Priorities & cuBLASLt FP8/NVFP4
 - **`cuda-core-ext` (`crates/cuda-core-ext/src/{graph,host,green,cuda_core_ext}.rs`)**:
   - Added `graph` module: safe RAII `Graph` (`cuGraphCreate`, empty/child/event_record/event_wait/kernel/memcpy/memset nodes, `add_dependencies`), CUDA 12.4/12.8 conditional nodes (`ConditionalHandle`, `ConditionalType::{If, IfElse, While, Switch}`, `add_conditional_node` with parent-rooted `Arc<GraphOwner>` body lifetime), RAII `CaptureGuard` (`cuStreamBeginCaptureToGraph`), and `GraphExec` (`upload`, `launch`, `update` via `cuGraphExecUpdate_v2`). Verified live on RTX (`gpu_empty_and_conditional_graph_smoke`).

@@ -20,7 +20,7 @@
 
 #include <nvtx3/nvToolsExt.h>
 
-void nv_demo_nvtx_push(const char* name, uint32_t argb) {
+void nv_kit_nvtx_push(const char* name, uint32_t argb) {
     nvtxEventAttributes_t attrib;
     memset(&attrib, 0, sizeof(attrib));
     attrib.version = NVTX_VERSION;
@@ -32,11 +32,11 @@ void nv_demo_nvtx_push(const char* name, uint32_t argb) {
     nvtxRangePushEx(&attrib);
 }
 
-void nv_demo_nvtx_pop(void) {
+void nv_kit_nvtx_pop(void) {
     nvtxRangePop();
 }
 
-void nv_demo_nvtx_name_thread(const char* name) {
+void nv_kit_nvtx_name_thread(const char* name) {
 #if defined(_WIN32)
     uint32_t tid = (uint32_t)GetCurrentThreadId();
 #elif defined(__linux__)

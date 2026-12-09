@@ -19,15 +19,11 @@
 mod attr_editor;
 mod camera;
 mod demo_anim;
-mod fft_bloom;
-mod gpu_export;
-mod mp4_muxer;
-mod nvtx;
-mod optix_sdk;
-mod profiler;
 mod renderer;
 mod ui;
 mod viewport_toolbar;
+
+use nv_kit::{fft_bloom, gpu_export, nvtx, optix_sdk, profiler};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

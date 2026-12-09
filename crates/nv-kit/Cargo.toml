@@ -1,0 +1,39 @@
+[package]
+name = "nv-kit"
+description = "Headless NVIDIA RTX application utilities: ISO BMFF MP4 muxer, NVENC/nvJPEG GPU export + PTX cache, cuFFT diffraction bloom (F32/F16), NVML/CUPTI/CUDA pass profiler, NVTX3 markers, and OptiX SDK discovery."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/nv_kit.rs"
+
+[features]
+default = []
+ngx = ["dep:ngx"]
+wgpu = ["dep:wgpu"]
+
+[dependencies]
+nv-loader = { path = "../nv-loader" }
+nvrtc = { path = "../nvrtc" }
+cufft = { path = "../cufft" }
+nvenc = { path = "../nvenc" }
+nvjpeg = { path = "../nvjpeg" }
+nvml = { path = "../nvml" }
+cupti = { path = "../cupti" }
+ngx = { path = "../ngx", optional = true }
+wgpu = { workspace = true, optional = true }
+cuda-core = { workspace = true }
+cuda-bindings = { workspace = true }
+
+[dev-dependencies]
+bytemuck = { workspace = true }
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

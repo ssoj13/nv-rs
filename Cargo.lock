@@ -1937,8 +1937,6 @@ dependencies = [
  "cc",
  "cuda-bindings",
  "cuda-core",
- "cufft",
- "cupti",
  "egui",
  "egui-phosphor",
  "egui-wgpu",
@@ -1946,15 +1944,34 @@ dependencies = [
  "egui_dock",
  "glam",
  "ngx",
+ "nv-kit",
+ "nv-loader",
  "nv-wgpu",
- "nvenc",
- "nvjpeg",
  "nvml",
  "nvrtc",
  "optix",
  "png",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "nv-kit"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cc",
+ "cuda-bindings",
+ "cuda-core",
+ "cufft",
+ "cupti",
+ "ngx",
+ "nv-loader",
+ "nvenc",
+ "nvjpeg",
+ "nvml",
+ "nvrtc",
+ "wgpu",
 ]
 
 [[package]]

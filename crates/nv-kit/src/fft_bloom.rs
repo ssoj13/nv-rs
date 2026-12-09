@@ -4,15 +4,17 @@
 //! half-resolution 7-smooth (`2^a 3^b 5^c 7^d`) padded 3-channel planar buffer with NaN/+Inf
 //! guards, transforms them to the frequency domain with a batched 2D `R2C` cuFFT plan, multiplies
 //! by a cached pre-normalized procedural N-blade aperture diffraction PSF spectrum, transforms
-//! back with a batched 2D `C2R` cuFFT plan, and bilinearly composites the result onto the
-//! `float4` RGBA device color buffer.
+//! back with a batched 2D `C2R` cuFFT plan, and bilinearly composites the result onto either a
+//! `float4` (`RGBA32F`, [`FftBloomPass::apply`]) or packed `ushort4` (`RGBA16F`,
+//! [`FftBloomPass::apply_f16`]) linear HDR device color buffer.
 //!
 //! **Why.** Simulates physically inspired polygonal aperture starbursts and wide-radius halation
 //! in `O(N log N)` time independent of kernel radius, with zero circular wrap-around, 5x+ lower
-//! FFT pixel count and VRAM vs full-res power-of-two, and zero per-frame host or device heap
+//! FFT pixel count and VRAM vs full-res power-of-two, identical physical starburst look across
+//! `Off`, `OptiX`, `DLSS SR`, and post-upscale `DLSS RR`, and zero per-frame host or device heap
 //! allocations after initial sizing.
 //!
-//! **Used by** `nv-demo` post-processing pipeline.
+//! **Used by** `csg-render-optix` (`renderer.rs`) and `csg-studio` (post-DLSS-RR HDR bloom).
 
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
@@ -25,8 +27,6 @@ use std::sync::Arc;
 const FFT_SCRATCH_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// CUDA C++ kernels compiled at runtime via NVRTC for the FFT bloom pipeline.
-///
-/// Kept strictly headerless (no `#include`) because NVRTC compiles with empty `include_dirs`.
 const FFT_BLOOM_CU: &str = r#"
 static __forceinline__ __device__ float sanitize_radiance(float v) {
     unsigned int bits = __float_as_uint(v);
@@ -34,6 +34,42 @@ static __forceinline__ __device__ float sanitize_radiance(float v) {
         return 0.0f;
     }
     return fminf(fmaxf(v, 0.0f), 65504.0f);
+}
+
+static __forceinline__ __device__ float f16_to_f32(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+static __forceinline__ __device__ unsigned short f32_to_f16(float v) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
+    return h;
+}
+
+static __forceinline__ __device__ void accum_bright_tap(
+    float cr,
+    float cg,
+    float cb,
+    float safe_thresh,
+    float knee,
+    float inv_4knee,
+    float& acc_r,
+    float& acc_g,
+    float& acc_b
+) {
+    float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+    float soft = lum - safe_thresh + knee;
+    soft = fminf(fmaxf(soft, 0.0f), 2.0f * knee);
+    soft = (soft * soft) * inv_4knee;
+    float contrib = fmaxf(soft, lum - safe_thresh);
+    if (contrib > 0.0f && lum > 1e-6f) {
+        float scale = contrib / lum;
+        acc_r += cr * scale;
+        acc_g += cg * scale;
+        acc_b += cb * scale;
+    }
 }
 
 extern "C" __global__ void bright_pass_extract(
@@ -79,20 +115,87 @@ extern "C" __global__ void bright_pass_extract(
                 unsigned int sx = sx0 + dx;
                 if (sx >= w) continue;
                 float4 c = color[row_off + (size_t)sx];
-                float cr = sanitize_radiance(c.x);
-                float cg = sanitize_radiance(c.y);
-                float cb = sanitize_radiance(c.z);
-                float lum = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
-                float soft = lum - safe_thresh + knee;
-                soft = fminf(fmaxf(soft, 0.0f), 2.0f * knee);
-                soft = (soft * soft) * inv_4knee;
-                float contrib = fmaxf(soft, lum - safe_thresh);
-                if (contrib > 0.0f && lum > 1e-6f) {
-                    float scale = contrib / lum;
-                    acc_r += cr * scale;
-                    acc_g += cg * scale;
-                    acc_b += cb * scale;
-                }
+                accum_bright_tap(
+                    sanitize_radiance(c.x),
+                    sanitize_radiance(c.y),
+                    sanitize_radiance(c.z),
+                    safe_thresh,
+                    knee,
+                    inv_4knee,
+                    acc_r,
+                    acc_g,
+                    acc_b
+                );
+                tap_count += 1.0f;
+            }
+        }
+        if (tap_count > 0.0f) {
+            float inv_taps = 1.0f / tap_count;
+            r = acc_r * inv_taps;
+            g = acc_g * inv_taps;
+            b = acc_b * inv_taps;
+        }
+    }
+
+    real_planes[dst_idx] = r;
+    real_planes[plane_stride + dst_idx] = g;
+    real_planes[2 * plane_stride + dst_idx] = b;
+}
+
+extern "C" __global__ void bright_pass_extract_f16(
+    const ushort4* __restrict__ color,
+    float* __restrict__ real_planes,
+    unsigned int w,
+    unsigned int h,
+    unsigned int bw,
+    unsigned int bh,
+    unsigned int fft_w,
+    unsigned int fft_h,
+    float threshold
+) {
+    unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= fft_w || y >= fft_h) return;
+
+    size_t plane_stride = (size_t)fft_w * (size_t)fft_h;
+    size_t dst_idx = (size_t)y * (size_t)fft_w + (size_t)x;
+
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    if (x < bw && y < bh) {
+        float safe_thresh = (((__float_as_uint(threshold) & 0x7F800000u) == 0x7F800000u) || !isfinite(threshold))
+            ? 1.0f
+            : fmaxf(threshold, 0.0f);
+        float knee = fmaxf(safe_thresh * 0.25f, 1e-4f);
+        float inv_4knee = 0.25f / knee;
+
+        // 2x2 box downsample over packed RGBA16F linear HDR pixels with soft-knee bright-pass.
+        float acc_r = 0.0f;
+        float acc_g = 0.0f;
+        float acc_b = 0.0f;
+        float tap_count = 0.0f;
+        unsigned int sx0 = x * 2u;
+        unsigned int sy0 = y * 2u;
+        for (unsigned int dy = 0u; dy < 2u; ++dy) {
+            unsigned int sy = sy0 + dy;
+            if (sy >= h) continue;
+            size_t row_off = (size_t)sy * (size_t)w;
+            for (unsigned int dx = 0u; dx < 2u; ++dx) {
+                unsigned int sx = sx0 + dx;
+                if (sx >= w) continue;
+                ushort4 c = color[row_off + (size_t)sx];
+                accum_bright_tap(
+                    sanitize_radiance(f16_to_f32(c.x)),
+                    sanitize_radiance(f16_to_f32(c.y)),
+                    sanitize_radiance(f16_to_f32(c.z)),
+                    safe_thresh,
+                    knee,
+                    inv_4knee,
+                    acc_r,
+                    acc_g,
+                    acc_b
+                );
                 tap_count += 1.0f;
             }
         }
@@ -277,6 +380,46 @@ extern "C" __global__ void composite_bloom(
     dst.z += bb * intensity;
     color[dst_idx] = dst;
 }
+
+extern "C" __global__ void composite_bloom_f16(
+    ushort4* __restrict__ color,
+    const float* __restrict__ real_planes,
+    unsigned int w,
+    unsigned int h,
+    unsigned int bw,
+    unsigned int bh,
+    unsigned int fft_w,
+    unsigned int fft_h,
+    float intensity
+) {
+    unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+
+    float max_fx = (bw > 1u) ? (float)(bw - 1u) : 0.0f;
+    float max_fy = (bh > 1u) ? (float)(bh - 1u) : 0.0f;
+    float fx = fminf(fmaxf(((float)x + 0.5f) * 0.5f - 0.5f, 0.0f), max_fx);
+    float fy = fminf(fmaxf(((float)y + 0.5f) * 0.5f - 0.5f, 0.0f), max_fy);
+
+    unsigned int x0 = (unsigned int)fx;
+    unsigned int y0 = (unsigned int)fy;
+    unsigned int x1 = (x0 + 1u < bw) ? (x0 + 1u) : x0;
+    unsigned int y1 = (y0 + 1u < bh) ? (y0 + 1u) : y0;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+
+    size_t plane_stride = (size_t)fft_w * (size_t)fft_h;
+    float br = bilerp_plane(real_planes, fft_w, x0, x1, y0, y1, tx, ty);
+    float bg = bilerp_plane(real_planes + plane_stride, fft_w, x0, x1, y0, y1, tx, ty);
+    float bb = bilerp_plane(real_planes + 2u * plane_stride, fft_w, x0, x1, y0, y1, tx, ty);
+
+    size_t dst_idx = (size_t)y * (size_t)w + (size_t)x;
+    ushort4 dst = color[dst_idx];
+    float r = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.x)) + br * intensity);
+    float g = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.y)) + bg * intensity);
+    float b = sanitize_radiance(sanitize_radiance(f16_to_f32(dst.z)) + bb * intensity);
+    color[dst_idx] = make_ushort4(f32_to_f16(r), f32_to_f16(g), f32_to_f16(b), dst.w);
+}
 "#;
 
 /// Returns the smallest even 7-smooth integer (`2^a * 3^b * 5^c * 7^d`, `a >= 1`) `>= n.max(2)`.
@@ -358,18 +501,22 @@ struct BloomState {
     cached_psf_key: Option<(u32, u32, u32)>,
 }
 
-/// 2D FFT diffraction bloom post-process pass operating on `float4` RGBA device buffers.
+/// 2D FFT diffraction bloom post-process pass operating on `float4` (`RGBA32F`) or packed
+/// `ushort4` (`RGBA16F`) linear HDR device buffers.
 pub struct FftBloomPass {
     cuda: Arc<CudaContext>,
+    // Declared before `scratch` so cached cuFFT plans drop strictly before their work area.
+    state: Option<BloomState>,
     scratch: Scratch,
     _module: Arc<Module>,
     fn_bright_pass: Function,
+    fn_bright_pass_f16: Function,
     fn_gen_psf: Function,
     fn_compute_psf_norm: Function,
     fn_normalize_psf: Function,
     fn_freq_mul: Function,
     fn_composite: Function,
-    state: Option<BloomState>,
+    fn_composite_f16: Function,
 }
 
 impl FftBloomPass {
@@ -390,6 +537,9 @@ impl FftBloomPass {
         let fn_bright_pass = module
             .load_function("bright_pass_extract")
             .map_err(|e| format!("load_function bright_pass_extract failed: {e}"))?;
+        let fn_bright_pass_f16 = module
+            .load_function("bright_pass_extract_f16")
+            .map_err(|e| format!("load_function bright_pass_extract_f16 failed: {e}"))?;
         let fn_gen_psf = module
             .load_function("generate_aperture_psf")
             .map_err(|e| format!("load_function generate_aperture_psf failed: {e}"))?;
@@ -405,6 +555,9 @@ impl FftBloomPass {
         let fn_composite = module
             .load_function("composite_bloom")
             .map_err(|e| format!("load_function composite_bloom failed: {e}"))?;
+        let fn_composite_f16 = module
+            .load_function("composite_bloom_f16")
+            .map_err(|e| format!("load_function composite_bloom_f16 failed: {e}"))?;
 
         let scratch = Scratch::new(&cuda.default_stream());
 
@@ -413,11 +566,13 @@ impl FftBloomPass {
             scratch,
             _module: module,
             fn_bright_pass,
+            fn_bright_pass_f16,
             fn_gen_psf,
             fn_compute_psf_norm,
             fn_normalize_psf,
             fn_freq_mul,
             fn_composite,
+            fn_composite_f16,
             state: None,
         })
     }
@@ -436,6 +591,13 @@ impl FftBloomPass {
         };
 
         if needs_rebuild {
+            if self.state.is_some() {
+                // Drain any in-flight cuFFT / bloom kernels on `stream` before dropping old plans
+                // and device buffers (`BH7-RS-23`).
+                stream
+                    .synchronize()
+                    .map_err(|e| format!("FFT bloom stream synchronize before resize failed: {e}"))?;
+            }
             // Drop old plans and buffers before allocating new ones so peak VRAM stays bounded.
             self.state = None;
             // Rebind scratch to the execution stream so plan_many / exec_* share the same stream.
@@ -537,7 +699,7 @@ impl FftBloomPass {
     }
 
     /// Enqueues the half-resolution 2D FFT diffraction bloom pass in-place on `color_ptr`
-    /// (`float4` RGBA, `w * h`) strictly asynchronously on `stream` (zero mid-frame host
+    /// (`float4` RGBA32F, `w * h`) strictly asynchronously on `stream` (zero mid-frame host
     /// synchronization; hardware timing is recorded by [`crate::profiler::GpuPassProfiler`]).
     #[expect(
         clippy::too_many_arguments,
@@ -552,6 +714,44 @@ impl FftBloomPass {
         threshold: f32,
         intensity: f32,
         blades: u32,
+    ) -> Result<(), String> {
+        self.apply_impl(stream, color_ptr, w, h, threshold, intensity, blades, false)
+    }
+
+    /// Enqueues the half-resolution 2D FFT diffraction bloom pass in-place on `rgba16f_ptr`
+    /// (packed `ushort4` RGBA16F linear HDR, `w * h`), sharing the exact same `cuFFT` plans and
+    /// procedural N-blade aperture PSF spectrum as [`Self::apply`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API signature matches apply and renderer pass parameters"
+    )]
+    pub fn apply_f16(
+        &mut self,
+        stream: &Arc<Stream>,
+        rgba16f_ptr: u64,
+        w: u32,
+        h: u32,
+        threshold: f32,
+        intensity: f32,
+        blades: u32,
+    ) -> Result<(), String> {
+        self.apply_impl(stream, rgba16f_ptr, w, h, threshold, intensity, blades, true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared internal pipeline for RGBA32F and RGBA16F bloom passes"
+    )]
+    fn apply_impl(
+        &mut self,
+        stream: &Arc<Stream>,
+        color_ptr: u64,
+        w: u32,
+        h: u32,
+        threshold: f32,
+        intensity: f32,
+        blades: u32,
+        is_f16: bool,
     ) -> Result<(), String> {
         if should_skip_bloom(w, h, color_ptr, intensity) {
             return Ok(());
@@ -674,11 +874,17 @@ impl FftBloomPass {
                 (&raw mut thresh).cast(),
             ];
             let grid = (fft_w.div_ceil(16), fft_h.div_ceil(16), 1);
-            // SAFETY: `fn_bright_pass` takes `(const float4*, float*, u32, u32, u32, u32, u32, u32, f32)`;
-            // `color_ptr` holds `w * h` `float4`s and `real_buf` holds `3 * fft_w * fft_h` `f32`s.
+            let (extract_fn, extract_name) = if is_f16 {
+                (&self.fn_bright_pass_f16, "bright_pass_extract_f16")
+            } else {
+                (&self.fn_bright_pass, "bright_pass_extract")
+            };
+            // SAFETY: `extract_fn` takes `(const float4*|const ushort4*, float*, u32, u32, u32,
+            // u32, u32, u32, f32)`; `color_ptr` holds `w * h` pixels of the matching format and
+            // `real_buf` holds `3 * fft_w * fft_h` `f32`s.
             unsafe {
-                launch_kernel_on_stream(&self.fn_bright_pass, grid, block, 0, stream, &mut args)
-                    .map_err(|e| format!("launch bright_pass_extract failed: {e}"))?;
+                launch_kernel_on_stream(extract_fn, grid, block, 0, stream, &mut args)
+                    .map_err(|e| format!("launch {extract_name} failed: {e}"))?;
             }
         }
 
@@ -738,11 +944,17 @@ impl FftBloomPass {
                 (&raw mut inten).cast(),
             ];
             let grid = (w.div_ceil(16), h.div_ceil(16), 1);
-            // SAFETY: `fn_composite` takes `(float4*, const float*, u32, u32, u32, u32, u32, u32, f32)`
-            // and operates strictly within `0..w` x `0..h`, clamping bilinear taps to `0..bw` x `0..bh`.
+            let (composite_fn, composite_name) = if is_f16 {
+                (&self.fn_composite_f16, "composite_bloom_f16")
+            } else {
+                (&self.fn_composite, "composite_bloom")
+            };
+            // SAFETY: `composite_fn` takes `(float4*|ushort4*, const float*, u32, u32, u32, u32,
+            // u32, u32, f32)` and operates strictly within `0..w` x `0..h`, clamping bilinear taps
+            // to `0..bw` x `0..bh`.
             unsafe {
-                launch_kernel_on_stream(&self.fn_composite, grid, block, 0, stream, &mut args)
-                    .map_err(|e| format!("launch composite_bloom failed: {e}"))?;
+                launch_kernel_on_stream(composite_fn, grid, block, 0, stream, &mut args)
+                    .map_err(|e| format!("launch {composite_name} failed: {e}"))?;
             }
         }
 
@@ -838,37 +1050,53 @@ mod tests {
     }
 
     #[test]
-    fn fft_bloom_cuda_source_is_headerless() {
+    fn fft_bloom_cu_is_self_contained_for_nvrtc() {
         assert!(
             !FFT_BLOOM_CU.contains("#include"),
-            "FFT_BLOOM_CU must stay headerless so NVRTC compiles cleanly with empty include_dirs"
+            "FFT_BLOOM_CU compiles via NVRTC with empty include dirs and must not contain #include directives"
         );
-    }
-
-    #[test]
-    #[ignore = "needs the NVRTC runtime library"]
-    fn fft_bloom_cuda_source_compiles_via_nvrtc_with_empty_includes() {
-        let mut prog = nvrtc::Program::new(FFT_BLOOM_CU, Some("fft_bloom.cu"), &[])
-            .expect("nvrtc::Program::new(FFT_BLOOM_CU)");
-        let opts = nvrtc::CompileOptions::new()
-            .arch("compute_75")
-            .std("c++17")
-            .math_mode(nvrtc::MathMode::Fast);
-        prog.compile(&opts)
-            .expect("FFT_BLOOM_CU must compile via NVRTC with empty include_dirs");
-        let ptx = prog.ptx().expect("FFT_BLOOM_CU PTX retrieval");
-        let ptx_text = String::from_utf8_lossy(&ptx);
         for entry in [
             "bright_pass_extract",
+            "bright_pass_extract_f16",
             "generate_aperture_psf",
             "compute_psf_norm",
             "normalize_psf_spectrum",
             "freq_mul_psf",
             "composite_bloom",
+            "composite_bloom_f16",
+        ] {
+            assert!(
+                FFT_BLOOM_CU.contains(entry),
+                "FFT_BLOOM_CU missing kernel entry point {entry}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA/NVRTC runtime"]
+    fn fft_bloom_cu_compiles_with_nvrtc_and_exports_all_kernels() {
+        let mut prog = nvrtc::Program::new(FFT_BLOOM_CU, Some("fft_bloom.cu"), &[])
+            .expect("create NVRTC program for fft_bloom.cu");
+        let opts = nvrtc::CompileOptions::new()
+            .arch("compute_75")
+            .std("c++17")
+            .math_mode(nvrtc::MathMode::Fast);
+        let ptx_text = prog
+            .compile(&opts)
+            .expect("FFT_BLOOM_CU must compile cleanly via NVRTC with empty include dirs");
+        for entry in [
+            "bright_pass_extract",
+            "bright_pass_extract_f16",
+            "generate_aperture_psf",
+            "compute_psf_norm",
+            "normalize_psf_spectrum",
+            "freq_mul_psf",
+            "composite_bloom",
+            "composite_bloom_f16",
         ] {
             assert!(
                 ptx_text.contains(entry),
-                "compiled fft_bloom PTX missing entry point {entry}"
+                "compiled fft_bloom.cu PTX missing kernel symbol {entry}"
             );
         }
     }

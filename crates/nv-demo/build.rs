@@ -1,21 +1,17 @@
-//! Build-time PTX precompilation, NVTX v3 shim compilation, and NGX DLL staging for `nv-demo`.
+//! Build-time PTX precompilation and NGX DLL staging for `nv-demo`.
 //!
 //! **What.** Compiles `shaders/raytracer.cu` and `shaders/tonemap.cu` to `$OUT_DIR/*.ptx` via
-//! `nvcc` when CUDA + OptiX headers are available, compiles the optional header-only NVTX v3 shim
-//! (`nvtx_shim.c`), and stages `nvngx_dlss.dll` / `nvngx_dlssd.dll` alongside the binary when
-//! present in `NGX_SDK_ROOT` or `../../.sdk/ngx`.
+//! `nvcc` when CUDA + OptiX headers are available, and stages `nvngx_dlss.dll` / `nvngx_dlssd.dll`
+//! alongside the binary when present in `NGX_SDK_ROOT` or `../../.sdk/ngx`.
 //! **Why.** Allows `nv-demo` binaries to start cleanly without runtime `<optix.h>` or NVRTC while
 //! still supporting live NVRTC shader hot-reload (`F5`) when headers are available.
-//! **How.** Reuses `src/optix_sdk.rs` (via `#[path]`) for OptiX header discovery so build-time
-//! `nvcc` and runtime NVRTC always target the same SDK version.
+//! **How.** Calls `nv_loader::optix_sdk::include_dir()` so build-time `nvcc` and runtime NVRTC
+//! always target the same SDK version. NVTX3 shim compilation lives in `nv-kit/build.rs`.
 //! **Used by** Cargo build script for `nv-demo`.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[path = "src/optix_sdk.rs"]
-mod optix_sdk;
 
 /// `nvcc` from `CUDA_PATH` / `CUDA_HOME` / `CUDA_ROOT`, else from `PATH`; `None` when absent.
 fn find_nvcc() -> Option<PathBuf> {
@@ -84,44 +80,6 @@ fn compile_ptx(
     Ok(())
 }
 
-fn find_cuda_nvtx_include() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    for var in ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"] {
-        if let Ok(root) = env::var(var) {
-            candidates.push(PathBuf::from(root).join("include"));
-        }
-    }
-    #[cfg(not(windows))]
-    candidates.push(PathBuf::from("/usr/local/cuda/include"));
-    candidates
-        .into_iter()
-        .find(|p| p.join("nvtx3").join("nvToolsExt.h").is_file())
-}
-
-fn build_nvtx_shim() {
-    println!("cargo::rustc-check-cfg=cfg(has_nvtx3)");
-    println!("cargo::rerun-if-changed=nvtx_shim.c");
-    println!("cargo::rerun-if-env-changed=CUDA_HOME");
-    println!("cargo::rerun-if-env-changed=CUDA_ROOT");
-
-    let Some(inc) = find_cuda_nvtx_include() else {
-        return;
-    };
-    let mut build = cc::Build::new();
-    build.file("nvtx_shim.c").include(&inc).warnings(false);
-    match build.try_compile("nv_demo_nvtx") {
-        Ok(()) => {
-            if cfg!(target_os = "linux") {
-                println!("cargo::rustc-link-lib=dl");
-            }
-            println!("cargo::rustc-cfg=has_nvtx3");
-        }
-        Err(err) => {
-            println!("cargo::warning=NVTX3 shim compile failed ({err}); using no-op markers");
-        }
-    }
-}
-
 fn stage_dlss_runtime(out_dir: &Path) {
     println!("cargo:rerun-if-env-changed=NGX_SDK_ROOT");
     let ngx_root = env::var_os("NGX_SDK_ROOT")
@@ -185,7 +143,6 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_embedded_ptx)");
     println!("cargo:rerun-if-changed=shaders/raytracer.cu");
     println!("cargo:rerun-if-changed=shaders/tonemap.cu");
-    println!("cargo:rerun-if-changed=src/optix_sdk.rs");
     println!("cargo:rerun-if-env-changed=OPTIX_ROOT");
     println!("cargo:rerun-if-env-changed=ProgramData");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -194,12 +151,11 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     stage_dlss_runtime(&out_dir);
-    build_nvtx_shim();
     let Some(nvcc) = find_nvcc() else {
         println!("cargo:warning=nvcc not found; nv-demo shaders will be compiled at runtime by NVRTC");
         return;
     };
-    let optix_inc = match optix_sdk::include_dir() {
+    let optix_inc = match nv_loader::optix_sdk::include_dir() {
         Ok(inc) => inc,
         Err(err) => {
             println!(

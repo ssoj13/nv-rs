@@ -4,12 +4,12 @@
 //! naming ([`name_current_thread`]), and ARGB stage color constants (`COLOR_*`) for `OptiX RT`,
 //! `Denoise`, `Bloom`, `Tonemap`, and `DLSS`.
 //! **Why.** Lets Nsight Systems (`nsys profile`) display color-coded CPU/GPU render stages
-//! without adding Cargo dependencies or requiring any runtime NVTX DLLs.
+//! without adding runtime NVTX DLL dependencies.
 //! **How.** When `$CUDA_PATH/include/nvtx3/nvToolsExt.h` is found at build time, `build.rs`
 //! compiles `nvtx_shim.c` and enables `cfg(has_nvtx3)`; at runtime NVTX v3 dynamically binds to
 //! the profiler injection library via `NVTX_INJECTION64_PATH` or collapses to a single null check.
 //! Without CUDA headers, all functions compile to inline no-ops.
-//! **Used by** `renderer.rs` and `main.rs`.
+//! **Used by.** `nv-demo`, `csg-render-optix`, and `csg-studio`.
 
 use std::ffi::CStr;
 use std::marker::PhantomData;
@@ -23,14 +23,13 @@ pub const COLOR_BLOOM: u32 = 0xFFFF_B703;
 /// ARGB color for the CUDA tonemap pass (violet).
 pub const COLOR_TONEMAP: u32 = 0xFF9B_5DE5;
 /// ARGB color for the NGX DLSS / DLSS-RR pass (magenta).
-#[cfg(feature = "ngx")]
 pub const COLOR_DLSS: u32 = 0xFFF1_5BB5;
 
 #[cfg(has_nvtx3)]
 unsafe extern "C" {
-    fn nv_demo_nvtx_push(name: *const std::ffi::c_char, argb: u32);
-    fn nv_demo_nvtx_pop();
-    fn nv_demo_nvtx_name_thread(name: *const std::ffi::c_char);
+    fn nv_kit_nvtx_push(name: *const std::ffi::c_char, argb: u32);
+    fn nv_kit_nvtx_pop();
+    fn nv_kit_nvtx_name_thread(name: *const std::ffi::c_char);
 }
 
 /// RAII guard for a nested NVTX range on the current thread.
@@ -47,10 +46,10 @@ impl NvtxRange {
     #[inline]
     pub fn new(name: &'static CStr, argb: u32) -> Self {
         #[cfg(has_nvtx3)]
-        // SAFETY: `name` is a valid NUL-terminated `'static` C string; `nv_demo_nvtx_push`
+        // SAFETY: `name` is a valid NUL-terminated `'static` C string; `nv_kit_nvtx_push`
         // only reads it during the call and never retains the pointer.
         unsafe {
-            nv_demo_nvtx_push(name.as_ptr(), argb);
+            nv_kit_nvtx_push(name.as_ptr(), argb);
         }
         #[cfg(not(has_nvtx3))]
         let _ = (name, argb);
@@ -66,7 +65,7 @@ impl Drop for NvtxRange {
         #[cfg(has_nvtx3)]
         // SAFETY: Matches the push in `NvtxRange::new` on the same thread (`!Send`).
         unsafe {
-            nv_demo_nvtx_pop();
+            nv_kit_nvtx_pop();
         }
     }
 }
@@ -77,7 +76,7 @@ pub fn name_current_thread(name: &'static CStr) {
     #[cfg(has_nvtx3)]
     // SAFETY: `name` is a valid NUL-terminated `'static` C string read synchronously by NVTX.
     unsafe {
-        nv_demo_nvtx_name_thread(name.as_ptr());
+        nv_kit_nvtx_name_thread(name.as_ptr());
     }
     #[cfg(not(has_nvtx3))]
     let _ = name;

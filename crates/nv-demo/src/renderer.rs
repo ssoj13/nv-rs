@@ -535,7 +535,7 @@ impl Default for DemoSettings {
             glass_absorb: 0.85,
             glass_rough: 0.02,
             neon_on: true,
-            omm_mode: 1,
+            omm_mode: 0,
 
             sky_mode: 1,
             sky_intensity: 1.0,
@@ -3142,6 +3142,7 @@ mod tests {
         assert!(settings_need_temporal_cut(&base, &mode_cut));
 
         let mut omm_cut = base;
+        assert_eq!(base.omm_mode, 0, "OMM halo must default to Off");
         omm_cut.omm_mode = 2;
         assert!(settings_need_temporal_cut(&base, &omm_cut));
     }

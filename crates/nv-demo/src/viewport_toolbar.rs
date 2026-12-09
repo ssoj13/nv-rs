@@ -3,7 +3,8 @@
 //!
 //! **What.** Renders a floating glass-pill viewport toolbar ([`show_viewport_toolbar`]) anchored
 //! to any viewport edge ([`ToolbarEdge`]) with smooth collapse/expand animation, drag-to-edge
-//! re-anchoring on the handle, fixed-width stepper-combos (`AOV`, `Fractal`, `OMM`), a unified
+//! re-anchoring on the handle, fixed-width stepper-combos (`AOV`, `Fractal`), a 3-state `OMM`
+//! toggle (`Off` / `Hardware OMM` / `Any-Hit`), a unified
 //! `Play / Animation` popover controlling [`DemoAnimator`], compact camera navigation controls
 //! (`NavMode`, `NavScheme`, `NavFeel`, Reset `F`), `EV` readout, `Split A/B`, and
 //! capture/hot-reload buttons.
@@ -359,13 +360,31 @@ pub fn show_viewport_toolbar(
                             "SDF fractal",
                         );
                         tb_separator(ui);
-                        tb_stepper_combo(
-                            ui,
-                            "nv_tb_omm",
-                            &OMM_LABELS,
-                            &mut settings.omm_mode,
-                            "OMM halo mode",
+                        // 3-state OMM halo toggle (Off -> Hardware OMM -> Any-Hit; LMB next, RMB prev).
+                        let omm_cur = (settings.omm_mode as usize).min(OMM_LABELS.len() - 1);
+                        let omm_short = match omm_cur {
+                            0 => "OMM Off",
+                            1 => "HW OMM",
+                            _ => "Any-Hit",
+                        };
+                        let omm_tip = format!(
+                            "OMM Halo: {} (LMB: next, RMB: prev)\nOff | Hardware OMM | Any-Hit",
+                            OMM_LABELS[omm_cur]
                         );
+                        let omm_resp = tb_pill_btn(
+                            ui,
+                            ic::APERTURE,
+                            omm_short,
+                            78.0,
+                            omm_cur != 0,
+                            &omm_tip,
+                        );
+                        if omm_resp.clicked() {
+                            settings.omm_mode = ((omm_cur + 1) % OMM_LABELS.len()) as u32;
+                        } else if omm_resp.secondary_clicked() {
+                            settings.omm_mode =
+                                ((omm_cur + OMM_LABELS.len() - 1) % OMM_LABELS.len()) as u32;
+                        }
                         tb_separator(ui);
 
                         // Compact cyclic AI Mode button (LMB next / RMB prev over GPU-supported modes).

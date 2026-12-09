@@ -195,6 +195,16 @@ impl Mp4Muxer {
         }
 
         let tmp = PartialFile::sibling_of(path)?;
+        if let Some(parent) = tmp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create MP4 output directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1281,5 +1291,21 @@ mod tests {
         }
         assert_eq!(mux.sample_buf.as_ptr(), ptr, "sample buffer must not be reallocated");
         assert_eq!(mux.sample_buf.capacity(), cap);
+    }
+
+    #[test]
+    fn create_creates_missing_parent_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "nv_demo_mp4_mkdir_{}_{}",
+            std::process::id(),
+            PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = root.join("renders").join("out.mp4");
+        assert!(!root.exists());
+        let mut mux = Mp4Muxer::create(&path, 64, 64, VideoProfile::SdrH264).unwrap();
+        mux.write_annexb_frame(&H264_IDR_AU, 1500).unwrap();
+        assert_eq!(mux.finish().unwrap(), 1);
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

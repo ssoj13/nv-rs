@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" role="img" aria-label="nv-wgpu Zero-Copy CUDA to wgpu Interop in VRAM">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0%" stop-color="#111F38"/>
+      <stop offset="58%" stop-color="#080E1B"/>
+      <stop offset="100%" stop-color="#0B1628"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="58%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="panelBg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#0F1A2E"/>
+      <stop offset="100%" stop-color="#080E1B"/>
+    </linearGradient>
+    <linearGradient id="s4Optix" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#253924"/>
+      <stop offset="100%" stop-color="#131F2A"/>
+    </linearGradient>
+    <linearGradient id="s4Wgpu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1C344D"/>
+      <stop offset="100%" stop-color="#121C2E"/>
+    </linearGradient>
+    <linearGradient id="s4Shared" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#132238"/>
+      <stop offset="100%" stop-color="#0A1322"/>
+    </linearGradient>
+    <linearGradient id="s4Sync" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#33281A"/>
+      <stop offset="100%" stop-color="#1B1926"/>
+    </linearGradient>
+    <linearGradient id="liBg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#1E2D45"/>
+      <stop offset="100%" stop-color="#11192B"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="390" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="388.5" rx="13.5" fill="none" stroke="#26354D" stroke-width="1.5"/>
+
+  <rect x="34" y="22" width="892" height="3.5" rx="1.75" fill="url(#rule)"/>
+  <text x="34" y="45" fill="#84CC16" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.6">NV-WGPU INTEROP</text>
+  <text x="34" y="75" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="25" font-weight="700">Zero-Copy CUDA ↔ wgpu in VRAM</text>
+
+  <!-- Left diagram panel -->
+  <rect x="34" y="94" width="430" height="270" rx="10" fill="url(#panelBg)" stroke="#26354D" stroke-width="1.2"/>
+
+  <rect x="50" y="110" width="188" height="68" rx="9" fill="url(#s4Optix)" stroke="#76B900" stroke-width="1.5"/>
+  <text x="144" y="139" fill="#D9F99D" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">OptiX / CUDA</text>
+  <text x="144" y="160" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" text-anchor="middle">Raytrace · cuFFT · Tonemap</text>
+
+  <rect x="260" y="110" width="188" height="68" rx="9" fill="url(#s4Wgpu)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="354" y="139" fill="#7DD3FC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">wgpu + egui</text>
+  <text x="354" y="160" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" text-anchor="middle">Vulkan / DX12 Swapchain</text>
+
+  <line x1="144" y1="178" x2="144" y2="210" stroke="#76B900" stroke-width="3"/>
+  <line x1="354" y1="178" x2="354" y2="210" stroke="#38BDF8" stroke-width="3"/>
+
+  <rect x="58" y="210" width="382" height="62" rx="9" fill="url(#s4Shared)" stroke="#76B900" stroke-width="2"/>
+  <text x="249" y="236" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="14" font-weight="700" text-anchor="middle">SharedBuffer / SharedTexture (VRAM)</text>
+  <text x="249" y="257" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" text-anchor="middle">Win32 NT Handle (Win) · OPAQUE_FD (Linux)</text>
+
+  <rect x="58" y="286" width="382" height="62" rx="9" fill="url(#s4Sync)" stroke="#F59E0B" stroke-width="1.5"/>
+  <text x="249" y="312" fill="#FDE68A" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="14" font-weight="700" text-anchor="middle">InteropSemaphore (GPU-side sync)</text>
+  <text x="249" y="333" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" text-anchor="middle">Vulkan Timeline · DX12 ID3D12Fence</text>
+
+  <!-- Right 4 bullet cards -->
+  <rect x="484" y="94" width="442" height="58" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="484" y="94" width="4" height="58" rx="2" fill="#76B900"/>
+  <text x="502" y="118" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Zero CPU roundtrips</text>
+  <text x="502" y="138" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Pixels stay in device-local VRAM end to end.</text>
+
+  <rect x="484" y="164" width="442" height="58" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="484" y="164" width="4" height="58" rx="2" fill="#38BDF8"/>
+  <text x="502" y="188" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Strict GPU identity match</text>
+  <text x="502" y="208" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Verifies adapters by <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">UUID</tspan> / <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">LUID</tspan> — zero silent downgrades.</text>
+
+  <rect x="484" y="234" width="442" height="58" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="484" y="234" width="4" height="58" rx="2" fill="#76B900"/>
+  <text x="502" y="258" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">No raw <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">vkQueueSubmit</tspan></text>
+  <text x="502" y="278" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Barriers record into <tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">wgpu</tspan> encoders via <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">Queue::submit</tspan>.</text>
+
+  <rect x="484" y="304" width="442" height="60" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="484" y="304" width="4" height="60" rx="2" fill="#38BDF8"/>
+  <text x="502" y="328" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Panic-free bounded waits</text>
+  <text x="502" y="348" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Bounded timeouts &amp; <tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">DeviceLost</tspan> tracking protect <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">Drop</tspan>.</text>
+</svg>

@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" role="img" aria-label="OptiX Kernels in Pure Rust via cuda-oxide and Python Extension nv_rs">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0%" stop-color="#111F38"/>
+      <stop offset="58%" stop-color="#080E1B"/>
+      <stop offset="100%" stop-color="#0B1628"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="58%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="codeBg" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0%" stop-color="#0A1222"/>
+      <stop offset="100%" stop-color="#050912"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#21314A"/>
+      <stop offset="100%" stop-color="#121B2D"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="390" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="388.5" rx="13.5" fill="none" stroke="#26354D" stroke-width="1.5"/>
+
+  <rect x="34" y="22" width="892" height="3.5" rx="1.75" fill="url(#rule)"/>
+  <text x="34" y="45" fill="#84CC16" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.6">RUST ON GPU &amp; PYTHON</text>
+  <text x="34" y="75" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="25" font-weight="700">OptiX Kernels in Pure Rust + Python (nv_rs)</text>
+
+  <!-- Left Rust device code block -->
+  <rect x="34" y="94" width="528" height="272" rx="10" fill="url(#codeBg)" stroke="#334155" stroke-width="1.2"/>
+  <rect x="34" y="94" width="528" height="3.5" rx="1.75" fill="#76B900"/>
+
+  <text x="54" y="124" fill="#64748B" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12">// device/optix-device-tests/src/cases/shade.rs</text>
+  <text x="54" y="148" fill="#A3E635" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">#[cuda_module]</text>
+  <text x="54" y="169" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">mod</tspan> kernels {</text>
+  <text x="76" y="190" fill="#A3E635" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">#[kernel]</text>
+  <text x="76" y="211" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">pub fn</tspan> <tspan fill="#D9F99D">__raygen__render</tspan>() {</text>
+  <text x="98" y="232" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">unsafe</tspan> {</text>
+  <text x="120" y="253" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">let</tspan> [x, y, _] = state::launch_index();</text>
+  <text x="120" y="274" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">let</tspan> ray = Ray::new(orig, dir, <tspan fill="#FDE68A">0.0</tspan>, <tspan fill="#FDE68A">1e16</tspan>);</text>
+  <text x="120" y="295" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">trace::trace(p.handle, &amp;ray, &amp;opts, &amp;<tspan fill="#38BDF8" font-weight="700">mut</tspan> shade);</text>
+  <text x="98" y="316" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">}</text>
+  <text x="76" y="335" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">}</text>
+  <text x="54" y="354" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">}</text>
+
+  <!-- Right 2 cards -->
+  <rect x="582" y="94" width="344" height="128" rx="9" fill="url(#cardBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="582" y="94" width="344" height="3.5" rx="1.75" fill="#76B900"/>
+  <text x="600" y="124" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="16" font-weight="700">device/ via cuda-oxide</text>
+  <text x="600" y="150" fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12">cargo oxide run --arch sm_86</text>
+  <text x="600" y="174" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Compiles Rust OptiX PTX straight to RT cores.</text>
+  <text x="600" y="196" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Upstream <tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">NVIDIA/cuda-rust</tspan> PRs #1818–#1821.</text>
+
+  <rect x="582" y="238" width="344" height="128" rx="9" fill="url(#cardBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="582" y="238" width="344" height="3.5" rx="1.75" fill="#38BDF8"/>
+  <text x="600" y="268" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="16" font-weight="700">Python: python/nv-py</text>
+  <text x="600" y="294" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Exposes the unified stack as <tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">nv_rs</tspan></text>
+  <text x="600" y="316" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">with zero-copy <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">DLPack</tspan> tensor interop</text>
+  <text x="600" y="338" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">and 26 PEP 561 <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">.pyi</tspan> type stubs.</text>
+</svg>

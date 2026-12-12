@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-label="nv-rs Architecture: One Context and VRAM Spine Across 20+ NVIDIA SDKs">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0%" stop-color="#111F38"/>
+      <stop offset="58%" stop-color="#080E1B"/>
+      <stop offset="100%" stop-color="#0B1628"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="58%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="panelBg" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#0F1A2E"/>
+      <stop offset="100%" stop-color="#080E1B"/>
+    </linearGradient>
+    <linearGradient id="boxDark" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#243552"/>
+      <stop offset="100%" stop-color="#111A2B"/>
+    </linearGradient>
+    <linearGradient id="boxSpine" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D355E"/>
+      <stop offset="50%" stop-color="#162849"/>
+      <stop offset="100%" stop-color="#0F1C36"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#21314A"/>
+      <stop offset="100%" stop-color="#121B2D"/>
+    </linearGradient>
+    <linearGradient id="arrowG" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="400" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="398.5" rx="13.5" fill="none" stroke="#26354D" stroke-width="1.5"/>
+
+  <rect x="34" y="22" width="892" height="3.5" rx="1.75" fill="url(#rule)"/>
+  <text x="34" y="45" fill="#84CC16" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.6">ARCHITECTURE</text>
+  <text x="34" y="75" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="25" font-weight="700">One Context &amp; VRAM Spine Across 20+ NVIDIA SDKs</text>
+
+  <!-- Diagram panel -->
+  <rect x="34" y="92" width="892" height="176" rx="10" fill="url(#panelBg)" stroke="#26354D" stroke-width="1.2"/>
+
+  <rect x="52" y="108" width="182" height="66" rx="9" fill="url(#boxDark)" stroke="#475569" stroke-width="1.5"/>
+  <text x="143" y="136" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">Local SDKs</text>
+  <text x="143" y="157" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5" text-anchor="middle">CUDA · OptiX · NGX</text>
+
+  <line x1="234" y1="141" x2="262" y2="141" stroke="url(#arrowG)" stroke-width="3"/>
+  <polygon points="262,135 273,141 262,147" fill="#76B900"/>
+
+  <rect x="275" y="108" width="190" height="66" rx="9" fill="url(#boxDark)" stroke="#76B900" stroke-width="1.5"/>
+  <text x="370" y="136" fill="#D9F99D" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">nv-bindgen</text>
+  <text x="370" y="157" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5" text-anchor="middle">vcv-rs → OUT_DIR</text>
+
+  <line x1="465" y1="141" x2="493" y2="141" stroke="url(#arrowG)" stroke-width="3"/>
+  <polygon points="493,135 504,141 493,147" fill="#38BDF8"/>
+
+  <rect x="506" y="108" width="190" height="66" rx="9" fill="url(#boxDark)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="601" y="136" fill="#7DD3FC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">nv-loader</text>
+  <text x="601" y="157" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5" text-anchor="middle">catalog + version gate</text>
+
+  <line x1="696" y1="141" x2="724" y2="141" stroke="url(#arrowG)" stroke-width="3"/>
+  <polygon points="724,135 735,141 724,147" fill="#76B900"/>
+
+  <rect x="737" y="108" width="171" height="66" rx="9" fill="url(#boxDark)" stroke="#76B900" stroke-width="1.5"/>
+  <text x="822" y="136" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="700" text-anchor="middle">cuda-core-ext</text>
+  <text x="822" y="157" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5" text-anchor="middle">Context · Stream · Lease</text>
+
+  <!-- Shared VRAM spine -->
+  <rect x="52" y="190" width="856" height="64" rx="9" fill="url(#boxSpine)" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="480" y="217" fill="#F8FAFC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="13" font-weight="700" text-anchor="middle">optix · ngx · cufft · cublas · cudnn · nvrtc · nvenc · nvdec · nvjpeg · nvml · cupti · nv-wgpu</text>
+  <text x="480" y="240" fill="#93C5FD" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13" text-anchor="middle">One VRAM buffer travels across every crate with zero copies and zero adapters</text>
+
+  <!-- 3 bottom cards -->
+  <rect x="34" y="284" width="286" height="92" rx="9" fill="url(#cardBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="284" width="286" height="3.5" rx="1.75" fill="#76B900"/>
+  <text x="50" y="311" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15" font-weight="700">0 Vendor Headers</text>
+  <text x="50" y="334" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5"><tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">bootstrap.py</tspan> provisions local SDKs;</text>
+  <text x="50" y="354" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">prebuilt bindings only when absent.</text>
+
+  <rect x="337" y="284" width="286" height="92" rx="9" fill="url(#cardBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="337" y="284" width="286" height="3.5" rx="1.75" fill="#38BDF8"/>
+  <text x="353" y="311" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15" font-weight="700">Panic-Free Loader</text>
+  <text x="353" y="334" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5"><tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">nv-loader</tspan> handles DriverStore &amp;</text>
+  <text x="353" y="354" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">transitive DLLs with typed errors.</text>
+
+  <rect x="640" y="284" width="286" height="92" rx="9" fill="url(#cardBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="640" y="284" width="286" height="3.5" rx="1.75" fill="#76B900"/>
+  <text x="656" y="311" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15" font-weight="700">Shared Scratch &amp; Teardown</text>
+  <text x="656" y="334" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5">Unified scratch pools and typed</text>
+  <text x="656" y="354" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.5"><tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">Drop</tspan> sink in <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">cuda-core-ext</tspan>.</text>
+</svg>

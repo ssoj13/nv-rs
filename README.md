@@ -2,6 +2,8 @@
 
 *How trying to reach hardware RT cores from Rust turned into `nv-rs` — a 40+ crate ecosystem for CUDA, OptiX, DLSS, Video Codec, and zero-copy `wgpu` interop.*
 
+![Full RTX Frame on One Shared GPU Spine](docs/slides/rtx-pipeline.webp)
+
 It started as a weekend project. I wanted `render-rs` to be fast enough to be genuinely useful, so I sat down with my AI agents to figure out how to squeeze out more ray-tracing throughput. They took one look at the numbers and basically went: *"Shiver me timbers, matey, NVIDIA's hardware RT cores are the only way — anything else is a fool's voyage."* The catch? Those RT cores only speak OptiX, which lives firmly in C++/CUDA territory. From Rust, we didn't even have a boarding plank.
 
 So I asked the obvious follow-up: *what would it actually take to bring OptiX to Rust properly?*
@@ -29,8 +31,12 @@ Instead of wrapping one API in isolation, `nv-rs` covers the full NVIDIA ecosyst
 
 Most Rust bindings to C/C++ GPU libraries stop at `bindgen` output. That works for a single library, but falls apart when you try to combine them in a real renderer or compute pipeline. Here is what `nv-rs` does differently:
 
+![One Context & VRAM Spine Across 20+ NVIDIA SDKs](docs/slides/architecture-spine.svg)
+
 ### 1. One CUDA Context and Stream Across the Entire Stack
 Standalone `*-sys` crates almost always define their own incompatible context and stream handles. In `nv-rs`, everything sits on top of `cuda-core` (from `NVIDIA/cuda-rust`) and `cuda-core-ext`. Buffers and streams move between OptiX, cuBLAS, NVENC, and `wgpu` without copies, unsafe handle transmutes, or type conflicts.
+
+![Zero-Copy CUDA to wgpu Interop in VRAM](docs/slides/nv-wgpu-interop.svg)
 
 ### 2. Zero Proprietary Headers in the Repository
 NVIDIA’s SDK headers stay where they belong — on your machine. At build time, `nv-bindgen` discovers your local SDKs (via `vcv-rs`), generates clean bindings, shims, and return policies into `OUT_DIR`, and falls back to prebuilt bindings if an SDK isn’t installed.
@@ -41,8 +47,12 @@ On Windows especially, NVIDIA libraries are scattered across `System32`, the dri
 ### 4. Strict `unsafe` Discipline
 FFI is inherently unsafe, so the workspace enforces strict guardrails: `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks` are set to `deny`. Every `unsafe` block must carry a `// SAFETY:` invariant proof, and the safe wrapper crates handle validation, native status conversion, and resource lifetimes.
 
+![Safety and C-ABI Invariants Across Rust and CUDA/OptiX](docs/slides/safety-invariants.svg)
+
 ### 5. Rust on the Device Side Too
 Writing OptiX kernels shouldn’t force you back into C++ if you don’t want it to. `nv-rs` includes a dedicated `device/` workspace for compiling CUDA/OptiX device code in Rust via `cuda-oxide`. Pushing Rust into OptiX device code also uncovered real compiler gaps — such as cooperative vectors, device globals, and SBT callables — which led to upstream fixes submitted to `NVIDIA/cuda-rust` (PRs #1818–#1821).
+
+![OptiX Kernels in Pure Rust via cuda-oxide and Python Extension nv_rs](docs/slides/device-rust-python.svg)
 
 ### 6. Built for Real Workflows
 The repository ships with `xtask` tooling for coverage inventories, prebuilt artifacts, and runtime DLL deployment, alongside a full Astro/Starlight documentation site. It runs on **Windows and Linux**, across both **`x86_64` and `aarch64`**.
@@ -115,6 +125,8 @@ GPU integration tests are marked `#[ignore]` and run via `-- --ignored` (or `pyt
 ## Interactive RTX Demo (`crates/nv-demo/`)
 
 A self-contained, 100% open-source interactive OptiX 9 RTX showcase (`crates/nv-demo/`, binary `nv-demo`) with **zero private git dependencies** (using only `nv-rs` workspace crates, public upstream `NVIDIA/cuda-rust`, and crates.io packages):
+
+![nv-demo Interactive OptiX 9 Showcase and Telemetry](docs/slides/nv-demo-showcase.webp)
 
 - **Classic Procedural OptiX 9 Stage**: Hero analytical SDF fractals (**Mandelbulb**, **Mandelbox**, **KIFS Octahedron** with full TRS transform, spin, and iteration/power/scale controls), scratched metal stage floor (`TriangleMesh` with `random_vertex_access: true`), orbiting dielectric glass satellites, emissive neon accent ring, and dual-GAS **Opacity Micro-Map (`OMM Halo`: `Off | OMM | Any-Hit`)**.
 - **RT, Tensor & CUDA Compute Pipeline**: **Shader Execution Reordering (SER)** (`optixTraverse` / `optixReorder` / `optixInvoke`), **OptiX AI Denoiser**, **NGX DLSS Super Resolution & Ray Reconstruction (DLSS SR/RR)** (optional `ngx` feature with graceful fallback when DLSS DLLs are absent), **`nvrtc`** live `.cu` → PTX shader hot-reload, and **`cufft`** 2D optical diffraction bloom.

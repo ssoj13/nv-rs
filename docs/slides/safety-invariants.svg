@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="Safety and C-ABI Invariants in nv-rs">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0%" stop-color="#111F38"/>
+      <stop offset="58%" stop-color="#080E1B"/>
+      <stop offset="100%" stop-color="#0B1628"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#76B900"/>
+      <stop offset="58%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="liBg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#1E2D45"/>
+      <stop offset="100%" stop-color="#11192B"/>
+    </linearGradient>
+    <linearGradient id="codeBg" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0%" stop-color="#0A1222"/>
+      <stop offset="100%" stop-color="#050912"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="410" rx="14" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="408.5" rx="13.5" fill="none" stroke="#26354D" stroke-width="1.5"/>
+
+  <rect x="34" y="22" width="892" height="3.5" rx="1.75" fill="url(#rule)"/>
+  <text x="34" y="45" fill="#84CC16" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.6">SAFETY &amp; INVARIANTS</text>
+  <text x="34" y="75" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="25" font-weight="700">Making Rust ↔ CUDA / OptiX Boringly Safe</text>
+
+  <!-- Left 4 cards -->
+  <rect x="34" y="94" width="430" height="64" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="94" width="4" height="64" rx="2" fill="#76B900"/>
+  <text x="52" y="120" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Strict workspace lints</text>
+  <text x="52" y="141" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5"><tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">unsafe_op_in_unsafe_fn</tspan> &amp; <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">undocumented_unsafe_blocks = deny</tspan></text>
+
+  <rect x="34" y="170" width="430" height="64" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="170" width="4" height="64" rx="2" fill="#38BDF8"/>
+  <text x="52" y="196" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Async stream lifetime guard</text>
+  <text x="52" y="217" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12"><tspan fill="#7DD3FC" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">enqueue_leased</tspan> prevents <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">Drop</tspan> from freeing buffers mid-flight.</text>
+
+  <rect x="34" y="246" width="430" height="64" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="246" width="4" height="64" rx="2" fill="#76B900"/>
+  <text x="52" y="272" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">Typed teardown sink</text>
+  <text x="52" y="293" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12"><tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">Drop</tspan> errors route to <tspan fill="#D9F99D" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace">cuda_core_ext::teardown</tspan>.</text>
+
+  <rect x="34" y="322" width="430" height="64" rx="8" fill="url(#liBg)" stroke="#334155" stroke-width="1"/>
+  <rect x="34" y="322" width="4" height="64" rx="2" fill="#38BDF8"/>
+  <text x="52" y="348" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700">CI &amp; hardware verified</text>
+  <text x="52" y="369" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12">409+ unit tests, RTX GPU tests &amp; 5/5 GitHub Actions jobs.</text>
+
+  <!-- Right code block -->
+  <rect x="484" y="94" width="442" height="292" rx="10" fill="url(#codeBg)" stroke="#334155" stroke-width="1.2"/>
+  <rect x="484" y="94" width="442" height="3.5" rx="1.75" fill="#38BDF8"/>
+  <text x="504" y="124" fill="#64748B" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12">// crates/nv-demo/src/renderer.rs</text>
+  <text x="504" y="143" fill="#64748B" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12">// C-ABI locked at compile time on BOTH sides</text>
+
+  <text x="504" y="172" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">const</tspan> _: () = assert!(</text>
+  <text x="528" y="191" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">size_of::&lt;<tspan fill="#D9F99D">LaunchParams</tspan>&gt;() == <tspan fill="#FDE68A">448</tspan></text>
+  <text x="504" y="210" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">);</text>
+
+  <text x="504" y="232" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">const</tspan> _: () = assert!(</text>
+  <text x="528" y="251" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">offset_of!(<tspan fill="#D9F99D">LaunchParams</tspan>, classic_motion) == <tspan fill="#FDE68A">64</tspan></text>
+  <text x="504" y="270" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">);</text>
+
+  <text x="504" y="292" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5"><tspan fill="#38BDF8" font-weight="700">const</tspan> _: () = assert!(</text>
+  <text x="528" y="311" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">offset_of!(<tspan fill="#D9F99D">LaunchParams</tspan>, cam_pos) == <tspan fill="#FDE68A">128</tspan></text>
+  <text x="504" y="330" fill="#E2E8F0" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12.5">);</text>
+
+  <text x="504" y="362" fill="#84CC16" font-family="'Cascadia Code', Consolas, 'DejaVu Sans Mono', ui-monospace, monospace" font-size="12">// CUDA: static_assert(sizeof(Params) == 448);</text>
+</svg>

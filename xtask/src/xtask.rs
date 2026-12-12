@@ -638,8 +638,7 @@ fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
     j += 1;
     while j < b.len() {
         if b[j] == b'"'
-            && b
-                .get(j + 1..j + 1 + hashes)
+            && b.get(j + 1..j + 1 + hashes)
                 .is_some_and(|h| h.iter().all(|&c| c == b'#'))
         {
             return Some(j + 1 + hashes);

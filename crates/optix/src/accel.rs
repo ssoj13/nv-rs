@@ -2038,9 +2038,7 @@ impl Accel {
         // Grow geometrically (2x) only when the old buffer was too small: one that was big enough
         // but shared must not double on every call.
         let alloc_bytes = if reused_cap < sizes.outputSizeInBytes {
-            sizes
-                .outputSizeInBytes
-                .max(reused_cap.saturating_mul(2))
+            sizes.outputSizeInBytes.max(reused_cap.saturating_mul(2))
         } else {
             sizes.outputSizeInBytes
         };
@@ -2052,7 +2050,8 @@ impl Accel {
         )?;
         let (temp, temp_len) = scratch.reserve(stream, sizes.tempSizeInBytes)?;
 
-        if can_reuse_in_place && let Some(arc) = target.as_mut()
+        if can_reuse_in_place
+            && let Some(arc) = target.as_mut()
             && let Some(existing) = Arc::get_mut(arc)
         {
             // SAFETY: `existing` is uniquely owned, its buffer is `OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT`
@@ -2194,9 +2193,7 @@ impl Accel {
         // Compaction holds the compacted copy (at most the output size, known only after the
         // build) and the size word next to the output, so the peak counts the output twice.
         let compaction = if opts.compact {
-            sizes
-                .outputSizeInBytes
-                .saturating_add(size_of::<u64>())
+            sizes.outputSizeInBytes.saturating_add(size_of::<u64>())
         } else {
             0
         };

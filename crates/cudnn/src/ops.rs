@@ -13,12 +13,12 @@ use cuda_core::{DeviceBuffer, Stream};
 use cuda_core_ext::same_context;
 use cudnn_sys as sys;
 
+use crate::Scratch;
 use crate::descriptor::{
     ActivationDescriptor, ConvBwdDataAlgo, ConvBwdFilterAlgo, ConvFwdAlgo, ConvolutionDescriptor,
     FilterDescriptor, PoolingDescriptor, TensorDescriptor,
 };
 use crate::handle::Handle;
-use crate::Scratch;
 use crate::{DataType, DeviceSpan, Error, Result, check, record_teardown, same_ctx};
 
 /// Softmax algorithm selection (`cudnnSoftmaxAlgorithm_t`).
@@ -311,13 +311,19 @@ pub unsafe fn conv_forward_raw(
         return Err(Error::Invalid("convolution descriptor context mismatch"));
     }
     if x_bytes < x_desc.size_in_bytes() {
-        return Err(Error::Invalid("input buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "input buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if w_bytes < w_desc.size_in_bytes() {
-        return Err(Error::Invalid("filter buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "filter buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if y_bytes < y_desc.size_in_bytes() {
-        return Err(Error::Invalid("output buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "output buffer smaller than descriptor size_in_bytes",
+        ));
     }
 
     let needed = conv_forward_workspace_size(handle, x_desc, w_desc, conv_desc, y_desc, algo)?;
@@ -485,13 +491,19 @@ pub unsafe fn conv_backward_data_raw(
         return Err(Error::Invalid("convolution descriptor context mismatch"));
     }
     if w_bytes < w_desc.size_in_bytes() {
-        return Err(Error::Invalid("filter buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "filter buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if dy_bytes < dy_desc.size_in_bytes() {
-        return Err(Error::Invalid("dy buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "dy buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if dx_bytes < dx_desc.size_in_bytes() {
-        return Err(Error::Invalid("dx buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "dx buffer smaller than descriptor size_in_bytes",
+        ));
     }
 
     let needed =
@@ -665,13 +677,19 @@ pub unsafe fn conv_backward_filter_raw(
         return Err(Error::Invalid("convolution descriptor context mismatch"));
     }
     if x_bytes < x_desc.size_in_bytes() {
-        return Err(Error::Invalid("input buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "input buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if dy_bytes < dy_desc.size_in_bytes() {
-        return Err(Error::Invalid("dy buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "dy buffer smaller than descriptor size_in_bytes",
+        ));
     }
     if dw_bytes < dw_desc.size_in_bytes() {
-        return Err(Error::Invalid("dw buffer smaller than descriptor size_in_bytes"));
+        return Err(Error::Invalid(
+            "dw buffer smaller than descriptor size_in_bytes",
+        ));
     }
 
     let needed =
@@ -1714,13 +1732,9 @@ mod tests {
         .unwrap();
         let y_dims = conv_desc.output_dim_4d(&x_desc, &w_desc).unwrap();
         assert_eq!(y_dims, [n, c_out, h, w_in]);
-        let y_desc = TensorDescriptor::new_4d(
-            &ctx,
-            crate::TensorFormat::Nchw,
-            DataType::F32,
-            y_dims,
-        )
-        .unwrap();
+        let y_desc =
+            TensorDescriptor::new_4d(&ctx, crate::TensorFormat::Nchw, DataType::F32, y_dims)
+                .unwrap();
 
         let x_dev = DeviceBuffer::from_host(&stream, &x_host).unwrap();
         let w_dev = DeviceBuffer::from_host(&stream, &w_host).unwrap();

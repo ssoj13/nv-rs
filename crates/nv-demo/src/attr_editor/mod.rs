@@ -23,9 +23,7 @@ use egui_phosphor::regular as ic;
 
 use crate::demo_anim::{DemoAnimator, EXPOSURE_RANGE};
 use crate::renderer::{DemoSettings, FRACTAL_LABELS, MAX_SATELLITES, OMM_LABELS, SKY_LABELS};
-use crate::ui::{
-    FONT_BASE, FONT_MONO, FONT_SMALL, ROW_H, active_accent_tint, allocate_clamped_ui,
-};
+use crate::ui::{FONT_BASE, FONT_MONO, FONT_SMALL, ROW_H, active_accent_tint, allocate_clamped_ui};
 
 /// Typed widget metadata for one [`DemoSettings`] attribute row.
 #[derive(Clone, Copy, Debug)]
@@ -1392,9 +1390,7 @@ pub fn set_attr(s: &mut DemoSettings, key: &str, val: AttrValue) -> bool {
         ("glass_absorb", AttrValue::Float(v)) if v.is_finite() => {
             s.glass_absorb = v.clamp(0.0, 6.0)
         }
-        ("glass_rough", AttrValue::Float(v)) if v.is_finite() => {
-            s.glass_rough = v.clamp(0.0, 0.35)
-        }
+        ("glass_rough", AttrValue::Float(v)) if v.is_finite() => s.glass_rough = v.clamp(0.0, 0.35),
         ("sky_mode", AttrValue::Enum(v)) => s.sky_mode = v.min(4),
         ("sun_azimuth", AttrValue::Float(v)) if v.is_finite() => {
             s.sun_azimuth = v.clamp(-180.0, 180.0)
@@ -1622,10 +1618,8 @@ pub fn render_attr_editor(
             if ui
                 .add_enabled(
                     total_modified > 0,
-                    egui::Button::new(
-                        RichText::new(ic::ARROW_COUNTER_CLOCKWISE).size(FONT_BASE),
-                    )
-                    .min_size(egui::vec2(btn_w, bar_h - 2.0)),
+                    egui::Button::new(RichText::new(ic::ARROW_COUNTER_CLOCKWISE).size(FONT_BASE))
+                        .min_size(egui::vec2(btn_w, bar_h - 2.0)),
                 )
                 .on_hover_text("Reset all modified attributes back to defaults")
                 .clicked()
@@ -1664,8 +1658,7 @@ pub fn render_attr_editor(
                         && (!query_lc.is_empty() || (s.visible_when)(base))
                         && spec_matches_query(s, &query_lc)
                         && (!state.modified_only || is_attr_modified(base, &defaults, s.key))
-                        && (!state.animated_only
-                            || s.anim_key.is_some_and(|k| anim.is_active(k)))
+                        && (!state.animated_only || s.anim_key.is_some_and(|k| anim.is_active(k)))
                 })
                 .collect();
             if group_specs.is_empty() {

@@ -768,7 +768,16 @@ impl FftBloomPass {
         intensity: f32,
         blades: u32,
     ) -> Result<(), String> {
-        self.apply_impl(stream, rgba16f_ptr, w, h, threshold, intensity, blades, true)
+        self.apply_impl(
+            stream,
+            rgba16f_ptr,
+            w,
+            h,
+            threshold,
+            intensity,
+            blades,
+            true,
+        )
     }
 
     #[expect(
@@ -1031,12 +1040,15 @@ mod tests {
     #[test]
     fn next_7_smooth_even_produces_valid_even_7_smooth_dimensions() {
         let samples = [
-            0u32, 1, 2, 3, 5, 11, 13, 63, 64, 65, 129, 540, 675, 960, 1080, 1095, 1350, 1920,
-            2160, 2190, 3840,
+            0u32, 1, 2, 3, 5, 11, 13, 63, 64, 65, 129, 540, 675, 960, 1080, 1095, 1350, 1920, 2160,
+            2190, 3840,
         ];
         for &n in &samples {
             let s = checked_next_7_smooth_even(n).expect("sample must fit in u32");
-            assert!(s >= n.max(2), "checked_next_7_smooth_even({n}) = {s} < target");
+            assert!(
+                s >= n.max(2),
+                "checked_next_7_smooth_even({n}) = {s} < target"
+            );
             assert!(
                 s.is_multiple_of(2),
                 "checked_next_7_smooth_even({n}) = {s} must be even"

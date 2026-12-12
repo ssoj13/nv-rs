@@ -234,7 +234,11 @@ impl Drop for SharedTexture {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        wait_for_submission(&self.device, last, "SharedTexture::drop (wait for last ownership barrier)");
+        wait_for_submission(
+            &self.device,
+            last,
+            "SharedTexture::drop (wait for last ownership barrier)",
+        );
     }
 }
 

@@ -21,12 +21,13 @@ use optix::{
     ClusterFlags, ClusterInput, ClusterLimits, ClusterMode, ClusterOptions, ClusterRefs,
     CompileState, CurveType, Curves, CustomPrimitives, Denoiser, DenoiserModel, DenoiserOptions,
     DeviceContext, DeviceInstances, Emit, Error, GeometryFlags, GridLimits, Guides, Image, Indices,
-    Instance, InstanceBuffer, Keys, Layer, LinkOptions, MicromapCount, MicromapDesc, MicromapFormat,
-    MicromapIndices, MicromapOptions, MicromapUse, Module, ModuleOptions, MotionOptions,
-    OpacityMicromapArray, Params, PayloadSemantics, PayloadType, Pipeline, PipelineStack,
-    PixelFormat, Primitive, ProgramGroup, Programs, Radii, Relink, SbtOffsets, Scratch, Spheres,
-    Srt, StackSizes, Task, Transform, TriangleLimits, TriangleMesh, VertexFormat, Vertices,
-    base_to_micro_bary, error_name, error_string, micro_to_base_bary, simple_path_tracer, sys,
+    Instance, InstanceBuffer, Keys, Layer, LinkOptions, MicromapCount, MicromapDesc,
+    MicromapFormat, MicromapIndices, MicromapOptions, MicromapUse, Module, ModuleOptions,
+    MotionOptions, OpacityMicromapArray, Params, PayloadSemantics, PayloadType, Pipeline,
+    PipelineStack, PixelFormat, Primitive, ProgramGroup, Programs, Radii, Relink, SbtOffsets,
+    Scratch, Spheres, Srt, StackSizes, Task, Transform, TriangleLimits, TriangleMesh, VertexFormat,
+    Vertices, base_to_micro_bary, error_name, error_string, micro_to_base_bary, simple_path_tracer,
+    sys,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -3699,7 +3700,8 @@ fn instance_buffer_staging_grows_for_large_uploads() {
     // 1024 instances fit the initial staging; 8192 (640 KiB) do not.
     const SMALL: u32 = 1024;
     const LARGE: u32 = 8192;
-    buf.upload_all(&s, &numbered(&gas, 0, LARGE)).expect("upload");
+    buf.upload_all(&s, &numbered(&gas, 0, LARGE))
+        .expect("upload");
     s.synchronize().expect("sync");
     let grown = buf.staging_capacity_bytes();
     assert!(
@@ -3711,7 +3713,9 @@ fn instance_buffer_staging_grows_for_large_uploads() {
     // Queue a small update, then a full upload twice as large (forcing another growth) while the
     // stream is held, so the first copy is still pending when its staging buffer is replaced.
     let mut fresh = InstanceBuffer::new(&rig.ctx, &s);
-    fresh.upload_all(&s, &numbered(&gas, 0, LARGE)).expect("upload");
+    fresh
+        .upload_all(&s, &numbered(&gas, 0, LARGE))
+        .expect("upload");
     s.synchronize().expect("sync");
     hold(&s, 300);
     fresh
@@ -3876,9 +3880,8 @@ fn instances_into_checks_the_budget_before_allocating() {
     let mut target = None;
     let mut fresh = Scratch::new(&s);
     // SAFETY: nothing reads `target`; the build is refused before reaching OptiX.
-    let r = unsafe {
-        Accel::instances_into(&rig.ctx, &s, &mut fresh, &buf, tight, false, &mut target)
-    };
+    let r =
+        unsafe { Accel::instances_into(&rig.ctx, &s, &mut fresh, &buf, tight, false, &mut target) };
     assert!(
         matches!(r, Err(Error::Budget { available: 0, .. })),
         "build over budget: {r:?}"
@@ -3886,12 +3889,14 @@ fn instances_into_checks_the_budget_before_allocating() {
     assert_eq!(fresh.capacity(), 0, "the refused build grew no scratch");
     assert!(target.is_none());
 
-    assert!(!ias_into(&mut rig, &buf, persistent(), &mut target), "first build");
+    assert!(
+        !ias_into(&mut rig, &buf, persistent(), &mut target),
+        "first build"
+    );
     let mut fresh = Scratch::new(&s);
     // SAFETY: nothing reads `target`; the update is refused before reaching OptiX.
-    let r = unsafe {
-        Accel::instances_into(&rig.ctx, &s, &mut fresh, &buf, tight, false, &mut target)
-    };
+    let r =
+        unsafe { Accel::instances_into(&rig.ctx, &s, &mut fresh, &buf, tight, false, &mut target) };
     assert!(
         matches!(r, Err(Error::Budget { available: 0, .. })),
         "update over budget: {r:?}"
@@ -4184,7 +4189,8 @@ fn handles_drop_on_a_thread_without_a_current_context() {
     let den =
         Denoiser::new(&rig.ctx, &stream, DenoiserOptions::default(), 16, 16).expect("denoiser");
     stream.synchronize().expect("sync");
-    cuda.check_err().expect("no error recorded before the drops");
+    cuda.check_err()
+        .expect("no error recorded before the drops");
     // A fresh thread has no current CUDA context; the pipeline, groups, module, denoiser and
     // OptiX context are destroyed there.
     std::thread::spawn(move || drop((rig, den)))

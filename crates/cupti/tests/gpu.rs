@@ -89,7 +89,8 @@ fn dropping_one_profiler_keeps_shared_kind_enabled() {
     a.enable(ActivityKind::Memcpy).expect("A enables memcpy");
     b.enable(ActivityKind::Memcpy).expect("B enables memcpy");
     drop(a);
-    b.drain_records().expect("discard records flushed by A's drop");
+    b.drain_records()
+        .expect("discard records flushed by A's drop");
 
     let dev = DeviceBuffer::from_host(&stream, &vec![7u8; BYTES]).expect("HtoD");
     stream.synchronize().expect("sync");

@@ -63,7 +63,11 @@ fn dn_lu_getrf_getrs_solves_and_checks_residual() {
     .expect("getrs");
     stream.synchronize().expect("sync");
 
-    assert_eq!(info_f.to_host_vec(&stream).expect("info_f")[0], 0, "getrf info");
+    assert_eq!(
+        info_f.to_host_vec(&stream).expect("info_f")[0],
+        0,
+        "getrf info"
+    );
     assert_eq!(info.to_host_vec(&stream).expect("info")[0], 0, "getrs info");
     let x = b.to_host_vec(&stream).expect("x");
     let ax = matvec_col_major(&a_host, 3, 3, &x);
@@ -107,7 +111,11 @@ fn dn_cholesky_potrf_potrs_solves_spd_system() {
         .expect("potrs");
     stream.synchronize().expect("sync");
 
-    assert_eq!(info_f.to_host_vec(&stream).expect("info_f")[0], 0, "potrf info");
+    assert_eq!(
+        info_f.to_host_vec(&stream).expect("info_f")[0],
+        0,
+        "potrf info"
+    );
     assert_eq!(info.to_host_vec(&stream).expect("info")[0], 0, "potrs info");
     let x = b.to_host_vec(&stream).expect("x");
     let ax = matvec_col_major(&a_host, 3, 3, &x);
@@ -160,7 +168,11 @@ fn dn_qr_geqrf_orgqr_checks_orthogonality() {
     .expect("orgqr");
     stream.synchronize().expect("sync");
 
-    assert_eq!(info_f.to_host_vec(&stream).expect("info_f")[0], 0, "geqrf info");
+    assert_eq!(
+        info_f.to_host_vec(&stream).expect("info_f")[0],
+        0,
+        "geqrf info"
+    );
     assert_eq!(info.to_host_vec(&stream).expect("info")[0], 0, "orgqr info");
     let q = a.to_host_vec(&stream).expect("q");
     // Check Q^T * Q == I_2
@@ -361,10 +373,18 @@ fn dn_and_sp_set_stream_bind_context_on_another_thread() {
     std::thread::spawn(move || {
         detach_ctx();
         dn.set_stream(&stream).expect("DnHandle::set_stream");
-        assert_eq!(current_ctx() as usize, want, "DnHandle::set_stream must bind");
+        assert_eq!(
+            current_ctx() as usize,
+            want,
+            "DnHandle::set_stream must bind"
+        );
         detach_ctx();
         sp.set_stream(&stream).expect("SpHandle::set_stream");
-        assert_eq!(current_ctx() as usize, want, "SpHandle::set_stream must bind");
+        assert_eq!(
+            current_ctx() as usize,
+            want,
+            "SpHandle::set_stream must bind"
+        );
     })
     .join()
     .expect("worker thread");

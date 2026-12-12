@@ -288,7 +288,10 @@ fn drops_without_current_context_record_no_error() {
     let enc_state = EncoderState::new(&handle, &stream).expect("EncoderState");
     cuda.check_err().expect("no error before teardown");
     let earlier = cuda_core_ext::teardown::take(Some(cuda_core_ext::teardown::Library::Nvjpeg));
-    assert!(earlier.is_empty(), "nvJPEG teardown failed before this test: {earlier:?}");
+    assert!(
+        earlier.is_empty(),
+        "nvJPEG teardown failed before this test: {earlier:?}"
+    );
 
     // SAFETY: clearing the calling thread's current context is always valid.
     let rc = unsafe { cuda_core::sys::cuCtxSetCurrent(std::ptr::null_mut()) };

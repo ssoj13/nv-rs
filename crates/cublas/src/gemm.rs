@@ -136,8 +136,7 @@ pub(crate) fn validate_output_stride(
     stride_c: i64,
     batch_count: i32,
 ) -> Result<()> {
-    let conv =
-        |v: i64| u64::try_from(v).map_err(|_| Error::Invalid("negative GEMM output extent"));
+    let conv = |v: i64| u64::try_from(v).map_err(|_| Error::Invalid("negative GEMM output extent"));
     let disjoint = batches_disjoint(
         conv(m.into())?,
         conv(n.into())?,

@@ -455,8 +455,12 @@ pub fn generate(spec: &LibSpec) -> Result<Inventory, Error> {
             if !static_libs.is_empty() {
                 return Err(err);
             }
-            return match use_prebuilt_bindings(spec, &out_dir, &target, &format!("SDK absent: {err}"))
-            {
+            return match use_prebuilt_bindings(
+                spec,
+                &out_dir,
+                &target,
+                &format!("SDK absent: {err}"),
+            ) {
                 Ok(inv) => {
                     println!("cargo:rustc-env=NV_RS_SDK_BIN=");
                     Ok(inv)
@@ -1990,9 +1994,10 @@ fn sdk_paths(spec: &LibSpec) -> Result<SdkPaths, Error> {
             Sdk::CudaToolkitSubdir(rel) if cross => {
                 cross_root(spec.name, "CUDA Toolkit", vcv_rs::cuda::root_vars())?.join(rel)
             }
-            Sdk::Nv(kind) if cross => {
-                cross_include_dir(&cross_root(spec.name, kind.name(), kind.root_vars())?, *kind)
-            }
+            Sdk::Nv(kind) if cross => cross_include_dir(
+                &cross_root(spec.name, kind.name(), kind.root_vars())?,
+                *kind,
+            ),
             Sdk::CudaToolkit => {
                 vcv_rs::detect_cuda()
                     .map(|c| c.include_dir())
@@ -2119,8 +2124,14 @@ fn cross_include_dir(root: &Path, kind: vcv_rs::nvsdk::Kind) -> PathBuf {
 /// tests) the host decides.
 fn targets_msvc() -> bool {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| std::env::consts::OS.into());
-    let env = std::env::var("CARGO_CFG_TARGET_ENV")
-        .unwrap_or_else(|_| if cfg!(target_env = "msvc") { "msvc" } else { "" }.into());
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_else(|_| {
+        if cfg!(target_env = "msvc") {
+            "msvc"
+        } else {
+            ""
+        }
+        .into()
+    });
     is_msvc_target(&os, &env)
 }
 
@@ -2139,7 +2150,8 @@ fn system_include_dirs(lib: &'static str) -> Result<Vec<PathBuf>, Error> {
     }
     #[cfg(windows)]
     {
-        let (host, target) = msvc_arches(lib, std::env::var_os("CARGO_CFG_TARGET_ARCH").as_deref())?;
+        let (host, target) =
+            msvc_arches(lib, std::env::var_os("CARGO_CFG_TARGET_ARCH").as_deref())?;
         let Some(vs) = vcv_rs::detect::detect_vs(None) else {
             return Ok(Vec::new());
         };
@@ -2411,14 +2423,20 @@ mod tests {
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
         for header in ["split_a.h", "split_b.h", "split_common.h"] {
-            assert!(names.iter().any(|n| n == header), "{header} missing from {names:?}");
+            assert!(
+                names.iter().any(|n| n == header),
+                "{header} missing from {names:?}"
+            );
         }
         assert!(
             out.includes.iter().all(|p| p.starts_with(&fixture()[0])),
             "only files under the SDK include directories are rebuild inputs: {:?}",
             out.includes
         );
-        assert!(out.inventory.unshimmed.is_empty(), "every function has a part");
+        assert!(
+            out.inventory.unshimmed.is_empty(),
+            "every function has a part"
+        );
     }
 
     #[test]
@@ -2956,10 +2974,8 @@ pub type signedErr = ::std::os::raw::c_int;\n";
     #[test]
     fn prebuilt_copy_and_resolution_work() {
         // L-37: a per-process directory, so concurrent runs (two targets, two checkouts) never race.
-        let base = std::env::temp_dir().join(format!(
-            "nv_bindgen_prebuilt_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("nv_bindgen_prebuilt_test_{}", std::process::id()));
         std::fs::remove_dir_all(&base).ok();
         let target = "x86_64-pc-windows-msvc";
         let prebuilt = base.join("prebuilt").join(target);

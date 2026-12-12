@@ -126,7 +126,10 @@ impl BackendDesc {
         // descriptor destroyed in `Drop`.
         let status = unsafe { sys::cudnnBackendCreateDescriptor(desc_type, &mut raw) };
         check("cudnnBackendCreateDescriptor", status)?;
-        Ok(Self { raw, _ctx: Arc::clone(ctx) })
+        Ok(Self {
+            raw,
+            _ctx: Arc::clone(ctx),
+        })
     }
 
     fn set_attr_raw(
@@ -153,7 +156,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_i64_slice(&mut self, attr: sys::cudnnBackendAttributeName_t, vals: &[i64]) -> Result<()> {
+    fn set_i64_slice(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        vals: &[i64],
+    ) -> Result<()> {
         self.set_attr_raw(
             attr,
             sys::cudnnBackendAttributeType_t_CUDNN_TYPE_INT64,
@@ -203,7 +210,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_conv_mode(&mut self, attr: sys::cudnnBackendAttributeName_t, mode: ConvMode) -> Result<()> {
+    fn set_conv_mode(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        mode: ConvMode,
+    ) -> Result<()> {
         let raw = mode.to_sys();
         self.set_attr_raw(
             attr,
@@ -213,7 +224,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_heur_mode(&mut self, attr: sys::cudnnBackendAttributeName_t, mode: HeurMode) -> Result<()> {
+    fn set_heur_mode(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        mode: HeurMode,
+    ) -> Result<()> {
         let raw = mode.to_sys();
         self.set_attr_raw(
             attr,
@@ -223,7 +238,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_handle(&mut self, attr: sys::cudnnBackendAttributeName_t, handle: &Handle) -> Result<()> {
+    fn set_handle(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        handle: &Handle,
+    ) -> Result<()> {
         let raw = handle.as_raw();
         self.set_attr_raw(
             attr,
@@ -233,7 +252,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_desc(&mut self, attr: sys::cudnnBackendAttributeName_t, child: &BackendDesc) -> Result<()> {
+    fn set_desc(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        child: &BackendDesc,
+    ) -> Result<()> {
         let raw = child.raw;
         self.set_attr_raw(
             attr,
@@ -243,7 +266,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_descs(&mut self, attr: sys::cudnnBackendAttributeName_t, children: &[sys::cudnnBackendDescriptor_t]) -> Result<()> {
+    fn set_descs(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        children: &[sys::cudnnBackendDescriptor_t],
+    ) -> Result<()> {
         self.set_attr_raw(
             attr,
             sys::cudnnBackendAttributeType_t_CUDNN_TYPE_BACKEND_DESCRIPTOR,
@@ -252,7 +279,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_void_ptr(&mut self, attr: sys::cudnnBackendAttributeName_t, ptr_val: *mut c_void) -> Result<()> {
+    fn set_void_ptr(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        ptr_val: *mut c_void,
+    ) -> Result<()> {
         self.set_attr_raw(
             attr,
             sys::cudnnBackendAttributeType_t_CUDNN_TYPE_VOID_PTR,
@@ -261,7 +292,11 @@ impl BackendDesc {
         )
     }
 
-    fn set_void_ptrs(&mut self, attr: sys::cudnnBackendAttributeName_t, ptrs: &[*mut c_void]) -> Result<()> {
+    fn set_void_ptrs(
+        &mut self,
+        attr: sys::cudnnBackendAttributeName_t,
+        ptrs: &[*mut c_void],
+    ) -> Result<()> {
         self.set_attr_raw(
             attr,
             sys::cudnnBackendAttributeType_t_CUDNN_TYPE_VOID_PTR,
@@ -314,12 +349,30 @@ fn make_tensor_desc(
     strides: &[i64; 4],
     alignment: i64,
 ) -> Result<BackendDesc> {
-    let mut d = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_TENSOR_DESCRIPTOR)?;
-    d.set_dtype(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DATA_TYPE, dtype)?;
-    d.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DIMENSIONS, dims)?;
-    d.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_STRIDES, strides)?;
-    d.set_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_UNIQUE_ID, uid)?;
-    d.set_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, alignment)?;
+    let mut d = BackendDesc::new(
+        ctx,
+        sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_TENSOR_DESCRIPTOR,
+    )?;
+    d.set_dtype(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DATA_TYPE,
+        dtype,
+    )?;
+    d.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DIMENSIONS,
+        dims,
+    )?;
+    d.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_STRIDES,
+        strides,
+    )?;
+    d.set_i64(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_UNIQUE_ID,
+        uid,
+    )?;
+    d.set_i64(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
+        alignment,
+    )?;
     d.finalize()?;
     Ok(d)
 }
@@ -332,27 +385,72 @@ fn make_virtual_tensor_desc(
     strides: &[i64; 4],
     alignment: i64,
 ) -> Result<BackendDesc> {
-    let mut d = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_TENSOR_DESCRIPTOR)?;
-    d.set_dtype(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DATA_TYPE, dtype)?;
-    d.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DIMENSIONS, dims)?;
-    d.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_STRIDES, strides)?;
-    d.set_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_UNIQUE_ID, uid)?;
-    d.set_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT, alignment)?;
-    d.set_bool(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_IS_VIRTUAL, true)?;
+    let mut d = BackendDesc::new(
+        ctx,
+        sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_TENSOR_DESCRIPTOR,
+    )?;
+    d.set_dtype(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DATA_TYPE,
+        dtype,
+    )?;
+    d.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_DIMENSIONS,
+        dims,
+    )?;
+    d.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_STRIDES,
+        strides,
+    )?;
+    d.set_i64(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_UNIQUE_ID,
+        uid,
+    )?;
+    d.set_i64(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_BYTE_ALIGNMENT,
+        alignment,
+    )?;
+    d.set_bool(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_TENSOR_IS_VIRTUAL,
+        true,
+    )?;
     d.finalize()?;
     Ok(d)
 }
 
 /// The finalized convolution descriptor of `spec` (mode, padding, dilation, stride).
 fn make_conv_desc(ctx: &Arc<Context>, spec: &GraphConvSpec) -> Result<BackendDesc> {
-    let mut conv_desc = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR)?;
-    conv_desc.set_dtype(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_COMP_TYPE, spec.compute_dtype)?;
-    conv_desc.set_conv_mode(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_CONV_MODE, ConvMode::CrossCorrelation)?;
-    conv_desc.set_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS, 2)?;
-    conv_desc.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS, &spec.pad)?;
-    conv_desc.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_POST_PADDINGS, &spec.pad)?;
-    conv_desc.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_DILATIONS, &spec.dilation)?;
-    conv_desc.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES, &spec.stride)?;
+    let mut conv_desc = BackendDesc::new(
+        ctx,
+        sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR,
+    )?;
+    conv_desc.set_dtype(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_COMP_TYPE,
+        spec.compute_dtype,
+    )?;
+    conv_desc.set_conv_mode(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_CONV_MODE,
+        ConvMode::CrossCorrelation,
+    )?;
+    conv_desc.set_i64(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_SPATIAL_DIMS,
+        2,
+    )?;
+    conv_desc.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_PRE_PADDINGS,
+        &spec.pad,
+    )?;
+    conv_desc.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_POST_PADDINGS,
+        &spec.pad,
+    )?;
+    conv_desc.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_DILATIONS,
+        &spec.dilation,
+    )?;
+    conv_desc.set_i64_slice(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_CONVOLUTION_FILTER_STRIDES,
+        &spec.stride,
+    )?;
     conv_desc.finalize()?;
     Ok(conv_desc)
 }
@@ -376,32 +474,80 @@ fn make_conv_op(
     let mut o = match direction {
         GraphConvDirection::Forward => {
             let mut o = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X, t.x)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W, t.w)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y, t.y)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC, conv_desc)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA, 1.0)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA, 0.0)?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_X,
+                t.x,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_W,
+                t.w,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_Y,
+                t.y,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC,
+                conv_desc,
+            )?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA,
+                1.0,
+            )?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_FORWARD_BETA,
+                0.0,
+            )?;
             o
         }
         GraphConvDirection::BackwardData => {
             let mut o = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_DATA_DESCRIPTOR)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX, t.x)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W, t.w)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY, t.y)?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DX,
+                t.x,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_W,
+                t.w,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_DY,
+                t.y,
+            )?;
             o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_CONV_DESC, conv_desc)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA, 1.0)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA, 0.0)?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_ALPHA,
+                1.0,
+            )?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_DATA_BETA,
+                0.0,
+            )?;
             o
         }
         GraphConvDirection::BackwardFilter => {
             let mut o = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATION_CONVOLUTION_BACKWARD_FILTER_DESCRIPTOR)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X, t.x)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW, t.w)?;
-            o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY, t.y)?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_X,
+                t.x,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DW,
+                t.w,
+            )?;
+            o.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_DY,
+                t.y,
+            )?;
             o.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_CONV_DESC, conv_desc)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA, 1.0)?;
-            o.set_f32(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA, 0.0)?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_ALPHA,
+                1.0,
+            )?;
+            o.set_f32(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_CONVOLUTION_BWD_FILTER_BETA,
+                0.0,
+            )?;
             o
         }
     };
@@ -415,9 +561,18 @@ fn make_op_graph(
     handle: &Handle,
     ops: &[sys::cudnnBackendDescriptor_t],
 ) -> Result<BackendDesc> {
-    let mut op_graph = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR)?;
-    op_graph.set_handle(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATIONGRAPH_HANDLE, handle)?;
-    op_graph.set_descs(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATIONGRAPH_OPS, ops)?;
+    let mut op_graph = BackendDesc::new(
+        ctx,
+        sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATIONGRAPH_DESCRIPTOR,
+    )?;
+    op_graph.set_handle(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATIONGRAPH_HANDLE,
+        handle,
+    )?;
+    op_graph.set_descs(
+        sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATIONGRAPH_OPS,
+        ops,
+    )?;
     op_graph.finalize()?;
     Ok(op_graph)
 }
@@ -435,9 +590,18 @@ fn select_plan(
 ) -> Result<(BackendDesc, BackendDesc, usize)> {
     let mut last_err: Option<Error> = None;
     for mode in [HeurMode::ModeA, HeurMode::ModeB, HeurMode::Fallback] {
-        let mut heur = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR)?;
-        heur.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH, op_graph)?;
-        heur.set_heur_mode(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_ENGINEHEUR_MODE, mode)?;
+        let mut heur = BackendDesc::new(
+            ctx,
+            sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_ENGINEHEUR_DESCRIPTOR,
+        )?;
+        heur.set_desc(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH,
+            op_graph,
+        )?;
+        heur.set_heur_mode(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_ENGINEHEUR_MODE,
+            mode,
+        )?;
         if let Err(e) = heur.finalize() {
             last_err = Some(e);
             continue;
@@ -454,14 +618,19 @@ fn select_plan(
                 ptr::null_mut(),
             )
         };
-        if check("cudnnBackendGetAttribute(ENGINEHEUR_RESULTS count)", st_cnt).is_err() || total_cfgs <= 0 {
+        if check("cudnnBackendGetAttribute(ENGINEHEUR_RESULTS count)", st_cnt).is_err()
+            || total_cfgs <= 0
+        {
             continue;
         }
         let want = total_cfgs as usize;
         let mut cfgs: Vec<BackendDesc> = Vec::with_capacity(want);
         let mut raw_cfgs: Vec<sys::cudnnBackendDescriptor_t> = Vec::with_capacity(want);
         for _ in 0..want {
-            let d = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_ENGINECFG_DESCRIPTOR)?;
+            let d = BackendDesc::new(
+                ctx,
+                sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_ENGINECFG_DESCRIPTOR,
+            )?;
             raw_cfgs.push(d.raw);
             cfgs.push(d);
         }
@@ -482,14 +651,25 @@ fn select_plan(
             continue;
         }
         for cfg in cfgs.into_iter().take(returned.max(0) as usize) {
-            let mut plan = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR)?;
-            plan.set_handle(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_HANDLE, handle)?;
-            plan.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, &cfg)?;
+            let mut plan = BackendDesc::new(
+                ctx,
+                sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR,
+            )?;
+            plan.set_handle(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_HANDLE,
+                handle,
+            )?;
+            plan.set_desc(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG,
+                &cfg,
+            )?;
             if let Err(e) = plan.finalize() {
                 last_err = Some(e);
                 continue;
             }
-            let ws_i64 = match plan.get_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE) {
+            let ws_i64 = match plan
+                .get_i64(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = Some(e);
@@ -529,20 +709,49 @@ unsafe impl Send for GraphConvPlan {}
 
 impl GraphConvPlan {
     /// Builds and finalizes a cuDNN 9 Backend Execution Plan for `spec` under `max_workspace_bytes`.
-    pub fn build(handle: &Handle, spec: &GraphConvSpec, max_workspace_bytes: usize) -> Result<Self> {
+    pub fn build(
+        handle: &Handle,
+        spec: &GraphConvSpec,
+        max_workspace_bytes: usize,
+    ) -> Result<Self> {
         let ctx = handle.context();
         // Heuristics and plan finalization run on the context current on this thread.
         ctx.bind_to_thread()?;
-        let x_desc = make_tensor_desc(ctx, UID_X, spec.x_dtype, &spec.x_dims, &spec.x_strides, spec.alignment_bytes)?;
-        let w_desc = make_tensor_desc(ctx, UID_W, spec.w_dtype, &spec.w_dims, &spec.w_strides, spec.alignment_bytes)?;
-        let y_desc = make_tensor_desc(ctx, UID_Y, spec.y_dtype, &spec.y_dims, &spec.y_strides, spec.alignment_bytes)?;
+        let x_desc = make_tensor_desc(
+            ctx,
+            UID_X,
+            spec.x_dtype,
+            &spec.x_dims,
+            &spec.x_strides,
+            spec.alignment_bytes,
+        )?;
+        let w_desc = make_tensor_desc(
+            ctx,
+            UID_W,
+            spec.w_dtype,
+            &spec.w_dims,
+            &spec.w_strides,
+            spec.alignment_bytes,
+        )?;
+        let y_desc = make_tensor_desc(
+            ctx,
+            UID_Y,
+            spec.y_dtype,
+            &spec.y_dims,
+            &spec.y_strides,
+            spec.alignment_bytes,
+        )?;
 
         let conv_desc = make_conv_desc(ctx, spec)?;
         let op = make_conv_op(
             ctx,
             spec.direction,
             &conv_desc,
-            &ConvTensors { x: &x_desc, w: &w_desc, y: &y_desc },
+            &ConvTensors {
+                x: &x_desc,
+                w: &w_desc,
+                y: &y_desc,
+            },
         )?;
         let op_graph = make_op_graph(ctx, handle, &[op.raw])?;
         let (plan, cfg, ws) = select_plan(
@@ -566,46 +775,127 @@ impl GraphConvPlan {
     /// The convolution accumulates into a virtual `F32` tensor and fuses multiplication by a
     /// `[1, 1, 1, 1]` `F32` device descale tensor (`s_a * s_b`) directly into the epilogue before
     /// writing the output (`BF16`/`F16`/`F32`), requiring zero extra HBM passes.
-    pub fn build_scaled(handle: &Handle, spec: &GraphConvSpec, max_workspace_bytes: usize) -> Result<Self> {
+    pub fn build_scaled(
+        handle: &Handle,
+        spec: &GraphConvSpec,
+        max_workspace_bytes: usize,
+    ) -> Result<Self> {
         let ctx = handle.context();
         // Heuristics and plan finalization run on the context current on this thread.
         ctx.bind_to_thread()?;
-        let x_desc = make_tensor_desc(ctx, UID_X, spec.x_dtype, &spec.x_dims, &spec.x_strides, spec.alignment_bytes)?;
-        let w_desc = make_tensor_desc(ctx, UID_W, spec.w_dtype, &spec.w_dims, &spec.w_strides, spec.alignment_bytes)?;
-        let y_desc = make_tensor_desc(ctx, UID_Y, spec.y_dtype, &spec.y_dims, &spec.y_strides, spec.alignment_bytes)?;
-        let scale_desc = make_tensor_desc(ctx, UID_SCALE, DataType::F32, &[1, 1, 1, 1], &[1, 1, 1, 1], 4)?;
+        let x_desc = make_tensor_desc(
+            ctx,
+            UID_X,
+            spec.x_dtype,
+            &spec.x_dims,
+            &spec.x_strides,
+            spec.alignment_bytes,
+        )?;
+        let w_desc = make_tensor_desc(
+            ctx,
+            UID_W,
+            spec.w_dtype,
+            &spec.w_dims,
+            &spec.w_strides,
+            spec.alignment_bytes,
+        )?;
+        let y_desc = make_tensor_desc(
+            ctx,
+            UID_Y,
+            spec.y_dtype,
+            &spec.y_dims,
+            &spec.y_strides,
+            spec.alignment_bytes,
+        )?;
+        let scale_desc = make_tensor_desc(
+            ctx,
+            UID_SCALE,
+            DataType::F32,
+            &[1, 1, 1, 1],
+            &[1, 1, 1, 1],
+            4,
+        )?;
 
         let (v_dims, v_strides) = match spec.direction {
             GraphConvDirection::Forward => (&spec.y_dims, &spec.y_strides),
             GraphConvDirection::BackwardData => (&spec.x_dims, &spec.x_strides),
             GraphConvDirection::BackwardFilter => (&spec.w_dims, &spec.w_strides),
         };
-        let v_out = make_virtual_tensor_desc(ctx, UID_VIRTUAL_CONV, DataType::F32, v_dims, v_strides, spec.alignment_bytes)?;
+        let v_out = make_virtual_tensor_desc(
+            ctx,
+            UID_VIRTUAL_CONV,
+            DataType::F32,
+            v_dims,
+            v_strides,
+            spec.alignment_bytes,
+        )?;
 
         let conv_desc = make_conv_desc(ctx, spec)?;
 
         // The convolution writes the virtual tensor in its output role; the pointwise multiply
         // then writes the real tensor of that role.
         let (tensors, real_out_desc) = match spec.direction {
-            GraphConvDirection::Forward => (ConvTensors { x: &x_desc, w: &w_desc, y: &v_out }, &y_desc),
-            GraphConvDirection::BackwardData => (ConvTensors { x: &v_out, w: &w_desc, y: &y_desc }, &x_desc),
-            GraphConvDirection::BackwardFilter => (ConvTensors { x: &x_desc, w: &v_out, y: &y_desc }, &w_desc),
+            GraphConvDirection::Forward => (
+                ConvTensors {
+                    x: &x_desc,
+                    w: &w_desc,
+                    y: &v_out,
+                },
+                &y_desc,
+            ),
+            GraphConvDirection::BackwardData => (
+                ConvTensors {
+                    x: &v_out,
+                    w: &w_desc,
+                    y: &y_desc,
+                },
+                &x_desc,
+            ),
+            GraphConvDirection::BackwardFilter => (
+                ConvTensors {
+                    x: &x_desc,
+                    w: &v_out,
+                    y: &y_desc,
+                },
+                &w_desc,
+            ),
         };
         let op_conv = make_conv_op(ctx, spec.direction, &conv_desc, &tensors)?;
 
-        let mut pw_desc = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_POINTWISE_DESCRIPTOR)?;
+        let mut pw_desc = BackendDesc::new(
+            ctx,
+            sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_POINTWISE_DESCRIPTOR,
+        )?;
         pw_desc.set_pointwise_mode(
             sys::cudnnBackendAttributeName_t_CUDNN_ATTR_POINTWISE_MODE,
             sys::cudnnPointwiseMode_t_CUDNN_POINTWISE_MUL,
         )?;
-        pw_desc.set_dtype(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_POINTWISE_MATH_PREC, DataType::F32)?;
+        pw_desc.set_dtype(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_POINTWISE_MATH_PREC,
+            DataType::F32,
+        )?;
         pw_desc.finalize()?;
 
-        let mut op_mul = BackendDesc::new(ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR)?;
-        op_mul.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR, &pw_desc)?;
-        op_mul.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_XDESC, &v_out)?;
-        op_mul.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_BDESC, &scale_desc)?;
-        op_mul.set_desc(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_YDESC, real_out_desc)?;
+        let mut op_mul = BackendDesc::new(
+            ctx,
+            sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_OPERATION_POINTWISE_DESCRIPTOR,
+        )?;
+        op_mul.set_desc(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_PW_DESCRIPTOR,
+            &pw_desc,
+        )?;
+        op_mul.set_desc(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_XDESC,
+            &v_out,
+        )?;
+        op_mul.set_desc(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_BDESC,
+            &scale_desc,
+        )?;
+        op_mul.set_desc(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_OPERATION_POINTWISE_YDESC,
+            real_out_desc,
+        )?;
         op_mul.finalize()?;
 
         let op_graph = make_op_graph(ctx, handle, &[op_conv.raw, op_mul.raw])?;
@@ -651,17 +941,29 @@ impl GraphConvPlan {
         ws_ptr: u64,
     ) -> Result<()> {
         self.bind(handle)?;
-        let mut vpack = BackendDesc::new(&self.ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
+        let mut vpack = BackendDesc::new(
+            &self.ctx,
+            sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR,
+        )?;
         let uids = [UID_X, UID_W, UID_Y];
         let ptrs = [
             x_ptr as *mut c_void,
             w_ptr as *mut c_void,
             y_ptr as *mut c_void,
         ];
-        vpack.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, &uids)?;
-        vpack.set_void_ptrs(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, &ptrs)?;
+        vpack.set_i64_slice(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
+            &uids,
+        )?;
+        vpack.set_void_ptrs(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+            &ptrs,
+        )?;
         if self.workspace_size > 0 {
-            vpack.set_void_ptr(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_WORKSPACE, ws_ptr as *mut c_void)?;
+            vpack.set_void_ptr(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_WORKSPACE,
+                ws_ptr as *mut c_void,
+            )?;
         }
         vpack.finalize()?;
         // SAFETY: `handle.raw()`, `self.plan.raw`, and `vpack.raw` are finalized; caller guarantees
@@ -689,7 +991,10 @@ impl GraphConvPlan {
         ws_ptr: u64,
     ) -> Result<()> {
         self.bind(handle)?;
-        let mut vpack = BackendDesc::new(&self.ctx, sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR)?;
+        let mut vpack = BackendDesc::new(
+            &self.ctx,
+            sys::cudnnBackendDescriptorType_t_CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR,
+        )?;
         let uids = [UID_X, UID_W, UID_Y, UID_SCALE];
         let ptrs = [
             x_ptr as *mut c_void,
@@ -697,10 +1002,19 @@ impl GraphConvPlan {
             y_ptr as *mut c_void,
             scale_ptr as *mut c_void,
         ];
-        vpack.set_i64_slice(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, &uids)?;
-        vpack.set_void_ptrs(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, &ptrs)?;
+        vpack.set_i64_slice(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS,
+            &uids,
+        )?;
+        vpack.set_void_ptrs(
+            sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS,
+            &ptrs,
+        )?;
         if self.workspace_size > 0 {
-            vpack.set_void_ptr(sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_WORKSPACE, ws_ptr as *mut c_void)?;
+            vpack.set_void_ptr(
+                sys::cudnnBackendAttributeName_t_CUDNN_ATTR_VARIANT_PACK_WORKSPACE,
+                ws_ptr as *mut c_void,
+            )?;
         }
         vpack.finalize()?;
         // SAFETY: `handle.as_raw()`, `self.plan.raw`, and `vpack.raw` are finalized; caller guarantees

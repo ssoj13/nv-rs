@@ -298,8 +298,26 @@ impl EnvSettings {
     /// Packs the active sky mode's 8 environment floats for `LaunchParams::env_params`.
     pub fn pack(&self, sky_mode: u32) -> [f32; 8] {
         match sky_mode {
-            0 | 1 => [self.cloud_cover, self.cloud_density, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            2 => [self.softbox_power, self.softbox_softness, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            0 | 1 => [
+                self.cloud_cover,
+                self.cloud_density,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            2 => [
+                self.softbox_power,
+                self.softbox_softness,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
             3 => [
                 self.nebula_density,
                 self.nebula_contrast,
@@ -310,7 +328,16 @@ impl EnvSettings {
                 0.0,
                 0.0,
             ],
-            4 => [self.grid_glow, self.grid_density, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            4 => [
+                self.grid_glow,
+                self.grid_density,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
             _ => [0.0; 8],
         }
     }
@@ -768,21 +795,58 @@ pub fn fractal_instance_transform(
     rotate_deg: [f32; 3],
     scale: f32,
 ) -> [f32; 12] {
-    let tx = if translate[0].is_finite() { translate[0] } else { 0.0 };
-    let ty = if translate[1].is_finite() { translate[1] } else { 0.0 };
-    let tz = if translate[2].is_finite() { translate[2] } else { 0.0 };
-    let rx = if rotate_deg[0].is_finite() { rotate_deg[0].to_radians() } else { 0.0 };
-    let ry = if rotate_deg[1].is_finite() { rotate_deg[1].to_radians() } else { 0.0 };
-    let rz = if rotate_deg[2].is_finite() { rotate_deg[2].to_radians() } else { 0.0 };
-    let s = if scale.is_finite() { scale.clamp(0.05, 50.0) } else { 1.0 };
+    let tx = if translate[0].is_finite() {
+        translate[0]
+    } else {
+        0.0
+    };
+    let ty = if translate[1].is_finite() {
+        translate[1]
+    } else {
+        0.0
+    };
+    let tz = if translate[2].is_finite() {
+        translate[2]
+    } else {
+        0.0
+    };
+    let rx = if rotate_deg[0].is_finite() {
+        rotate_deg[0].to_radians()
+    } else {
+        0.0
+    };
+    let ry = if rotate_deg[1].is_finite() {
+        rotate_deg[1].to_radians()
+    } else {
+        0.0
+    };
+    let rz = if rotate_deg[2].is_finite() {
+        rotate_deg[2].to_radians()
+    } else {
+        0.0
+    };
+    let s = if scale.is_finite() {
+        scale.clamp(0.05, 50.0)
+    } else {
+        1.0
+    };
     let lin = glam::Mat3::from_rotation_z(rz)
         * glam::Mat3::from_rotation_y(ry)
         * glam::Mat3::from_rotation_x(rx)
         * s;
     [
-        lin.x_axis.x, lin.y_axis.x, lin.z_axis.x, tx,
-        lin.x_axis.y, lin.y_axis.y, lin.z_axis.y, ty,
-        lin.x_axis.z, lin.y_axis.z, lin.z_axis.z, tz,
+        lin.x_axis.x,
+        lin.y_axis.x,
+        lin.z_axis.x,
+        tx,
+        lin.x_axis.y,
+        lin.y_axis.y,
+        lin.z_axis.y,
+        ty,
+        lin.x_axis.z,
+        lin.y_axis.z,
+        lin.z_axis.z,
+        tz,
     ]
 }
 
@@ -815,7 +879,12 @@ fn affine_from_rows(m: &[f32; 12]) -> glam::Affine3A {
 }
 
 fn rows_from_affine(a: &glam::Affine3A) -> [f32; 12] {
-    let (x, y, z, t) = (a.matrix3.x_axis, a.matrix3.y_axis, a.matrix3.z_axis, a.translation);
+    let (x, y, z, t) = (
+        a.matrix3.x_axis,
+        a.matrix3.y_axis,
+        a.matrix3.z_axis,
+        a.translation,
+    );
     [x.x, y.x, z.x, t.x, x.y, y.y, z.y, t.y, x.z, y.z, z.z, t.z]
 }
 
@@ -1000,13 +1069,8 @@ pub(crate) fn bake_filigree_omm_bytes(level: u32) -> Result<Vec<u8>, String> {
         for idx in 0..micro_count {
             let barys = micro_to_base_bary(idx, level)
                 .map_err(|e| format!("micro_to_base_bary({idx}, {level}) failed: {e}"))?;
-            let uvs: [[f32; 2]; 3] = barys.map(|[b1, b2]| {
-                if odd {
-                    [b1, b1 + b2]
-                } else {
-                    [b1 + b2, b2]
-                }
-            });
+            let uvs: [[f32; 2]; 3] =
+                barys.map(|[b1, b2]| if odd { [b1, b1 + b2] } else { [b1 + b2, b2] });
             let uc = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
             let vc = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
             let mut rad = 0.0f32;
@@ -1080,7 +1144,11 @@ fn build_omm_gases(
         .map_err(|e| format!("OMM data upload failed: {e}"))?;
     let descs = [
         MicromapDesc::new(0, OMM_SUBDIV_LEVEL as u16, MicromapFormat::FourState),
-        MicromapDesc::new(per_map_bytes, OMM_SUBDIV_LEVEL as u16, MicromapFormat::FourState),
+        MicromapDesc::new(
+            per_map_bytes,
+            OMM_SUBDIV_LEVEL as u16,
+            MicromapFormat::FourState,
+        ),
     ];
     let omm_array = OpacityMicromapArray::build(
         optix_ctx,
@@ -1108,9 +1176,8 @@ fn build_omm_gases(
 
     // SAFETY: `indices_buf` values are `0` or `1`, both valid micromaps in `omm_array` at
     // `OMM_SUBDIV_LEVEL` / `FourState`, and `usage` accounts for all `tri_count` triangles.
-    let omm_use = unsafe {
-        MicromapUse::indexed(&omm_array, MicromapIndices::I16(&indices_buf), 0, &usage)
-    };
+    let omm_use =
+        unsafe { MicromapUse::indexed(&omm_array, MicromapIndices::I16(&indices_buf), 0, &usage) };
     let omm_gas = Accel::triangles(
         optix_ctx,
         stream,
@@ -1349,9 +1416,9 @@ fn build_optix_pipeline(
         .map_err(|e| format!("PipelineOptions: {e}"))?;
     opts.attribute_values = 4;
     opts.single_level_instancing = true;
-    opts.primitive_types =
-        (optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
-            | optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE) as u32;
+    opts.primitive_types = (optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
+        | optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE)
+        as u32;
     opts.opacity_micromaps = true;
 
     let (module, _) = Module::new(optix_ctx, &ModuleOptions::default(), &opts, rt_ptx)
@@ -1532,7 +1599,11 @@ pub(crate) fn settings_need_temporal_cut(prev: &DemoSettings, cur: &DemoSettings
 /// Skips bloom on raw DLSS-RR pre-denoise input and during denoised vs. raw `split_compare`
 /// so both sides of the split divider are compared apples-to-apples without bloom bias.
 #[inline]
-pub(crate) fn should_run_bloom(settings: &DemoSettings, denoised_ran: bool, has_bloom: bool) -> bool {
+pub(crate) fn should_run_bloom(
+    settings: &DemoSettings,
+    denoised_ran: bool,
+    has_bloom: bool,
+) -> bool {
     has_bloom
         && settings.bloom_on
         && settings.aov_mode == 0
@@ -1831,7 +1902,10 @@ impl OptixRig {
             if std::fs::create_dir_all(&dir).is_ok()
                 && let Err(e) = optix_ctx.set_cache_location(&dir)
             {
-                eprintln!("nv-demo: failed to set OptiX cache '{}': {e}", dir.display());
+                eprintln!(
+                    "nv-demo: failed to set OptiX cache '{}': {e}",
+                    dir.display()
+                );
             }
         }
         if !env_cache_off
@@ -2148,7 +2222,10 @@ impl OptixRig {
             .bind_to_thread()
             .map_err(|e| format!("CUDA bind_to_thread failed: {e}"))?;
         self.ensure_resolution(width, height)?;
-        let prof_slot = self.gpu_profiler.as_mut().map(|p| p.begin_frame(&self.stream));
+        let prof_slot = self
+            .gpu_profiler
+            .as_mut()
+            .map(|p| p.begin_frame(&self.stream));
 
         let cur_xforms = self.update_ias(settings, spin_rad, orbit_rad)?;
         let mut motion_table = [IDENTITY_3X4; CLASSIC_MOTION_SLOTS];
@@ -2260,14 +2337,39 @@ impl OptixRig {
             time: sim_time,
             jitter_x: jitter[0],
             jitter_y: jitter[1],
-            cam_pos: [camera.pos[0], camera.pos[1], camera.pos[2], settings.aperture],
+            cam_pos: [
+                camera.pos[0],
+                camera.pos[1],
+                camera.pos[2],
+                settings.aperture,
+            ],
             cam_forward: [camera.forward[0], camera.forward[1], camera.forward[2], 0.0],
-            cam_right: [camera.right[0], camera.right[1], camera.right[2], settings.focus_dist],
-            cam_up: [camera.up[0], camera.up[1], camera.up[2], camera.tan_half_fov],
+            cam_right: [
+                camera.right[0],
+                camera.right[1],
+                camera.right[2],
+                settings.focus_dist,
+            ],
+            cam_up: [
+                camera.up[0],
+                camera.up[1],
+                camera.up[2],
+                camera.tan_half_fov,
+            ],
             prev_cam_pos: [prev_cam.pos[0], prev_cam.pos[1], prev_cam.pos[2], 0.0],
-            prev_cam_forward: [prev_cam.forward[0], prev_cam.forward[1], prev_cam.forward[2], 0.0],
+            prev_cam_forward: [
+                prev_cam.forward[0],
+                prev_cam.forward[1],
+                prev_cam.forward[2],
+                0.0,
+            ],
             prev_cam_right: [prev_cam.right[0], prev_cam.right[1], prev_cam.right[2], 0.0],
-            prev_cam_up: [prev_cam.up[0], prev_cam.up[1], prev_cam.up[2], prev_cam.tan_half_fov],
+            prev_cam_up: [
+                prev_cam.up[0],
+                prev_cam.up[1],
+                prev_cam.up[2],
+                prev_cam.tan_half_fov,
+            ],
             fractal_p0: p0,
             fractal_p1: p1,
             fractal_p2: p2,
@@ -2327,8 +2429,12 @@ impl OptixRig {
             // SAFETY: `self.params_buf` matches `LaunchParams` layout and all device pointers
             // stay alive through the end-of-frame stream sync.
             unsafe {
-                self.pipeline
-                    .launch(&self.stream, &self.params_buf, &self.sbt, [width, height, 1])
+                self.pipeline.launch(
+                    &self.stream,
+                    &self.params_buf,
+                    &self.sbt,
+                    [width, height, 1],
+                )
             }
             .map_err(|e| format!("OptiX launch failed: {e}"))?;
         }
@@ -2377,7 +2483,8 @@ impl OptixRig {
                 }
             }
             if self.denoiser.is_some() {
-                let _nvtx = crate::nvtx::NvtxRange::new(c"OptiX Denoise", crate::nvtx::COLOR_DENOISE);
+                let _nvtx =
+                    crate::nvtx::NvtxRange::new(c"OptiX Denoise", crate::nvtx::COLOR_DENOISE);
                 let is_temporal = self.denoiser_is_temporal;
                 let has_prev = self.temporal_has_prev;
                 let invoke_res: Result<(), String> = (|| {
@@ -2461,7 +2568,9 @@ impl OptixRig {
                     }
                     Err(e) => {
                         if let Err(sync_err) = self.stream.synchronize() {
-                            eprintln!("nv-demo: stream sync before dropping failed denoiser: {sync_err}");
+                            eprintln!(
+                                "nv-demo: stream sync before dropping failed denoiser: {sync_err}"
+                            );
                         }
                         self.denoiser = None;
                         self.denoiser_is_temporal = false;
@@ -2619,9 +2728,7 @@ impl OptixRig {
                 }
             }
 
-            if want_rr_albedo
-                && let Some((rr_c, rr_d, rr_s, rr_n)) = out_rr
-            {
+            if want_rr_albedo && let Some((rr_c, rr_d, rr_s, rr_n)) = out_rr {
                 let mut sc = self.buffers.color_f32.cu_deviceptr();
                 let mut sd = self.buffers.diffuse_f32.cu_deviceptr();
                 let mut ss = self.buffers.spec_f32.cu_deviceptr();
@@ -2679,7 +2786,12 @@ impl OptixRig {
             .as_mut()
             .map(GpuPassProfiler::poll_completed)
             .unwrap_or_default();
-        Ok((jitter, pass_ms, ser_active, self.denoiser_is_temporal && denoised_ran))
+        Ok((
+            jitter,
+            pass_ms,
+            ser_active,
+            self.denoiser_is_temporal && denoised_ran,
+        ))
     }
 
     /// Synchronously renders one `width x height` `RGBA8` frame and downloads it to host memory.
@@ -2715,7 +2827,9 @@ impl OptixRig {
         )?;
         let mut host = vec![0u8; byte_len];
         // SAFETY: `out_buf` is synchronized and holds `byte_len` bytes on `self.cuda`.
-        let rc = unsafe { cu::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), out_buf.cu_deviceptr(), byte_len) };
+        let rc = unsafe {
+            cu::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), out_buf.cu_deviceptr(), byte_len)
+        };
         if rc != cu::cudaError_enum_CUDA_SUCCESS {
             return Err(format!("smoke cuMemcpyDtoH failed ({rc:?})"));
         }
@@ -2943,8 +3057,8 @@ fn worker_loop(
                             ));
                         }
                         Err(e) => {
-                            let _ =
-                                evt_tx.send(WorkerEvent::Status(format!("Shader reload failed: {e}")));
+                            let _ = evt_tx
+                                .send(WorkerEvent::Status(format!("Shader reload failed: {e}")));
                         }
                     }
                 }
@@ -3236,7 +3350,10 @@ mod tests {
 
     #[test]
     fn omm_filigree_bake_produces_opaque_transparent_and_unknown_states() {
-        assert!(filigree_sdf(0.5, 0.01) < 0.0, "top/bottom border must be solid");
+        assert!(
+            filigree_sdf(0.5, 0.01) < 0.0,
+            "top/bottom border must be solid"
+        );
         let bytes = bake_filigree_omm_bytes(OMM_SUBDIV_LEVEL).expect("bake OMM at runtime level");
         let mut counts = [0usize; 4];
         for b in bytes {
@@ -3246,7 +3363,10 @@ mod tests {
         }
         assert!(counts[0] > 0, "expected transparent micro-triangles");
         assert!(counts[1] > 0, "expected opaque micro-triangles");
-        assert!(counts[2] + counts[3] > 0, "expected boundary unknown micro-triangles");
+        assert!(
+            counts[2] + counts[3] > 0,
+            "expected boundary unknown micro-triangles"
+        );
     }
 
     #[test]

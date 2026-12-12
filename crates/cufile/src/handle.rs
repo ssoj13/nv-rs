@@ -1173,7 +1173,11 @@ impl Drop for FileHandle {
             // could not be resolved, so the call never ran and no cuFile status exists.
             // SAFETY: `raw` was opened via `cuFileHandleRegister` and `self.file` is still live.
             if unsafe { cufile_sys::cuFileHandleDeregister(raw) }.is_err() {
-                teardown::record(Library::Cufile, "cuFileHandleDeregister", TEARDOWN_NO_STATUS);
+                teardown::record(
+                    Library::Cufile,
+                    "cuFileHandleDeregister",
+                    TEARDOWN_NO_STATUS,
+                );
             }
         }
     }

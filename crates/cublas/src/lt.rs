@@ -10,12 +10,12 @@
 //! heuristic workspace control.
 
 use crate::error::{check_lt, teardown_lt};
-use cuda_core_ext::{same_context, same_stream};
 use crate::gemm::batches_disjoint;
 use crate::{
     ComputeType, DataType, Error, Operation, PointerMode, Result, Scratch, Status, lt_sys,
 };
 use cuda_core::{Context, DeviceBuffer, Stream};
+use cuda_core_ext::{same_context, same_stream};
 use std::ffi::{CString, c_void};
 use std::path::Path;
 use std::sync::Arc;
@@ -363,15 +363,7 @@ impl LtHandle {
             // (the callers' contract).
             None => check_lt("cublasLtMatmulAlgoGetHeuristic", unsafe {
                 lt_sys::cublasLtMatmulAlgoGetHeuristic(
-                    self.raw,
-                    q.desc.raw,
-                    q.a.raw,
-                    q.b.raw,
-                    q.c.raw,
-                    q.d.raw,
-                    q.pref.raw,
-                    req,
-                    out,
+                    self.raw, q.desc.raw, q.a.raw, q.b.raw, q.c.raw, q.d.raw, q.pref.raw, req, out,
                     &mut count,
                 )
             })?,
@@ -448,7 +440,17 @@ impl LtHandle {
         d: &MatrixLayout,
         pref: &Preference,
     ) -> Result<HeuristicResult> {
-        self.heuristic_best(None, &HeuristicQuery { desc, a, b, c, d, pref })
+        self.heuristic_best(
+            None,
+            &HeuristicQuery {
+                desc,
+                a,
+                b,
+                c,
+                d,
+                pref,
+            },
+        )
     }
 
     /// Queries up to `out.capacity()` heuristic algorithms into `out` (or resizes `out` to
@@ -470,7 +472,14 @@ impl LtHandle {
     ) -> Result<usize> {
         self.heuristic_list(
             None,
-            &HeuristicQuery { desc, a, b, c, d, pref },
+            &HeuristicQuery {
+                desc,
+                a,
+                b,
+                c,
+                d,
+                pref,
+            },
             max_results,
             out,
         )
@@ -641,7 +650,14 @@ impl LtHandle {
         self.check_stream(stream)?;
         self.heuristic_best(
             Some(stream),
-            &HeuristicQuery { desc, a, b, c, d, pref },
+            &HeuristicQuery {
+                desc,
+                a,
+                b,
+                c,
+                d,
+                pref,
+            },
         )
     }
 
@@ -666,7 +682,14 @@ impl LtHandle {
         self.check_stream(stream)?;
         self.heuristic_list(
             Some(stream),
-            &HeuristicQuery { desc, a, b, c, d, pref },
+            &HeuristicQuery {
+                desc,
+                a,
+                b,
+                c,
+                d,
+                pref,
+            },
             max_results,
             out,
         )
@@ -1867,11 +1890,7 @@ impl MatrixLayout {
     /// buffers against the values cached by the typed constructors and setters. Any other value
     /// (for example `PlaneOffset` or grouped arrays) must keep every buffer later bound to this
     /// layout valid for the extent cuBLASLt derives from it.
-    pub unsafe fn set_attribute_bytes(
-        &mut self,
-        attr: MatrixLayoutAttr,
-        buf: &[u8],
-    ) -> Result<()> {
+    pub unsafe fn set_attribute_bytes(&mut self, attr: MatrixLayoutAttr, buf: &[u8]) -> Result<()> {
         self.set_attr(attr, buf)
     }
 
@@ -1963,7 +1982,10 @@ impl MatrixLayout {
             ));
         }
         self.set_attr(MatrixLayoutAttr::BatchCount, &batch_count.to_ne_bytes())?;
-        self.set_attr(MatrixLayoutAttr::StridedBatchOffset, &strided_offset.to_ne_bytes())?;
+        self.set_attr(
+            MatrixLayoutAttr::StridedBatchOffset,
+            &strided_offset.to_ne_bytes(),
+        )?;
         self.batch_count = batch_count;
         self.strided_offset = strided_offset;
         Ok(())
@@ -3380,7 +3402,9 @@ mod tests {
         // `CUBLAS_STATUS_NOT_SUPPORTED` for this 4x4 problem (observed on sm_86, cuBLASLt 13).
         let supported = heuristic.algo();
         let checked = lt
-            .matmul_algo_check(&desc, &a_layout, &b_layout, &c_layout, &d_layout, &supported)
+            .matmul_algo_check(
+                &desc, &a_layout, &b_layout, &c_layout, &d_layout, &supported,
+            )
             .unwrap();
         // The check result must carry the checked algo (cuBLASLt leaves `result.algo` untouched).
         assert_eq!(checked.algo().raw().data, supported.raw().data);
@@ -3435,10 +3459,9 @@ mod tests {
         let dims = cuda_core::DeviceBuffer::from_host(&stream, &[4i64]).unwrap();
         let dim_ptr = (dims.cu_deviceptr() as usize) as *const c_void;
         // SAFETY: `dims` holds `group_count = 1` i64 entries and outlives the layout's use here.
-        let grouped = unsafe {
-            MatrixLayout::new_grouped(DataType::F32, 1, dim_ptr, dim_ptr, dim_ptr)
-        }
-        .expect("grouped layout");
+        let grouped =
+            unsafe { MatrixLayout::new_grouped(DataType::F32, 1, dim_ptr, dim_ptr, dim_ptr) }
+                .expect("grouped layout");
         assert!(matches!(grouped.min_elems(), Err(Error::Invalid(_))));
 
         // BL-04 (Lt): overlapping output batches are rejected by matmul_f32.

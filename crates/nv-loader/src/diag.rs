@@ -457,8 +457,14 @@ mod tests {
 
     #[test]
     fn an_unparsable_debug_value_falls_through_to_nv_rs_log_and_is_reported() {
-        assert_eq!(initial_level(Some("verbose"), Some("warn")), (Level::Warn, true));
-        assert_eq!(initial_level(Some("trace"), Some("off")), (Level::Trace, false));
+        assert_eq!(
+            initial_level(Some("verbose"), Some("warn")),
+            (Level::Warn, true)
+        );
+        assert_eq!(
+            initial_level(Some("trace"), Some("off")),
+            (Level::Trace, false)
+        );
         assert_eq!(initial_level(None, Some("1")), (Level::Info, false));
         assert_eq!(initial_level(Some("verbose"), None), (Level::Off, true));
         assert_eq!(initial_level(None, None), (Level::Off, false));

@@ -365,9 +365,8 @@ pub(crate) fn reserve_elements<T>(
     lwork: i32,
     budget: usize,
 ) -> Result<(*mut T, i32)> {
-    let elems = usize::try_from(lwork).map_err(|_| {
-        Error::InvalidInput("cuSOLVER reported negative workspace element count")
-    })?;
+    let elems = usize::try_from(lwork)
+        .map_err(|_| Error::InvalidInput("cuSOLVER reported negative workspace element count"))?;
     let bytes = elems
         .checked_mul(std::mem::size_of::<T>())
         .ok_or(Error::InvalidInput("workspace byte size overflow"))?;
@@ -394,8 +393,14 @@ mod tests {
 
     #[test]
     fn status_names_cover_irs_codes() {
-        assert_eq!(Status(12).name(), "CUSOLVER_STATUS_IRS_PARAMS_NOT_INITIALIZED");
-        assert_eq!(Status(16).name(), "CUSOLVER_STATUS_IRS_PARAMS_INVALID_MAXITER");
+        assert_eq!(
+            Status(12).name(),
+            "CUSOLVER_STATUS_IRS_PARAMS_NOT_INITIALIZED"
+        );
+        assert_eq!(
+            Status(16).name(),
+            "CUSOLVER_STATUS_IRS_PARAMS_INVALID_MAXITER"
+        );
         assert_eq!(Status(20).name(), "CUSOLVER_STATUS_IRS_INTERNAL_ERROR");
         assert_eq!(
             Status(23).name(),
@@ -405,7 +410,11 @@ mod tests {
         assert_eq!(Status(30).name(), "CUSOLVER_STATUS_IRS_MATRIX_SINGULAR");
         // Every code the bindings define has a name.
         for code in (0..=31).filter(|c| ![17, 18, 19, 24, 27, 28, 29].contains(c)) {
-            assert_ne!(Status(code).name(), "CUSOLVER_STATUS_UNKNOWN", "code {code}");
+            assert_ne!(
+                Status(code).name(),
+                "CUSOLVER_STATUS_UNKNOWN",
+                "code {code}"
+            );
         }
     }
 

@@ -77,7 +77,11 @@ fn encode_synthetic_nv12_h264_hevc_av1() {
                     idr_flags(frame_idx),
                 )
                 .expect("encode_picture");
-            assert_eq!(outcome, EncodeOutcome::Ready, "IPP GOP must not buffer frames");
+            assert_eq!(
+                outcome,
+                EncodeOutcome::Ready,
+                "IPP GOP must not buffer frames"
+            );
             let pkt = output.lock().expect("lock bitstream");
             total_bytes += pkt.data().len();
         }
@@ -165,7 +169,10 @@ fn encode_with_b_frames_reports_need_more_input() {
         packets += 1;
     }
     assert!(buffered > 0, "IBP GOP never returned NeedMoreInput");
-    assert_eq!(packets, num_frames as usize, "every frame must yield one packet");
+    assert_eq!(
+        packets, num_frames as usize,
+        "every frame must yield one packet"
+    );
 }
 
 /// ENC-6: a sticky CUDA error on the context made `EncodeSession::drop` return before

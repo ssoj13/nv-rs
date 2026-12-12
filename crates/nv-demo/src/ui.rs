@@ -276,14 +276,22 @@ impl UiTheme {
             // SSOT unified typography scale (`<= 11.0` across all text styles).
             s.text_styles
                 .insert(egui::TextStyle::Body, egui::FontId::proportional(FONT_BASE));
-            s.text_styles
-                .insert(egui::TextStyle::Button, egui::FontId::proportional(FONT_BASE));
-            s.text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(FONT_BASE));
-            s.text_styles
-                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(FONT_MONO));
-            s.text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(FONT_SMALL));
+            s.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::proportional(FONT_BASE),
+            );
+            s.text_styles.insert(
+                egui::TextStyle::Heading,
+                egui::FontId::proportional(FONT_BASE),
+            );
+            s.text_styles.insert(
+                egui::TextStyle::Monospace,
+                egui::FontId::monospace(FONT_MONO),
+            );
+            s.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::proportional(FONT_SMALL),
+            );
 
             let mut scroll = egui::style::ScrollStyle::solid();
             scroll.bar_width = 4.0;
@@ -620,12 +628,12 @@ impl StudioTabViewer<'_, '_> {
         self.vp_hovered = resp.hovered() && !tb.contains_pointer;
 
         // Bottom-left compact studio HUD pill (clears bottom-docked toolbar automatically).
-        let bottom_pad = if self.ctx.toolbar_state.edge == crate::viewport_toolbar::ToolbarEdge::Bottom
-        {
-            crate::viewport_toolbar::TOOLBAR_THICKNESS + 8.0
-        } else {
-            8.0
-        };
+        let bottom_pad =
+            if self.ctx.toolbar_state.edge == crate::viewport_toolbar::ToolbarEdge::Bottom {
+                crate::viewport_toolbar::TOOLBAR_THICKNESS + 8.0
+            } else {
+                8.0
+            };
         let tel = self.ctx.telemetry;
         let aov_tag = AOV_LABELS
             .get(self.ctx.base_settings.aov_mode as usize)
@@ -647,11 +655,14 @@ impl StudioTabViewer<'_, '_> {
             tel.ui_fps,
         );
         let hud_font = egui::FontId::monospace(FONT_MONO);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(hud_line, hud_font, Color32::from_rgb(228, 234, 244));
+        let galley =
+            ui.painter()
+                .layout_no_wrap(hud_line, hud_font, Color32::from_rgb(228, 234, 244));
         let pill_size = galley.size() + egui::vec2(12.0, 6.0);
-        let pill_pos = egui::pos2(vp_rect.left() + 8.0, vp_rect.bottom() - bottom_pad - pill_size.y);
+        let pill_pos = egui::pos2(
+            vp_rect.left() + 8.0,
+            vp_rect.bottom() - bottom_pad - pill_size.y,
+        );
         let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
         if vp_rect.contains_rect(pill_rect) {
             ui.painter().rect_filled(
@@ -1024,10 +1035,7 @@ impl StudioTabViewer<'_, '_> {
                         stat_row(
                             ui,
                             "VRAM",
-                            &format!(
-                                "{} / {} MiB",
-                                tel.gpu.vram_used_mib, tel.gpu.vram_total_mib
-                            ),
+                            &format!("{} / {} MiB", tel.gpu.vram_used_mib, tel.gpu.vram_total_mib),
                         );
                         stat_row(ui, "GPU Util", &format!("{:3}%", tel.gpu.util_gpu));
                         stat_row(ui, "Temp", &format!("{:3} C", tel.gpu.temp_c));
@@ -1050,7 +1058,11 @@ impl StudioTabViewer<'_, '_> {
                         let total_gpu_ms = t.rt_cores_ms.latest()
                             + t.tensor_cores_ms.latest()
                             + t.cuda_compute_ms.latest();
-                        stat_row(ui, "RT Cores", &format!("{:5.2} ms", t.rt_cores_ms.latest()));
+                        stat_row(
+                            ui,
+                            "RT Cores",
+                            &format!("{:5.2} ms", t.rt_cores_ms.latest()),
+                        );
                         stat_row(
                             ui,
                             "Tensor Cores",
@@ -1061,7 +1073,11 @@ impl StudioTabViewer<'_, '_> {
                             "CUDA Compute",
                             &format!("{:5.2} ms", t.cuda_compute_ms.latest()),
                         );
-                        stat_row(ui, "cuFFT Bloom", &format!("{:5.2} ms", t.bloom_ms.latest()));
+                        stat_row(
+                            ui,
+                            "cuFFT Bloom",
+                            &format!("{:5.2} ms", t.bloom_ms.latest()),
+                        );
                         stat_row(ui, "Tonemap", &format!("{:5.2} ms", t.tonemap_ms.latest()));
                         stat_row(ui, "Total GPU", &format!("{:5.2} ms", total_gpu_ms));
                         stat_row(ui, "RT FPS", &format!("{:5.1} fps", tel.rt_fps));
@@ -1069,7 +1085,12 @@ impl StudioTabViewer<'_, '_> {
 
                         ui.add_space(6.0);
                         section_header(ui, ic::CHART_LINE, "Timelines");
-                        sparkline(ui, "RT Cores (ms)", &t.rt_cores_ms, Color32::from_rgb(96, 185, 255));
+                        sparkline(
+                            ui,
+                            "RT Cores (ms)",
+                            &t.rt_cores_ms,
+                            Color32::from_rgb(96, 185, 255),
+                        );
                         sparkline(
                             ui,
                             "Tensor Cores (ms)",
@@ -1312,7 +1333,10 @@ mod tests {
             assert_eq!(style.text_styles[&egui::TextStyle::Body].size, FONT_BASE);
             assert_eq!(style.text_styles[&egui::TextStyle::Button].size, FONT_BASE);
             assert_eq!(style.text_styles[&egui::TextStyle::Heading].size, FONT_BASE);
-            assert_eq!(style.text_styles[&egui::TextStyle::Monospace].size, FONT_MONO);
+            assert_eq!(
+                style.text_styles[&egui::TextStyle::Monospace].size,
+                FONT_MONO
+            );
             assert_eq!(style.text_styles[&egui::TextStyle::Small].size, FONT_SMALL);
         }
     }

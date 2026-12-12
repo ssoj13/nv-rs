@@ -670,7 +670,10 @@ mod tests {
         let reg_src = RegisteredBuffer::register(src, BufRegisterFlags::NONE).unwrap();
         stream.synchronize().unwrap();
 
-        assert!(matches!(session.close(), Ok(()) | Err(Error::Status { .. })));
+        assert!(matches!(
+            session.close(),
+            Ok(()) | Err(Error::Status { .. })
+        ));
         let wrote = fh.write(0, &reg_src, 0, 4096);
         assert!(matches!(wrote, Ok(_) | Err(Error::Status { .. })));
         let mut dst = DeviceBuffer::<u8>::zeroed(&stream, 4096).unwrap();

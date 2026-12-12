@@ -259,7 +259,8 @@ impl Drop for PinnedBuffer {
             self.handle.bind_for_drop();
             // SAFETY: `raw` is owned by `self` and `self.handle` is still alive.
             let code = unsafe { sys::nvjpegBufferPinnedDestroy(raw) };
-            self.handle.record_drop_err("nvjpegBufferPinnedDestroy", code);
+            self.handle
+                .record_drop_err("nvjpegBufferPinnedDestroy", code);
         }
     }
 }
@@ -338,7 +339,8 @@ impl Drop for NvjpegDeviceBuffer {
             self.handle.bind_for_drop();
             // SAFETY: `raw` is owned by `self` and `self.handle` is still alive.
             let code = unsafe { sys::nvjpegBufferDeviceDestroy(raw) };
-            self.handle.record_drop_err("nvjpegBufferDeviceDestroy", code);
+            self.handle
+                .record_drop_err("nvjpegBufferDeviceDestroy", code);
         }
     }
 }
@@ -436,7 +438,8 @@ impl Drop for DecodeParams {
             self.handle.bind_for_drop();
             // SAFETY: `self.raw` is owned by `self` and `self.handle` is still alive.
             let code = unsafe { sys::nvjpegDecodeParamsDestroy(self.raw) };
-            self.handle.record_drop_err("nvjpegDecodeParamsDestroy", code);
+            self.handle
+                .record_drop_err("nvjpegDecodeParamsDestroy", code);
         }
     }
 }

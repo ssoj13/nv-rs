@@ -168,7 +168,8 @@ mod tests {
         let dir = unique_dir("mtime");
         let src = dir.join("src.dll");
         std::fs::write(&src, "bytes").expect("seed");
-        let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         std::fs::File::options()
             .write(true)
             .open(&src)

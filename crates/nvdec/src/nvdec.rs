@@ -472,9 +472,8 @@ fn record_first_error<H: ParserHandler>(inner: &mut ParserInner<H>, err: Error) 
 
 /// Converts `on_sequence`'s surface count to the callback's `int` (`1` = keep parser default).
 fn sequence_return(count: u32) -> Result<c_int> {
-    c_int::try_from(count.max(1)).map_err(|_| {
-        Error::Invalid("on_sequence surface count exceeds the parser's int range")
-    })
+    c_int::try_from(count.max(1))
+        .map_err(|_| Error::Invalid("on_sequence surface count exceeds the parser's int range"))
 }
 
 /// Converts a packet length to `CUVIDSOURCEDATAPACKET::payload_size` (`c_ulong`, 32-bit on Windows).
@@ -1156,7 +1155,10 @@ mod tests {
         // SAFETY: `user_data` points to `inner` and `fmt` is a valid struct.
         let rc = unsafe { on_sequence_cb::<HugeSurfaceCount>(user_data, &mut fmt) };
         assert_eq!(rc, 0, "u32::MAX must not wrap to a negative int");
-        assert!(matches!(inner.pending_error.take(), Some(Error::Invalid(_))));
+        assert!(matches!(
+            inner.pending_error.take(),
+            Some(Error::Invalid(_))
+        ));
         assert_eq!(sequence_return(0).ok(), Some(1));
         assert_eq!(sequence_return(8).ok(), Some(8));
     }
@@ -1192,8 +1194,9 @@ mod tests {
             right: 1920,
             bottom: 1080,
         };
-        let cfg = DecoderConfig::from_video_format(&format((1920, 1088), crop), SurfaceFormat::Nv12)
-            .expect("config");
+        let cfg =
+            DecoderConfig::from_video_format(&format((1920, 1088), crop), SurfaceFormat::Nv12)
+                .expect("config");
         assert_eq!((cfg.width, cfg.height), (1920, 1088));
         assert_eq!(cfg.display_area, crop);
         assert_eq!((cfg.target_width, cfg.target_height), (1920, 1080));

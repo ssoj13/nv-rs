@@ -482,10 +482,8 @@ impl Graph {
         };
         let mut handle: sys::CUgraphConditionalHandle = 0;
         // SAFETY: `self.raw` and `cu_ctx` are live; `handle` is a valid out-pointer.
-        unsafe {
-            sys::cuGraphConditionalHandleCreate(&mut handle, self.raw, cu_ctx, val, flags)
-        }
-        .result()?;
+        unsafe { sys::cuGraphConditionalHandleCreate(&mut handle, self.raw, cu_ctx, val, flags) }
+            .result()?;
         Ok(ConditionalHandle { raw: handle })
     }
 

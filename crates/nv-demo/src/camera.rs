@@ -422,7 +422,11 @@ fn extract_fly_yaw_pitch(orientation: Quat) -> (f32, f32) {
 #[inline]
 fn orbit_offset(yaw: f32, pitch: f32, dist: f32) -> Vec3 {
     let cp = pitch.cos();
-    Vec3::new(dist * cp * yaw.sin(), dist * pitch.sin(), dist * cp * yaw.cos())
+    Vec3::new(
+        dist * cp * yaw.sin(),
+        dist * pitch.sin(),
+        dist * cp * yaw.cos(),
+    )
 }
 
 /// Computes an upright right-handed orientation quaternion looking along `fwd` (`-Z` forward).
@@ -556,13 +560,15 @@ impl OrbitFlyCamera {
                 self.cur_fly_pitch = pitch;
                 self.orientation = yaw_pitch_quat(yaw, pitch);
                 let fwd = (self.orientation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-                self.target = self.eye + fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+                self.target =
+                    self.eye + fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
                 self.sync_orbit_from_pose();
             }
             NavMode::Spaceflight => {
                 self.orientation = self.orientation.normalize();
                 let fwd = (self.orientation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-                self.target = self.eye + fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+                self.target =
+                    self.eye + fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
             }
         }
     }
@@ -588,7 +594,10 @@ impl OrbitFlyCamera {
             return;
         }
         if active && !self.hold_fly {
-            self.orbit_dist = self.eye.distance(self.target).clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+            self.orbit_dist = self
+                .eye
+                .distance(self.target)
+                .clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
             self.cur_orbit_dist = self.orbit_dist;
             self.sync_fly_from_orientation();
             self.fly_engaged_in_orbit = true;
@@ -703,7 +712,8 @@ impl OrbitFlyCamera {
         }
         self.cancel_orbit_fly_residual();
         self.orbit_yaw -= dx * ORBIT_RAD_PER_PX;
-        self.orbit_pitch = (self.orbit_pitch + dy * ORBIT_RAD_PER_PX).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        self.orbit_pitch =
+            (self.orbit_pitch + dy * ORBIT_RAD_PER_PX).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
     }
 
     /// Queues an image-plane pan for a drag of `(dx, dy)` pixels inside a viewport of height
@@ -796,8 +806,10 @@ impl OrbitFlyCamera {
             }
             NavMode::Orbit => {
                 if !self.fly_engaged_in_orbit {
-                    self.orbit_dist =
-                        self.eye.distance(self.target).clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+                    self.orbit_dist = self
+                        .eye
+                        .distance(self.target)
+                        .clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
                     self.cur_orbit_dist = self.orbit_dist;
                     self.sync_fly_from_orientation();
                     self.fly_engaged_in_orbit = true;
@@ -883,7 +895,11 @@ impl OrbitFlyCamera {
             self.cur_orbit_target += dtgt * a_pan;
         }
 
-        let offset = orbit_offset(self.cur_orbit_yaw, self.cur_orbit_pitch, self.cur_orbit_dist);
+        let offset = orbit_offset(
+            self.cur_orbit_yaw,
+            self.cur_orbit_pitch,
+            self.cur_orbit_dist,
+        );
         self.target = self.cur_orbit_target;
         self.eye = self.target + offset;
         self.orientation = upright_orientation_from_forward(-offset);
@@ -952,7 +968,8 @@ impl OrbitFlyCamera {
 
         if active {
             let new_fwd = (self.orientation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-            self.target = self.eye + new_fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+            self.target =
+                self.eye + new_fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
             if sync_orbit {
                 self.sync_orbit_from_pose();
             }
@@ -1000,9 +1017,9 @@ impl OrbitFlyCamera {
                 self.roll_vel = 0.0;
             } else {
                 let local_fwd = (self.orientation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-                self.orientation =
-                    (Quat::from_axis_angle(local_fwd, self.roll_vel * dt) * self.orientation)
-                        .normalize();
+                self.orientation = (Quat::from_axis_angle(local_fwd, self.roll_vel * dt)
+                    * self.orientation)
+                    .normalize();
                 active = true;
             }
         }
@@ -1045,7 +1062,8 @@ impl OrbitFlyCamera {
 
         if active {
             let new_fwd = (self.orientation * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-            self.target = self.eye + new_fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
+            self.target =
+                self.eye + new_fwd * self.orbit_dist.clamp(MIN_ORBIT_DIST, MAX_ORBIT_DIST);
         }
 
         active || self.eye != prev_eye || self.orientation != prev_orient
@@ -1177,7 +1195,10 @@ mod tests {
 
             // Must still glide across multiple frames before settling.
             let steps = settle(&mut cam, 1.0 / 60.0, 600);
-            assert!(steps > 1 && steps < 600, "{feel:?} settled in {steps} ticks");
+            assert!(
+                steps > 1 && steps < 600,
+                "{feel:?} settled in {steps} ticks"
+            );
             assert!((cam.distance() - d0).abs() < 1e-4);
 
             // Once settled, subsequent ticks MUST return false and produce bit-identical frames.
@@ -1314,19 +1335,46 @@ mod tests {
             scheme: NavScheme::Studio,
             ..OrbitFlyCamera::default()
         };
-        assert_eq!(cam.resolve_drag(PointerButton::Left, false), Some(DragAction::Orbit));
-        assert_eq!(cam.resolve_drag(PointerButton::Middle, false), Some(DragAction::Pan));
-        assert_eq!(cam.resolve_drag(PointerButton::Right, false), Some(DragAction::FlyLook));
-        assert_eq!(cam.resolve_drag(PointerButton::Right, true), Some(DragAction::Dolly));
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Left, false),
+            Some(DragAction::Orbit)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Middle, false),
+            Some(DragAction::Pan)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Right, false),
+            Some(DragAction::FlyLook)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Right, true),
+            Some(DragAction::Dolly)
+        );
 
         // Maya scheme in Orbit mode: Alt+LMB orbit, Alt+MMB/MMB pan, Alt+RMB dolly, RMB fly, plain LMB none.
         cam.scheme = NavScheme::Maya;
-        assert_eq!(cam.resolve_drag(PointerButton::Left, true), Some(DragAction::Orbit));
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Left, true),
+            Some(DragAction::Orbit)
+        );
         assert_eq!(cam.resolve_drag(PointerButton::Left, false), None);
-        assert_eq!(cam.resolve_drag(PointerButton::Middle, true), Some(DragAction::Pan));
-        assert_eq!(cam.resolve_drag(PointerButton::Middle, false), Some(DragAction::Pan));
-        assert_eq!(cam.resolve_drag(PointerButton::Right, true), Some(DragAction::Dolly));
-        assert_eq!(cam.resolve_drag(PointerButton::Right, false), Some(DragAction::FlyLook));
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Middle, true),
+            Some(DragAction::Pan)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Middle, false),
+            Some(DragAction::Pan)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Right, true),
+            Some(DragAction::Dolly)
+        );
+        assert_eq!(
+            cam.resolve_drag(PointerButton::Right, false),
+            Some(DragAction::FlyLook)
+        );
 
         // Maya Alt+RMB drag dolly zooms in smoothly and settles.
         let d0 = cam.distance();
@@ -1353,7 +1401,10 @@ mod tests {
         cam.look_free(0.0, -450.0); // ~+2.025 rad (~116 deg) pitch up
         settle(&mut cam, 1.0 / 60.0, 400);
         let (fwd, right, up) = cam.basis();
-        assert!(up.y < -0.1, "expected inverted camera past zenith, got up={up:?}");
+        assert!(
+            up.y < -0.1,
+            "expected inverted camera past zenith, got up={up:?}"
+        );
         assert!((fwd.length() - 1.0).abs() < 1e-5);
         assert!((right.length() - 1.0).abs() < 1e-5);
         assert!((up.length() - 1.0).abs() < 1e-5);
@@ -1401,11 +1452,21 @@ mod tests {
     fn space_key_disambiguation_matches_csg_studio() {
         // Idle in Orbit: Space toggles Play/Pause, NOT flight.
         assert!(!is_flight_nav_active(NavMode::Orbit, false, true, false));
-        assert!(should_space_toggle_playback(NavMode::Orbit, false, true, false));
+        assert!(should_space_toggle_playback(
+            NavMode::Orbit,
+            false,
+            true,
+            false
+        ));
 
         // RMB held in Orbit: Space flies UP and NEVER toggles playback.
         assert!(is_flight_nav_active(NavMode::Orbit, true, true, false));
-        assert!(!should_space_toggle_playback(NavMode::Orbit, true, true, false));
+        assert!(!should_space_toggle_playback(
+            NavMode::Orbit,
+            true,
+            true,
+            false
+        ));
 
         // FreeFly / Spaceflight with active viewport: Space flies UP and NEVER toggles playback.
         for mode in [NavMode::FreeFly, NavMode::Spaceflight] {

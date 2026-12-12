@@ -308,8 +308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         read_write: bool,
     ) -> Result<ngx::VkImageResourceInfo, String> {
         Ok(ngx::VkImageResourceInfo {
-            image_view: vk_image_view_raw(view)
-                .ok_or_else(|| "missing VkImageView".to_string())?,
+            image_view: vk_image_view_raw(view).ok_or_else(|| "missing VkImageView".to_string())?,
             image: tex
                 .vk_image_raw()
                 .ok_or_else(|| "missing VkImage".to_string())?,
@@ -359,9 +358,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     .map_err(|e| format!("{label}: {e}"))
             };
             let in_u = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
-            let color_in = make(render_w, render_h, wgpu::TextureFormat::Rgba8Unorm, in_u, "dlss-sr-col")?;
-            let depth_in = make(render_w, render_h, wgpu::TextureFormat::R32Float, in_u, "dlss-sr-dep")?;
-            let motion_in = make(render_w, render_h, wgpu::TextureFormat::Rg32Float, in_u, "dlss-sr-mv")?;
+            let color_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rgba8Unorm,
+                in_u,
+                "dlss-sr-col",
+            )?;
+            let depth_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::R32Float,
+                in_u,
+                "dlss-sr-dep",
+            )?;
+            let motion_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rg32Float,
+                in_u,
+                "dlss-sr-mv",
+            )?;
             let output = make(
                 out_w,
                 out_h,
@@ -425,10 +442,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             jitter: [f32; 2],
             sharpness: f32,
         ) -> Result<(), String> {
-            let color = vk_info(&self.color_in, &self.color_view, self.render_w, self.render_h, false)?;
-            let depth = vk_info(&self.depth_in, &self.depth_view, self.render_w, self.render_h, false)?;
-            let motion = vk_info(&self.motion_in, &self.motion_view, self.render_w, self.render_h, false)?;
-            let output = vk_info(&self.output, &self.output_view, self.out_w, self.out_h, true)?;
+            let color = vk_info(
+                &self.color_in,
+                &self.color_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let depth = vk_info(
+                &self.depth_in,
+                &self.depth_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let motion = vk_info(
+                &self.motion_in,
+                &self.motion_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let output = vk_info(
+                &self.output,
+                &self.output_view,
+                self.out_w,
+                self.out_h,
+                true,
+            )?;
             let reset = self.reset_next;
             self.reset_next = false;
             let mut eval_res = None;
@@ -437,10 +478,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // SAFETY: `cmd` is a valid Vulkan command buffer and all textures stay alive
                     // until `submit_vulkan_commands` completes.
                     unsafe {
-                        interop.vk_image_barrier(cmd, color.image, VkImageTransition::TransferDstToShaderRead)?;
-                        interop.vk_image_barrier(cmd, depth.image, VkImageTransition::TransferDstToShaderRead)?;
-                        interop.vk_image_barrier(cmd, motion.image, VkImageTransition::TransferDstToShaderRead)?;
-                        interop.vk_image_barrier(cmd, output.image, VkImageTransition::UndefinedToGeneral)?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            color.image,
+                            VkImageTransition::TransferDstToShaderRead,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            depth.image,
+                            VkImageTransition::TransferDstToShaderRead,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            motion.image,
+                            VkImageTransition::TransferDstToShaderRead,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            output.image,
+                            VkImageTransition::UndefinedToGeneral,
+                        )?;
                         eval_res = Some(self.feature.evaluate_dlss_sr_with_params(
                             cmd,
                             &mut self.eval_params,
@@ -457,10 +514,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                             sharpness,
                             reset,
                         ));
-                        interop.vk_image_barrier(cmd, color.image, VkImageTransition::ShaderReadToTransferDst)?;
-                        interop.vk_image_barrier(cmd, depth.image, VkImageTransition::ShaderReadToTransferDst)?;
-                        interop.vk_image_barrier(cmd, motion.image, VkImageTransition::ShaderReadToTransferDst)?;
-                        interop.vk_image_barrier(cmd, output.image, VkImageTransition::GeneralToShaderRead)?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            color.image,
+                            VkImageTransition::ShaderReadToTransferDst,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            depth.image,
+                            VkImageTransition::ShaderReadToTransferDst,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            motion.image,
+                            VkImageTransition::ShaderReadToTransferDst,
+                        )?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            output.image,
+                            VkImageTransition::GeneralToShaderRead,
+                        )?;
                     }
                     Ok(())
                 })
@@ -525,12 +598,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     .map_err(|e| format!("{label}: {e}"))
             };
             let in_u = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
-            let color_in = make(render_w, render_h, wgpu::TextureFormat::Rgba16Float, in_u, "rr-col")?;
-            let depth_in = make(render_w, render_h, wgpu::TextureFormat::R32Float, in_u, "rr-dep")?;
-            let motion_in = make(render_w, render_h, wgpu::TextureFormat::Rg32Float, in_u, "rr-mv")?;
-            let diffuse_in = make(render_w, render_h, wgpu::TextureFormat::Rgba16Float, in_u, "rr-diff")?;
-            let specular_in = make(render_w, render_h, wgpu::TextureFormat::Rgba16Float, in_u, "rr-spec")?;
-            let normals_in = make(render_w, render_h, wgpu::TextureFormat::Rgba16Float, in_u, "rr-nrm")?;
+            let color_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rgba16Float,
+                in_u,
+                "rr-col",
+            )?;
+            let depth_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::R32Float,
+                in_u,
+                "rr-dep",
+            )?;
+            let motion_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rg32Float,
+                in_u,
+                "rr-mv",
+            )?;
+            let diffuse_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rgba16Float,
+                in_u,
+                "rr-diff",
+            )?;
+            let specular_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rgba16Float,
+                in_u,
+                "rr-spec",
+            )?;
+            let normals_in = make(
+                render_w,
+                render_h,
+                wgpu::TextureFormat::Rgba16Float,
+                in_u,
+                "rr-nrm",
+            )?;
             let output_hdr = make(
                 out_w,
                 out_h,
@@ -558,7 +667,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             };
             let display_ldr = make_disp(wgpu::TextureFormat::Rgba8Unorm, "rr-disp-ldr");
             let display_hdr = make_disp(wgpu::TextureFormat::Rgba16Float, "rr-disp-hdr");
-            let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+            let view_of =
+                |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
             let color_view = view_of(color_in.wgpu_texture());
             let depth_view = view_of(depth_in.wgpu_texture());
             let motion_view = view_of(motion_in.wgpu_texture());
@@ -568,8 +678,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let output_hdr_view = view_of(output_hdr.wgpu_texture());
             let display_ldr_view = view_of(&display_ldr);
             let display_hdr_view = view_of(&display_hdr);
-            let ldr_bg = tonemap.bind_group(interop.device(), &output_hdr_view, &display_ldr_view, false);
-            let hdr_bg = tonemap.bind_group(interop.device(), &output_hdr_view, &display_hdr_view, true);
+            let ldr_bg =
+                tonemap.bind_group(interop.device(), &output_hdr_view, &display_ldr_view, false);
+            let hdr_bg =
+                tonemap.bind_group(interop.device(), &output_hdr_view, &display_hdr_view, true);
 
             let cfg = ngx::DlssRrCreateParams {
                 render_width: render_w,
@@ -636,13 +748,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             world_to_view: [f32; 16],
             view_to_clip: [f32; 16],
         ) -> Result<(), String> {
-            let color = vk_info(&self.color_in, &self.color_view, self.render_w, self.render_h, false)?;
-            let depth = vk_info(&self.depth_in, &self.depth_view, self.render_w, self.render_h, false)?;
-            let motion = vk_info(&self.motion_in, &self.motion_view, self.render_w, self.render_h, false)?;
-            let diffuse = vk_info(&self.diffuse_in, &self.diffuse_view, self.render_w, self.render_h, false)?;
-            let specular = vk_info(&self.specular_in, &self.specular_view, self.render_w, self.render_h, false)?;
-            let normals = vk_info(&self.normals_in, &self.normals_view, self.render_w, self.render_h, false)?;
-            let output = vk_info(&self.output_hdr, &self.output_hdr_view, self.out_w, self.out_h, true)?;
+            let color = vk_info(
+                &self.color_in,
+                &self.color_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let depth = vk_info(
+                &self.depth_in,
+                &self.depth_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let motion = vk_info(
+                &self.motion_in,
+                &self.motion_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let diffuse = vk_info(
+                &self.diffuse_in,
+                &self.diffuse_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let specular = vk_info(
+                &self.specular_in,
+                &self.specular_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let normals = vk_info(
+                &self.normals_in,
+                &self.normals_view,
+                self.render_w,
+                self.render_h,
+                false,
+            )?;
+            let output = vk_info(
+                &self.output_hdr,
+                &self.output_hdr_view,
+                self.out_w,
+                self.out_h,
+                true,
+            )?;
             let reset = self.reset_next;
             self.reset_next = false;
             let eval = ngx::DlssRrEvalParams {
@@ -681,18 +835,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // alive until `submit_vulkan_commands` returns.
                     unsafe {
                         for img in in_imgs {
-                            interop.vk_image_barrier(cmd, img, VkImageTransition::TransferDstToShaderRead)?;
+                            interop.vk_image_barrier(
+                                cmd,
+                                img,
+                                VkImageTransition::TransferDstToShaderRead,
+                            )?;
                         }
-                        interop.vk_image_barrier(cmd, output.image, VkImageTransition::UndefinedToGeneral)?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            output.image,
+                            VkImageTransition::UndefinedToGeneral,
+                        )?;
                         eval_res = Some(self.feature.evaluate_dlss_rr_with_params(
                             cmd,
                             &mut self.eval_params,
                             &eval,
                         ));
                         for img in in_imgs {
-                            interop.vk_image_barrier(cmd, img, VkImageTransition::ShaderReadToTransferDst)?;
+                            interop.vk_image_barrier(
+                                cmd,
+                                img,
+                                VkImageTransition::ShaderReadToTransferDst,
+                            )?;
                         }
-                        interop.vk_image_barrier(cmd, output.image, VkImageTransition::GeneralToShaderRead)?;
+                        interop.vk_image_barrier(
+                            cmd,
+                            output.image,
+                            VkImageTransition::GeneralToShaderRead,
+                        )?;
                     }
                     Ok(())
                 })
@@ -841,7 +1011,9 @@ impl ExportWorker {
         let copy_stream = cuda
             .new_stream()
             .map_err(|e| format!("failed to create export copy stream: {e}"))?;
-        let device_pool = Arc::new(Mutex::new(Vec::with_capacity(MAX_VIDEO_FRAMES_IN_FLIGHT + 1)));
+        let device_pool = Arc::new(Mutex::new(Vec::with_capacity(
+            MAX_VIDEO_FRAMES_IN_FLIGHT + 1,
+        )));
         let (tx, rx) = mpsc::channel::<ExportJob>();
         let (status_tx, status_rx) = mpsc::channel::<String>();
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -873,8 +1045,15 @@ impl ExportWorker {
                             fmt,
                             path,
                         } => {
-                            let res = unpack_pitched_to_rgba8(&raw, &mut png_scratch, w, h, pitch_px, fmt)
-                                .and_then(|()| encode_png_atomic(&path, w, h, &png_scratch));
+                            let res = unpack_pitched_to_rgba8(
+                                &raw,
+                                &mut png_scratch,
+                                w,
+                                h,
+                                pitch_px,
+                                fmt,
+                            )
+                            .and_then(|()| encode_png_atomic(&path, w, h, &png_scratch));
                             let msg = match res {
                                 Ok(()) => format!("Saved {}", path.display()),
                                 Err(e) => format!("PNG export failed: {e}"),
@@ -932,7 +1111,9 @@ impl ExportWorker {
                             if res.is_err()
                                 && let Err(sync_err) = jpeg_stream.synchronize()
                             {
-                                eprintln!("nv-demo: jpeg_stream sync after error failed: {sync_err}");
+                                eprintln!(
+                                    "nv-demo: jpeg_stream sync after error failed: {sync_err}"
+                                );
                             }
                             return_buf_to_pool(&pool_w, dev);
                             let msg = match res {
@@ -951,7 +1132,9 @@ impl ExportWorker {
                             gen_id,
                         } => {
                             rec_frames_w.store(0, Ordering::Relaxed);
-                            match VideoRecorder::start_with_format(&cuda_w, w, h, fps, profile, fmt, &path) {
+                            match VideoRecorder::start_with_format(
+                                &cuda_w, w, h, fps, profile, fmt, &path,
+                            ) {
                                 Ok(rec) => {
                                     let _ = status_tx.send(format!("Recording {}", path.display()));
                                     recorder = Some((rec, path, gen_id));
@@ -1355,7 +1538,8 @@ impl RenderTargets {
         };
         let display_ldr = make_tex(wgpu::TextureFormat::Rgba8Unorm, "viewport-ldr");
         let display_ldr_view = display_ldr.create_view(&wgpu::TextureViewDescriptor::default());
-        let display_hdr = need_hdr.then(|| make_tex(wgpu::TextureFormat::Rgba16Float, "viewport-hdr"));
+        let display_hdr =
+            need_hdr.then(|| make_tex(wgpu::TextureFormat::Rgba16Float, "viewport-hdr"));
         let display_hdr_view = display_hdr
             .as_ref()
             .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -1584,12 +1768,7 @@ fn bind_egui_viewport_tex(
         viewport_tex_id,
     );
     if let Some((hdr_r, hdr_id)) = egui_renderer_hdr {
-        hdr_r.update_egui_texture_from_wgpu_texture(
-            device,
-            view,
-            wgpu::FilterMode::Linear,
-            hdr_id,
-        );
+        hdr_r.update_egui_texture_from_wgpu_texture(device, view, wgpu::FilterMode::Linear, hdr_id);
     }
     *bound = Some(key);
 }
@@ -1690,11 +1869,17 @@ impl DemoApp {
 
         #[cfg(feature = "ngx")]
         let instance = if let Some(ref exts) = ngx_exts {
-            let strs: Vec<&str> = exts.instance_extensions.iter().map(String::as_str).collect();
+            let strs: Vec<&str> = exts
+                .instance_extensions
+                .iter()
+                .map(String::as_str)
+                .collect();
             match nv_wgpu::create_vulkan_instance_with_extensions(&strs) {
                 Ok(inst) => inst,
                 Err(e) => {
-                    eprintln!("nv-demo: Vulkan instance with NGX extensions failed ({e}); using standard instance");
+                    eprintln!(
+                        "nv-demo: Vulkan instance with NGX extensions failed ({e}); using standard instance"
+                    );
                     plain_instance()
                 }
             }
@@ -1781,20 +1966,24 @@ impl DemoApp {
 
         #[cfg(feature = "ngx")]
         let ai_caps = AiCapabilities {
-            dlss_sr: ngx_vulkan.as_ref().is_some_and(|v| match v.dlss_sr_availability() {
-                Ok(a) => a.available,
-                Err(e) => {
-                    eprintln!("nv-demo: DLSS-SR availability probe failed ({e})");
-                    false
-                }
-            }),
-            dlss_rr: ngx_vulkan.as_ref().is_some_and(|v| match v.dlss_rr_availability() {
-                Ok(a) => a.available,
-                Err(e) => {
-                    eprintln!("nv-demo: DLSS-RR availability probe failed ({e})");
-                    false
-                }
-            }),
+            dlss_sr: ngx_vulkan
+                .as_ref()
+                .is_some_and(|v| match v.dlss_sr_availability() {
+                    Ok(a) => a.available,
+                    Err(e) => {
+                        eprintln!("nv-demo: DLSS-SR availability probe failed ({e})");
+                        false
+                    }
+                }),
+            dlss_rr: ngx_vulkan
+                .as_ref()
+                .is_some_and(|v| match v.dlss_rr_availability() {
+                    Ok(a) => a.available,
+                    Err(e) => {
+                        eprintln!("nv-demo: DLSS-RR availability probe failed ({e})");
+                        false
+                    }
+                }),
         };
         #[cfg(not(feature = "ngx"))]
         let ai_caps = AiCapabilities::default();
@@ -1959,9 +2148,11 @@ impl DemoApp {
         let mut wait_ok = true;
         if let Some(sub) = self.buf_vulkan_sub[idx].take()
             && !self.interop.is_device_lost()
-            && let Err(e) = self
-                .interop
-                .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "ReturnBuffer Vulkan fence")
+            && let Err(e) = self.interop.wait_submission(
+                Some(sub),
+                GPU_WAIT_TIMEOUT,
+                "ReturnBuffer Vulkan fence",
+            )
         {
             self.status_msg = format!("GPU sync warning: {e}");
             wait_ok = false;
@@ -1987,7 +2178,8 @@ impl DemoApp {
             self.surface_config.width = width.max(1);
             self.surface_config.height = height.max(1);
             self.surface_config.format = want_fmt;
-            self.surface.configure(self.interop.device(), &self.surface_config);
+            self.surface
+                .configure(self.interop.device(), &self.surface_config);
         }
     }
 
@@ -2007,7 +2199,11 @@ impl DemoApp {
             };
             align_render_size(out_w as f32, out_h as f32, scale)
         } else {
-            align_render_size(self.viewport_size_px.0, self.viewport_size_px.1, self.settings.render_scale)
+            align_render_size(
+                self.viewport_size_px.0,
+                self.viewport_size_px.1,
+                self.settings.render_scale,
+            )
         };
         let need_hdr = (self.settings.hdr_display && self.hdr_supported)
             || (self.recording.is_some() && self.settings.video_hdr_pq);
@@ -2021,9 +2217,11 @@ impl DemoApp {
             // Drain any in-flight Vulkan copies on the old buffers WITHOUT returning them to CUDA.
             for idx in 0..2 {
                 if let Some(sub) = self.buf_vulkan_sub[idx].take()
-                    && let Err(e) =
-                        self.interop
-                            .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "resize target fence")
+                    && let Err(e) = self.interop.wait_submission(
+                        Some(sub),
+                        GPU_WAIT_TIMEOUT,
+                        "resize target fence",
+                    )
                 {
                     self.status_msg = format!("Target resize deferred (GPU sync): {e}");
                     return;
@@ -2224,9 +2422,18 @@ impl DemoApp {
             if self.settings.ai_mode == AiMode::DlssRr
                 && let Some(ref rr) = self.dlss_rr
             {
-                let tex = if prefer_hdr { &rr.display_hdr } else { &rr.display_ldr };
-                let (ptr, pitch, fmt) =
-                    copy_texture_to_cuda(&self.interop, &mut self.capture_staging, tex, rr.out_w, rr.out_h)?;
+                let tex = if prefer_hdr {
+                    &rr.display_hdr
+                } else {
+                    &rr.display_ldr
+                };
+                let (ptr, pitch, fmt) = copy_texture_to_cuda(
+                    &self.interop,
+                    &mut self.capture_staging,
+                    tex,
+                    rr.out_w,
+                    rr.out_h,
+                )?;
                 return Ok((ptr, pitch, fmt, rr.out_w, rr.out_h));
             }
             if self.settings.ai_mode == AiMode::DlssSr
@@ -2242,12 +2449,14 @@ impl DemoApp {
                 return Ok((ptr, pitch, fmt, sr.out_w, sr.out_h));
             }
         }
-        let (tex, w, h) = if prefer_hdr
-            && let Some(ref tex) = self.targets.display_hdr
-        {
+        let (tex, w, h) = if prefer_hdr && let Some(ref tex) = self.targets.display_hdr {
             (tex, self.targets.width, self.targets.height)
         } else {
-            (&self.targets.display_ldr, self.targets.width, self.targets.height)
+            (
+                &self.targets.display_ldr,
+                self.targets.width,
+                self.targets.height,
+            )
         };
         let (ptr, pitch, fmt) =
             copy_texture_to_cuda(&self.interop, &mut self.capture_staging, tex, w, h)?;
@@ -2261,17 +2470,23 @@ impl DemoApp {
         }
         let path = output_file_path(if as_jpeg { "jpg" } else { "png" });
         let prefer_hdr = self.settings.hdr_display && self.hdr_supported;
-        let res = self
-            .copy_active_viewport_to_cuda(prefer_hdr)
-            .and_then(|(ptr, pitch_px, fmt, w, h)| {
-                if as_jpeg {
-                    self.export_worker
-                        .enqueue_jpeg(ptr, (w, h), pitch_px, fmt, path.clone(), 92)
-                } else {
-                    self.export_worker
-                        .enqueue_png(ptr, w, h, pitch_px, fmt, path.clone())
-                }
-            });
+        let res =
+            self.copy_active_viewport_to_cuda(prefer_hdr)
+                .and_then(|(ptr, pitch_px, fmt, w, h)| {
+                    if as_jpeg {
+                        self.export_worker.enqueue_jpeg(
+                            ptr,
+                            (w, h),
+                            pitch_px,
+                            fmt,
+                            path.clone(),
+                            92,
+                        )
+                    } else {
+                        self.export_worker
+                            .enqueue_png(ptr, w, h, pitch_px, fmt, path.clone())
+                    }
+                });
         self.status_msg = match res {
             Ok(()) => format!("Saving {}...", path.display()),
             Err(e) => format!("Still capture failed: {e}"),
@@ -2374,8 +2589,7 @@ impl DemoApp {
         );
         if flight_active {
             let mut input = FlyInput::default();
-            if self.keys_held.contains(&KeyCode::KeyW)
-                || self.keys_held.contains(&KeyCode::ArrowUp)
+            if self.keys_held.contains(&KeyCode::KeyW) || self.keys_held.contains(&KeyCode::ArrowUp)
             {
                 input.forward += 1.0;
             }
@@ -2530,12 +2744,12 @@ impl DemoApp {
         }
         self.reconfigure_surface_if_needed(size.width, size.height);
 
-        let mut encoder = self
-            .interop
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nv-demo-frame"),
-            });
+        let mut encoder =
+            self.interop
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("nv-demo-frame"),
+                });
         let mut has_gpu_work = false;
 
         // Copy newly rendered CUDA shared buffer into wgpu display / DLSS textures.
@@ -2569,19 +2783,61 @@ impl DemoApp {
                 )
             {
                 let _nvtx = crate::nvtx::NvtxRange::new(c"DLSS-RR", crate::nvtx::COLOR_DLSS);
-                copy_buf_to_tex(&mut encoder, &c[b], rr.color_in.wgpu_texture(), rep.width, rep.height, 8);
-                copy_buf_to_tex(&mut encoder, &self.targets.depth[b], rr.depth_in.wgpu_texture(), rep.width, rep.height, 4);
-                copy_buf_to_tex(&mut encoder, &self.targets.motion[b], rr.motion_in.wgpu_texture(), rep.width, rep.height, 8);
-                copy_buf_to_tex(&mut encoder, &d[b], rr.diffuse_in.wgpu_texture(), rep.width, rep.height, 8);
-                copy_buf_to_tex(&mut encoder, &s[b], rr.specular_in.wgpu_texture(), rep.width, rep.height, 8);
-                copy_buf_to_tex(&mut encoder, &n[b], rr.normals_in.wgpu_texture(), rep.width, rep.height, 8);
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &c[b],
+                    rr.color_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &self.targets.depth[b],
+                    rr.depth_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    4,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &self.targets.motion[b],
+                    rr.motion_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &d[b],
+                    rr.diffuse_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &s[b],
+                    rr.specular_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &n[b],
+                    rr.normals_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
                 let sub = self.interop.queue().submit(Some(encoder.finish()));
-                encoder = self
-                    .interop
-                    .device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("nv-demo-post-dlss-rr"),
-                    });
+                encoder =
+                    self.interop
+                        .device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("nv-demo-post-dlss-rr"),
+                        });
                 if let Err(e) =
                     self.interop
                         .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-RR upload")
@@ -2622,9 +2878,15 @@ impl DemoApp {
                         }
                         has_gpu_work = true;
                         let (key, view) = if hdr_on {
-                            (BoundViewportTex::DlssRrHdr(self.dlss_rr_gen), &rr.display_hdr_view)
+                            (
+                                BoundViewportTex::DlssRrHdr(self.dlss_rr_gen),
+                                &rr.display_hdr_view,
+                            )
                         } else {
-                            (BoundViewportTex::DlssRrLdr(self.dlss_rr_gen), &rr.display_ldr_view)
+                            (
+                                BoundViewportTex::DlssRrLdr(self.dlss_rr_gen),
+                                &rr.display_ldr_view,
+                            )
                         };
                         let hdr_egui = self
                             .egui_renderer_hdr
@@ -2647,16 +2909,37 @@ impl DemoApp {
                 && let Some(ref mut sr) = self.dlss_sr
             {
                 let _nvtx = crate::nvtx::NvtxRange::new(c"DLSS-SR", crate::nvtx::COLOR_DLSS);
-                copy_buf_to_tex(&mut encoder, &self.targets.rgba[b], sr.color_in.wgpu_texture(), rep.width, rep.height, 4);
-                copy_buf_to_tex(&mut encoder, &self.targets.depth[b], sr.depth_in.wgpu_texture(), rep.width, rep.height, 4);
-                copy_buf_to_tex(&mut encoder, &self.targets.motion[b], sr.motion_in.wgpu_texture(), rep.width, rep.height, 8);
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &self.targets.rgba[b],
+                    sr.color_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    4,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &self.targets.depth[b],
+                    sr.depth_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    4,
+                );
+                copy_buf_to_tex(
+                    &mut encoder,
+                    &self.targets.motion[b],
+                    sr.motion_in.wgpu_texture(),
+                    rep.width,
+                    rep.height,
+                    8,
+                );
                 let sub = self.interop.queue().submit(Some(encoder.finish()));
-                encoder = self
-                    .interop
-                    .device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("nv-demo-post-dlss-sr"),
-                    });
+                encoder =
+                    self.interop
+                        .device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("nv-demo-post-dlss-sr"),
+                        });
                 if let Err(e) =
                     self.interop
                         .wait_submission(Some(sub), GPU_WAIT_TIMEOUT, "DLSS-SR upload")
@@ -2665,7 +2948,9 @@ impl DemoApp {
                     if !self.interop.is_device_lost() {
                         self.settings.ai_mode = AiMode::Optix;
                     }
-                } else if let Err(e) = sr.evaluate(&self.interop, rep.jitter, effective_settings.dlss_sharpness) {
+                } else if let Err(e) =
+                    sr.evaluate(&self.interop, rep.jitter, effective_settings.dlss_sharpness)
+                {
                     self.status_msg = format!("DLSS-SR eval failed ({e}); using OptiX");
                     if !self.interop.is_device_lost() {
                         self.settings.ai_mode = AiMode::Optix;
@@ -2696,7 +2981,14 @@ impl DemoApp {
                         &self.targets.display_hdr_view,
                     )
                 {
-                    copy_buf_to_tex(&mut encoder, &hdr_bufs[b], hdr_tex, rep.width, rep.height, 8);
+                    copy_buf_to_tex(
+                        &mut encoder,
+                        &hdr_bufs[b],
+                        hdr_tex,
+                        rep.width,
+                        rep.height,
+                        8,
+                    );
                     has_gpu_work = true;
                     let hdr_egui = self
                         .egui_renderer_hdr
@@ -2955,23 +3247,24 @@ impl DemoApp {
             && let Some(mut rec) = self.recording.take()
         {
             let prefer_hdr = rec.profile == VideoProfile::Hdr10Pq;
-            let (ptr_res, stop_reason) = if let Some(src_ptr) = self.direct_record_ptr(rep.buf_idx, &rec) {
-                (Ok((src_ptr, self.targets.width, rec.fmt)), None)
-            } else {
-                let (tw, th) = self.active_viewport_dims();
-                if align_even_dims(tw, th) != Some((rec.width, rec.height)) {
-                    (
-                        Err(String::new()),
-                        Some("Recording stopped (viewport resized)".to_string()),
-                    )
+            let (ptr_res, stop_reason) =
+                if let Some(src_ptr) = self.direct_record_ptr(rep.buf_idx, &rec) {
+                    (Ok((src_ptr, self.targets.width, rec.fmt)), None)
                 } else {
-                    (
-                        self.copy_active_viewport_to_cuda(prefer_hdr)
-                            .map(|(ptr, pitch, fmt, _, _)| (ptr, pitch, fmt)),
-                        None,
-                    )
-                }
-            };
+                    let (tw, th) = self.active_viewport_dims();
+                    if align_even_dims(tw, th) != Some((rec.width, rec.height)) {
+                        (
+                            Err(String::new()),
+                            Some("Recording stopped (viewport resized)".to_string()),
+                        )
+                    } else {
+                        (
+                            self.copy_active_viewport_to_cuda(prefer_hdr)
+                                .map(|(ptr, pitch, fmt, _, _)| (ptr, pitch, fmt)),
+                            None,
+                        )
+                    }
+                };
             if let Some(reason) = stop_reason {
                 self.export_worker.finish_video(rec.gen_id);
                 self.status_msg = reason;
@@ -2984,14 +3277,10 @@ impl DemoApp {
                             .map_or(1.0 / f64::from(self.settings.video_fps.max(1)), |prev| {
                                 (t_now - prev).as_secs_f64().clamp(1.0 / 240.0, 0.5)
                             });
-                        match self.export_worker.push_video_frame(
-                            ptr,
-                            rec.height,
-                            pitch_px,
-                            fmt,
-                            dur,
-                            rec.gen_id,
-                        ) {
+                        match self
+                            .export_worker
+                            .push_video_frame(ptr, rec.height, pitch_px, fmt, dur, rec.gen_id)
+                        {
                             Ok(accepted) => {
                                 if accepted {
                                     rec.last_frame_at = Some(t_now);
@@ -3023,16 +3312,13 @@ impl DemoApp {
         if self.settings.dlss_active() {
             return None;
         }
-        if align_even_dims(self.targets.width, self.targets.height) != Some((rec.width, rec.height)) {
+        if align_even_dims(self.targets.width, self.targets.height) != Some((rec.width, rec.height))
+        {
             return None;
         }
         match rec.profile {
             VideoProfile::SdrH264 => Some(self.targets.rgba[buf_idx].cu_deviceptr()),
-            VideoProfile::Hdr10Pq => self
-                .targets
-                .hdr
-                .as_ref()
-                .map(|h| h[buf_idx].cu_deviceptr()),
+            VideoProfile::Hdr10Pq => self.targets.hdr.as_ref().map(|h| h[buf_idx].cu_deviceptr()),
         }
     }
 }
@@ -3346,9 +3632,7 @@ impl ApplicationHandler for AppHost {
                                         }
                                     }
                                     KeyCode::F5 => act.reload_shader = true,
-                                    KeyCode::KeyF | KeyCode::Home | KeyCode::KeyR
-                                        if mods_clear =>
-                                    {
+                                    KeyCode::KeyF | KeyCode::Home | KeyCode::KeyR if mods_clear => {
                                         act.reset_camera = true;
                                     }
                                     KeyCode::KeyP if mods_clear => act.save_png = true,
@@ -3539,8 +3823,8 @@ mod tests {
         assert_eq!(parsed, g);
 
         // Tiny dimensions clamp safely to minimums; missing dimensions fail cleanly.
-        let clamped = WindowGeometry::parse("width=100\nheight=50\nmaximized=0\n")
-            .expect("clamped parse");
+        let clamped =
+            WindowGeometry::parse("width=100\nheight=50\nmaximized=0\n").expect("clamped parse");
         assert_eq!(clamped.width, MIN_WINDOW_W);
         assert_eq!(clamped.height, MIN_WINDOW_H);
         assert_eq!(clamped.x, None);
@@ -3549,9 +3833,17 @@ mod tests {
         // Visibility check keeps on-screen windows (including negative-X left monitor) and rejects
         // unplugged off-screen positions.
         let monitors = [(-1920, 0, 1920, 1080), (0, 0, 2560, 1440)];
-        assert!(WindowGeometry::is_position_visible(100, 100, 1440, &monitors));
-        assert!(WindowGeometry::is_position_visible(-1800, 50, 1440, &monitors));
-        assert!(!WindowGeometry::is_position_visible(4000, 100, 1440, &monitors));
-        assert!(!WindowGeometry::is_position_visible(-32000, -32000, 1440, &monitors));
+        assert!(WindowGeometry::is_position_visible(
+            100, 100, 1440, &monitors
+        ));
+        assert!(WindowGeometry::is_position_visible(
+            -1800, 50, 1440, &monitors
+        ));
+        assert!(!WindowGeometry::is_position_visible(
+            4000, 100, 1440, &monitors
+        ));
+        assert!(!WindowGeometry::is_position_visible(
+            -32000, -32000, 1440, &monitors
+        ));
     }
 }

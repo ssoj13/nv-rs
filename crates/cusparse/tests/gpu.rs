@@ -4,8 +4,8 @@
 use cuda_core::{Context, DeviceBuffer, Stream};
 use cusparse::{
     DataType, DiagType, DnMatDescr, DnVecDescr, Error, FillMode, Handle, IndexBase, IndexType, Op,
-    Order, PointerMode, Scratch, ScratchError, SpGemm, SpGemmAlg, SpMatDescr, SpMmAlg, SpMvAlg, SpSm, SpSmAlg,
-    SpSv, SpSvAlg, spmm, spmv, spmv_buffer_size,
+    Order, PointerMode, Scratch, ScratchError, SpGemm, SpGemmAlg, SpMatDescr, SpMmAlg, SpMvAlg,
+    SpSm, SpSmAlg, SpSv, SpSvAlg, spmm, spmv, spmv_buffer_size,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -383,18 +383,13 @@ const GROW: usize = 16 << 20;
 
 /// Overwrites every byte the caller-owned `scratch` holds, in stream order on `stream`.
 fn clobber(scratch: &mut Scratch, stream: &Stream) {
-    let (ptr, cap) = scratch.reserve(stream, 0, Some(0)).expect("scratch pointer");
+    let (ptr, cap) = scratch
+        .reserve(stream, 0, Some(0))
+        .expect("scratch pointer");
     assert!(cap > 0, "scratch was pre-grown, so it must own a buffer");
     // SAFETY: `ptr` is the start of `scratch`'s live allocation of `cap` bytes, used on `stream`.
-    unsafe {
-        cuda_core::memory::memset_d8_async(
-            ptr,
-            0xFF,
-            cap,
-            stream.cu_stream(),
-        )
-    }
-    .expect("clobber scratch");
+    unsafe { cuda_core::memory::memset_d8_async(ptr, 0xFF, cap, stream.cu_stream()) }
+        .expect("clobber scratch");
 }
 
 /// `A = [[1, 2], [0, 3]]`, `B = [[4, 0], [5, 6]]` (CSR, f32); `A * B = [[14, 12], [15, 18]]`.
@@ -727,7 +722,10 @@ fn set_pointer_mode_rejects_device() {
         matches!(res, Err(Error::InvalidInput(_))),
         "device pointer mode must be refused, got {res:?}"
     );
-    assert_eq!(handle.pointer_mode().expect("pointer mode"), PointerMode::Host);
+    assert_eq!(
+        handle.pointer_mode().expect("pointer mode"),
+        PointerMode::Host
+    );
     handle
         .set_pointer_mode(PointerMode::Host)
         .expect("host pointer mode");
@@ -753,9 +751,19 @@ fn descriptors_from_another_arc_of_the_same_context_are_accepted() {
     let x = DeviceBuffer::from_host(&stream_b, &[1.0f32, 2.0]).expect("x");
     let y = DeviceBuffer::<f32>::zeroed(&stream_b, 2).expect("y");
     // SAFETY: buffers outlive the descriptors.
-    let mat_a =
-        unsafe { SpMatDescr::csr(&ctx_b, 2, 2, 2, &row_off, &col_ind, &values, IndexBase::Zero) }
-            .expect("mat_a");
+    let mat_a = unsafe {
+        SpMatDescr::csr(
+            &ctx_b,
+            2,
+            2,
+            2,
+            &row_off,
+            &col_ind,
+            &values,
+            IndexBase::Zero,
+        )
+    }
+    .expect("mat_a");
     // SAFETY: `x` outlives `vec_x`.
     let vec_x = unsafe { DnVecDescr::new(&ctx_b, &x) }.expect("vec_x");
     // SAFETY: `y` outlives `vec_y`.

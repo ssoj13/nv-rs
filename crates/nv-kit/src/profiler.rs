@@ -311,7 +311,10 @@ impl GpuPassProfiler {
                 } else if let Some(failed) = slot.record_failed.get() {
                     Some(failed)
                 } else if slot.recorded_mask.get() != ALL_STAGES_MASK {
-                    Some(("incomplete_stage_mask", cu::cudaError_enum_CUDA_ERROR_NOT_READY))
+                    Some((
+                        "incomplete_stage_mask",
+                        cu::cudaError_enum_CUDA_ERROR_NOT_READY,
+                    ))
                 } else {
                     match resolve_slot_sample(slot) {
                         Ok(sample) => {
@@ -779,9 +782,12 @@ fn populate_nvml_telemetry(d: &NvmlDevice, out: &mut GpuTelemetry) {
 /// its target with `NV_NSIGHT_INJECTION_TRANSPORT_TYPE`; on Linux the injection goes through
 /// `CUDA_INJECTION64_PATH`.
 fn probe_cupti(cuda: &Arc<CudaContext>) -> (Option<ActivityProfiler>, String) {
-    if let Some(var) = ["NV_NSIGHT_INJECTION_TRANSPORT_TYPE", "CUDA_INJECTION64_PATH"]
-        .into_iter()
-        .find(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    if let Some(var) = [
+        "NV_NSIGHT_INJECTION_TRANSPORT_TYPE",
+        "CUDA_INJECTION64_PATH",
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
     {
         return (None, format!("Disabled: Nsight profiler injected ({var})"));
     }

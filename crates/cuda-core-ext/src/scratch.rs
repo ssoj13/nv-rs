@@ -245,7 +245,10 @@ mod tests {
     fn reserve_budget_stream_and_generation() {
         let ctx = Context::new(0).expect("context");
         let mut scratch = Scratch::new(&ctx.default_stream());
-        assert_eq!(scratch.reserve(&ctx.default_stream(), 0, Some(0)), Ok((0, 0)));
+        assert_eq!(
+            scratch.reserve(&ctx.default_stream(), 0, Some(0)),
+            Ok((0, 0))
+        );
         assert_eq!(scratch.generation(), 0);
         // A second `default_stream()` is a different `Arc` for the same native stream.
         let (ptr, cap) = scratch
@@ -262,7 +265,10 @@ mod tests {
                 available: 256
             })
         );
-        assert_eq!(scratch.reserve(&ctx.default_stream(), 512, None), Ok((ptr, 1024)));
+        assert_eq!(
+            scratch.reserve(&ctx.default_stream(), 512, None),
+            Ok((ptr, 1024))
+        );
         assert_eq!(scratch.generation(), 1, "reuse does not reallocate");
         let held = scratch.shared_buffer().expect("buffer");
         scratch

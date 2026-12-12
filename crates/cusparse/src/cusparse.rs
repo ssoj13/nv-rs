@@ -409,7 +409,6 @@ impl PointerMode {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

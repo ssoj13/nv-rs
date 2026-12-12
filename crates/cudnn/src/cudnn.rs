@@ -30,6 +30,9 @@ use cuda_core_ext::teardown::{self, Library};
 use cudnn_sys as sys;
 use thiserror::Error;
 
+/// The shared nv-rs device workspace (`cuda_core_ext::Scratch`); its errors convert into
+/// [`Error`].
+pub use cuda_core_ext::Scratch;
 pub use descriptor::{
     ActivationDescriptor, ActivationMode, ConvBwdDataAlgo, ConvBwdFilterAlgo, ConvFwdAlgo,
     ConvMode, ConvolutionDescriptor, FilterDescriptor, MAX_DIMS, MathType, PoolingDescriptor,
@@ -47,12 +50,8 @@ pub use ops::{
     conv_forward_raw, conv_forward_workspace_size, derive_bn_tensor_desc,
     find_conv_backward_data_algo_ex_on_bound_stream,
     find_conv_backward_filter_algo_ex_on_bound_stream, find_conv_forward_algo_ex_on_bound_stream,
-    pooling_forward,
-    softmax_forward,
+    pooling_forward, softmax_forward,
 };
-/// The shared nv-rs device workspace (`cuda_core_ext::Scratch`); its errors convert into
-/// [`Error`].
-pub use cuda_core_ext::Scratch;
 
 /// Crate-wide result type.
 pub type Result<T> = std::result::Result<T, Error>;

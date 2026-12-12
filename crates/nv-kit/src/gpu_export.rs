@@ -24,8 +24,7 @@ use cuda_core::{
 };
 use nvenc::{
     BufferFormat, Codec, EncodeFlags, EncodeInput, EncodeOutcome, EncodeSession, OutputBitstream,
-    Preset,
-    RegisteredResource, SessionConfig, Tuning,
+    Preset, RegisteredResource, SessionConfig, Tuning,
 };
 use nvjpeg::{
     ChromaSubsampling, EncoderParams, EncoderState, Handle as NvjpegHandle, ImagePlanes,
@@ -630,8 +629,8 @@ pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("read_dir {}: {e}", d.display()))?;
             let path = entry.path();
-            let meta =
-                std::fs::metadata(&path).map_err(|e| format!("metadata {}: {e}", path.display()))?;
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?;
             if meta.is_dir() {
                 let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if visited_dirs.insert(canon) {
@@ -652,7 +651,11 @@ pub fn dir_content_digest(dir: &Path) -> Result<[u8; 16], String> {
             "dir_content_digest",
             0,
             "",
-            &[&acc.0.to_le_bytes()[..], &acc.1.to_le_bytes()[..], &bytes[..]],
+            &[
+                &acc.0.to_le_bytes()[..],
+                &acc.1.to_le_bytes()[..],
+                &bytes[..],
+            ],
         );
     }
     let mut out = [0u8; 16];
@@ -717,13 +720,7 @@ fn ptx_cache_entry(
     blobs.push(&nvrtc_ver);
     blobs.push(opts_blob.as_bytes());
     blobs.extend_from_slice(extra_hash_blobs);
-    let (h0, h1) = ptx_cache_key_128(
-        unit_name,
-        arch,
-        cached_cuda_driver_version(),
-        src,
-        &blobs,
-    );
+    let (h0, h1) = ptx_cache_key_128(unit_name, arch, cached_cuda_driver_version(), src, &blobs);
     let safe_stem: String = unit_name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -879,8 +876,8 @@ pub fn compile_ptx_cached(
     extra_hash_blobs: &[&[u8]],
 ) -> Result<Vec<u8>, String> {
     static STRICT_F32: OnceLock<bool> = OnceLock::new();
-    let strict = *STRICT_F32
-        .get_or_init(|| std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1"));
+    let strict =
+        *STRICT_F32.get_or_init(|| std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1"));
     let math_mode = if strict {
         nvrtc::MathMode::StrictF32
     } else {
@@ -1051,7 +1048,10 @@ struct StreamRefSyncOnError<'a> {
 impl<'a> StreamRefSyncOnError<'a> {
     #[inline]
     fn new(stream: &'a Stream) -> Self {
-        Self { stream, armed: true }
+        Self {
+            stream,
+            armed: true,
+        }
     }
 
     #[inline]
@@ -1259,16 +1259,20 @@ impl JpegExporter {
         }
 
         let kernel_func = match fmt {
-            SourcePixelFormat::Rgba8 | SourcePixelFormat::Bgra8 => &self
-                .rgba8_kernel
-                .as_ref()
-                .ok_or_else(|| "rgba8_to_rgb8 kernel missing".to_string())?
-                .func,
-            SourcePixelFormat::ScrgbF16 => &self
-                .scrgb_kernel
-                .as_ref()
-                .ok_or_else(|| "scrgb_f16_to_rgb8 kernel missing".to_string())?
-                .func,
+            SourcePixelFormat::Rgba8 | SourcePixelFormat::Bgra8 => {
+                &self
+                    .rgba8_kernel
+                    .as_ref()
+                    .ok_or_else(|| "rgba8_to_rgb8 kernel missing".to_string())?
+                    .func
+            }
+            SourcePixelFormat::ScrgbF16 => {
+                &self
+                    .scrgb_kernel
+                    .as_ref()
+                    .ok_or_else(|| "scrgb_f16_to_rgb8 kernel missing".to_string())?
+                    .func
+            }
             SourcePixelFormat::LinearRgbaF32 => unreachable!("rejected at entry"),
         };
         let rgb_buf = self
@@ -1303,14 +1307,7 @@ impl JpegExporter {
         // `src_dev_ptr` validity/alignment/extent; `rgb_buf` spans `>= w * h * 3` bytes and lives
         // past `stream.synchronize()`.
         unsafe {
-            launch_kernel_on_stream(
-                kernel_func,
-                (gx, gy, 1),
-                (16, 16, 1),
-                0,
-                stream,
-                &mut args,
-            )
+            launch_kernel_on_stream(kernel_func, (gx, gy, 1), (16, 16, 1), 0, stream, &mut args)
         }
         .map_err(|e| format!("RGB8 conversion launch failed: {e}"))?;
 
@@ -1498,9 +1495,7 @@ impl VideoRecorder {
                 0u32,
             ),
             (VideoProfile::SdrH264, SourcePixelFormat::LinearRgbaF32) => {
-                return Err(
-                    "SDR H.264 recording requires Rgba8, Bgra8, or ScrgbF16".to_string(),
-                );
+                return Err("SDR H.264 recording requires Rgba8, Bgra8, or ScrgbF16".to_string());
             }
             (VideoProfile::Hdr10Pq, SourcePixelFormat::Rgba8 | SourcePixelFormat::Bgra8) => {
                 return Err(
@@ -1874,9 +1869,8 @@ mod tests {
     fn load_ptx_cached_evicts_and_recompiles_a_rejected_cache_entry() {
         let src = "extern \"C\" __global__ void nv_demo_evict_probe() {}";
         let unit = "nv_demo_evict_probe.cu";
-        let entry =
-            ptx_cache_entry(src, unit, "compute_75", &[], &[], nvrtc::MathMode::Fast)
-                .expect("cache entry");
+        let entry = ptx_cache_entry(src, unit, "compute_75", &[], &[], nvrtc::MathMode::Fast)
+            .expect("cache entry");
         std::fs::create_dir_all(&entry.dir).expect("cache dir");
         std::fs::write(&entry.path, b"corrupt").expect("seed a corrupt cache entry");
 
@@ -1899,17 +1893,32 @@ mod tests {
         let root = std::env::temp_dir().join(format!("nv_demo_digest_{}", std::process::id()));
         let inner = root.join("internal");
         std::fs::create_dir_all(&inner).expect("create digest test tree");
-        std::fs::write(root.join("optix.h"), b"#define OPTIX_VERSION 90000
-").expect("write");
-        std::fs::write(inner.join("types.h"), b"typedef int T;
-").expect("write");
+        std::fs::write(
+            root.join("optix.h"),
+            b"#define OPTIX_VERSION 90000
+",
+        )
+        .expect("write");
+        std::fs::write(
+            inner.join("types.h"),
+            b"typedef int T;
+",
+        )
+        .expect("write");
         let before = dir_content_digest(&root).expect("digest");
         assert_eq!(before, dir_content_digest(&root).expect("digest again"));
 
-        std::fs::write(root.join("optix.h"), b"#define OPTIX_VERSION 90100
-").expect("write");
+        std::fs::write(
+            root.join("optix.h"),
+            b"#define OPTIX_VERSION 90100
+",
+        )
+        .expect("write");
         let after = dir_content_digest(&root).expect("digest after in-place update");
-        assert_ne!(before, after, "an in-place header update must change the digest");
+        assert_ne!(
+            before, after,
+            "an in-place header update must change the digest"
+        );
 
         assert!(dir_content_digest(&root.join("missing")).is_err());
         std::fs::remove_dir_all(&root).expect("remove digest test tree");
@@ -1969,7 +1978,10 @@ mod tests {
             nvrtc::MathMode::Fast,
         )
         .expect("ptx_cache_entry 2");
-        assert_eq!(e1.path, e2.path, "final cache path must remain deterministic");
+        assert_eq!(
+            e1.path, e2.path,
+            "final cache path must remain deterministic"
+        );
         assert_ne!(
             e1.tmp_path, e2.tmp_path,
             "concurrent calls must use distinct temp files to avoid multi-thread rename races"

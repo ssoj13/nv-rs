@@ -278,10 +278,7 @@ impl InteropContext {
 
     /// Returns the human-readable reason recorded when the `wgpu::Device` was lost, if any.
     pub fn device_lost_message(&self) -> Option<String> {
-        self.device_lost_msg
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.device_lost_msg.lock().ok().and_then(|g| g.clone())
     }
 
     /// Bounded, panic-free wait for a `wgpu` queue submission (`None` waits for the latest one).

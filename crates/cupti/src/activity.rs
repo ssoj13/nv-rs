@@ -718,8 +718,14 @@ mod tests {
             live: 0,
             enabled: Vec::new(),
         };
-        assert!(refs.acquire(ActivityKind::Memcpy), "first enable reaches CUPTI");
-        assert!(!refs.acquire(ActivityKind::Memcpy), "second enable is shared");
+        assert!(
+            refs.acquire(ActivityKind::Memcpy),
+            "first enable reaches CUPTI"
+        );
+        assert!(
+            !refs.acquire(ActivityKind::Memcpy),
+            "second enable is shared"
+        );
         assert!(refs.acquire(ActivityKind::Kernel));
         assert!(
             !refs.release(ActivityKind::Memcpy),

@@ -150,7 +150,11 @@ mod tests {
         assert_eq!(yuv420_frame_bytes(1920, 1080), Some(1920 * 1080 * 3 / 2));
         assert_eq!(yuv420_rows(5), Some(5 + 3));
         assert_eq!(yuv420_frame_bytes(4, 5), Some(4 * 8));
-        assert_eq!(yuv420_frame_bytes(2 * 4, 5), Some(2 * 4 * 8), "16-bit samples");
+        assert_eq!(
+            yuv420_frame_bytes(2 * 4, 5),
+            Some(2 * 4 * 8),
+            "16-bit samples"
+        );
         assert_eq!(yuv420_frame_bytes(usize::MAX, 2), None, "overflow");
         assert_eq!(yuv420_rows(0), Some(0));
     }

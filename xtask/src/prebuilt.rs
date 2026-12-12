@@ -368,8 +368,10 @@ fn stage_set(files: &[PathBuf], dst_dir: &Path) -> Result<Vec<String>, String> {
     }
 
     // Phase 3: remove artifacts of an older recipe that the new set no longer produces.
-    let keep: BTreeSet<&std::ffi::OsStr> =
-        targets.iter().filter_map(|(_, dst)| dst.file_name()).collect();
+    let keep: BTreeSet<&std::ffi::OsStr> = targets
+        .iter()
+        .filter_map(|(_, dst)| dst.file_name())
+        .collect();
     let mut removed = Vec::new();
     for old in collect_binding_files(dst_dir)? {
         let Some(name) = old.file_name() else {
@@ -378,8 +380,7 @@ fn stage_set(files: &[PathBuf], dst_dir: &Path) -> Result<Vec<String>, String> {
         if keep.contains(name) {
             continue;
         }
-        std::fs::remove_file(&old)
-            .map_err(|e| format!("removing stale {}: {e}", old.display()))?;
+        std::fs::remove_file(&old).map_err(|e| format!("removing stale {}: {e}", old.display()))?;
         removed.push(name.to_string_lossy().into_owned());
     }
     Ok(removed)
@@ -413,7 +414,8 @@ fn scan_build_dir(
         }
         // A build that fell back to the committed prebuilt bindings holds copies (with copy-time
         // mtimes), not a generation, so there is nothing to stage from it.
-        if let ManifestState::Valid(manifest) = load_manifest(&out_dir, crate_lib_name(&crate_name))?
+        if let ManifestState::Valid(manifest) =
+            load_manifest(&out_dir, crate_lib_name(&crate_name))?
             && manifest.origin == nv_bindgen::Origin::Prebuilt
         {
             continue;
@@ -715,7 +717,10 @@ mod tests {
         let target = root.join("target");
         for d in [
             target.join("debug").join("build"),
-            target.join("aarch64-unknown-linux-gnu").join("release").join("build"),
+            target
+                .join("aarch64-unknown-linux-gnu")
+                .join("release")
+                .join("build"),
             target.join("doc"),
         ] {
             std::fs::create_dir_all(d).expect("dir");
@@ -723,7 +728,10 @@ mod tests {
         assert_eq!(
             build_dirs(&target),
             [
-                target.join("aarch64-unknown-linux-gnu").join("release").join("build"),
+                target
+                    .join("aarch64-unknown-linux-gnu")
+                    .join("release")
+                    .join("build"),
                 target.join("debug").join("build"),
             ]
         );
@@ -794,9 +802,17 @@ mod tests {
             "// aarch64 foreign shims",
         )
         .expect("write");
-        std::fs::write(foreign_out.join("nvml_inventory.json"), inventory_json("nvml"))
-            .expect("write");
-        write_manifest(&foreign_out, "nvml", nv_bindgen::Origin::Generated, &NVML_FILES);
+        std::fs::write(
+            foreign_out.join("nvml_inventory.json"),
+            inventory_json("nvml"),
+        )
+        .expect("write");
+        write_manifest(
+            &foreign_out,
+            "nvml",
+            nv_bindgen::Origin::Generated,
+            &NVML_FILES,
+        );
 
         // Ensure host build files have newer timestamps
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -814,7 +830,12 @@ mod tests {
         std::fs::write(host_out.join("nvml_shims.rs"), "// host shims newer").expect("write");
         std::fs::write(host_out.join("nvml_inventory.json"), inventory_json("nvml"))
             .expect("write");
-        write_manifest(&host_out, "nvml", nv_bindgen::Origin::Generated, &NVML_FILES);
+        write_manifest(
+            &host_out,
+            "nvml",
+            nv_bindgen::Origin::Generated,
+            &NVML_FILES,
+        );
 
         let staged_root = root.join("staged");
         let msg = stage_dir_internal(
@@ -899,8 +920,7 @@ mod tests {
         .expect("write");
         std::fs::write(out_dir.join("nvml_api.rs"), "// api").expect("write");
         std::fs::write(out_dir.join("nvml_shims.rs"), "// shims").expect("write");
-        std::fs::write(out_dir.join("nvml_inventory.json"), inventory_json("nvml"))
-            .expect("write");
+        std::fs::write(out_dir.join("nvml_inventory.json"), inventory_json("nvml")).expect("write");
         write_manifest(&out_dir, "nvml", nv_bindgen::Origin::Generated, &NVML_FILES);
 
         let staged_root = root.join("staged");

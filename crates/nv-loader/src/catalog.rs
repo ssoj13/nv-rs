@@ -115,12 +115,7 @@ pub const NVCUDA: CatalogEntry = entry(
     &["libcuda.so.1", "libcuda.so"],
 );
 /// NVML (`nvml-sys`).
-pub const NVML: CatalogEntry = entry(
-    "nvml",
-    Group::Driver,
-    &["nvml.dll"],
-    &["libnvidia-ml.so.1"],
-);
+pub const NVML: CatalogEntry = entry("nvml", Group::Driver, &["nvml.dll"], &["libnvidia-ml.so.1"]);
 /// NVDEC / CUVID (`nvcuvid-sys`).
 pub const NVCUVID: CatalogEntry = entry(
     "nvcuvid",
@@ -203,7 +198,10 @@ pub const CUSOLVER: CatalogEntry = entry(
     &["cusolver64_*"],
     &["libcusolver.so.12", "libcusolver.so"],
 )
-.with_companions(&[required("nvJitLink_*.dll")], &[required("libnvJitLink.so.*")]);
+.with_companions(
+    &[required("nvJitLink_*.dll")],
+    &[required("libnvJitLink.so.*")],
+);
 /// cuSOLVERMg (`cusolvermg-sys`).
 pub const CUSOLVERMG: CatalogEntry = entry(
     "cusolvermg",
@@ -218,7 +216,10 @@ pub const CUSPARSE: CatalogEntry = entry(
     &["cusparse64_*"],
     &["libcusparse.so.12", "libcusparse.so"],
 )
-.with_companions(&[required("nvJitLink_*.dll")], &[required("libnvJitLink.so.*")]);
+.with_companions(
+    &[required("nvJitLink_*.dll")],
+    &[required("libnvJitLink.so.*")],
+);
 /// nvJPEG (`nvjpeg-sys`).
 pub const NVJPEG: CatalogEntry = entry(
     "nvjpeg",
@@ -415,7 +416,11 @@ mod tests {
     fn companions_match_siblings_and_never_the_main_file() {
         use crate::glob_match;
         let cudnn = CUDNN.companions_windows;
-        assert!(cudnn.iter().any(|c| c.required && glob_match(c.pattern, "cudnn_graph64_9.dll")));
+        assert!(
+            cudnn
+                .iter()
+                .any(|c| c.required && glob_match(c.pattern, "cudnn_graph64_9.dll"))
+        );
         assert!(
             cudnn
                 .iter()
@@ -428,15 +433,30 @@ mod tests {
                 .iter()
                 .any(|c| !c.required && c.pattern == "zlibwapi.dll")
         );
-        assert!(NVRTC.companions_windows.iter().any(|c| glob_match(c.pattern, "nvrtc-builtins64_130.dll")));
-        assert!(!NVRTC.companions_windows.iter().any(|c| glob_match(c.pattern, "nvrtc64_130_0.dll")));
+        assert!(
+            NVRTC
+                .companions_windows
+                .iter()
+                .any(|c| glob_match(c.pattern, "nvrtc-builtins64_130.dll"))
+        );
+        assert!(
+            !NVRTC
+                .companions_windows
+                .iter()
+                .any(|c| glob_match(c.pattern, "nvrtc64_130_0.dll"))
+        );
         // Every companion of every entry is a non-empty pattern that does not match the entry's own
         // Windows name (a library is not its own companion).
         for e in ALL {
             for c in e.companions_windows.iter().chain(e.companions_linux) {
                 assert!(!c.pattern.is_empty(), "{}", e.name);
                 for own in e.spec.windows.iter().chain(e.spec.linux) {
-                    assert!(!glob_match(c.pattern, own), "{}: {} matches {own}", e.name, c.pattern);
+                    assert!(
+                        !glob_match(c.pattern, own),
+                        "{}: {} matches {own}",
+                        e.name,
+                        c.pattern
+                    );
                 }
             }
         }

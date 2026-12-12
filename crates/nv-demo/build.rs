@@ -162,15 +162,15 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     stage_dlss_runtime(&out_dir);
     let Some(nvcc) = find_nvcc() else {
-        println!("cargo:warning=nvcc not found; nv-demo shaders will be compiled at runtime by NVRTC");
+        println!(
+            "cargo:warning=nvcc not found; nv-demo shaders will be compiled at runtime by NVRTC"
+        );
         return;
     };
     let optix_inc = match nv_loader::optix_sdk::include_dir() {
         Ok(inc) => inc,
         Err(err) => {
-            println!(
-                "cargo:warning={err}; nv-demo shaders will be compiled at runtime by NVRTC"
-            );
+            println!("cargo:warning={err}; nv-demo shaders will be compiled at runtime by NVRTC");
             return;
         }
     };
@@ -192,13 +192,7 @@ fn main() {
         println!("cargo:warning={err}");
         return;
     }
-    if let Err(err) = compile_ptx(
-        &nvcc,
-        Path::new("shaders/tonemap.cu"),
-        &tm_out,
-        &[],
-        false,
-    ) {
+    if let Err(err) = compile_ptx(&nvcc, Path::new("shaders/tonemap.cu"), &tm_out, &[], false) {
         println!("cargo:warning={err}");
         return;
     }

@@ -20,13 +20,11 @@ const SPEC: LibSpec = LibSpec {
     shape: Shape::Exports {
         api_type: "CufileApi",
         loader_fn: "cufile_api",
-        returns: &[
-            ReturnPolicy {
-                types: &["CUfileError_t"],
-                not_loaded: "CUfileError_t { err: CUfileOpError_CU_FILE_DRIVER_NOT_INITIALIZED, cu_err: cuda_bindings::cudaError_enum_CUDA_SUCCESS }",
-                missing_symbol: "CUfileError_t { err: CUfileOpError_CU_FILE_PLATFORM_NOT_SUPPORTED, cu_err: cuda_bindings::cudaError_enum_CUDA_SUCCESS }",
-            },
-        ],
+        returns: &[ReturnPolicy {
+            types: &["CUfileError_t"],
+            not_loaded: "CUfileError_t { err: CUfileOpError_CU_FILE_DRIVER_NOT_INITIALIZED, cu_err: cuda_bindings::cudaError_enum_CUDA_SUCCESS }",
+            missing_symbol: "CUfileError_t { err: CUfileOpError_CU_FILE_PLATFORM_NOT_SUPPORTED, cu_err: cuda_bindings::cudaError_enum_CUDA_SUCCESS }",
+        }],
     },
 };
 

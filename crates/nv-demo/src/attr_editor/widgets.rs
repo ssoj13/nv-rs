@@ -117,12 +117,9 @@ pub(super) fn render_attr_row(
                 let fine = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                 let mult = if fine { 0.1 } else { 1.0 };
                 match (spec.kind, cur_val) {
-                    (
-                        AttrKind::Float {
-                            min, max, step, ..
-                        },
-                        AttrValue::Float(v),
-                    ) if dx.abs() > 0.0 => {
+                    (AttrKind::Float { min, max, step, .. }, AttrValue::Float(v))
+                        if dx.abs() > 0.0 =>
+                    {
                         let next = (v + dx * step * mult).clamp(min, max);
                         if set_attr(base, spec.key, AttrValue::Float(next)) {
                             changed = true;
@@ -131,8 +128,8 @@ pub(super) fn render_attr_row(
                     (AttrKind::Uint { min, max, .. }, AttrValue::Uint(v)) if dx.abs() >= 1.5 => {
                         let delta = (dx * 0.25 * mult).round() as i64;
                         if delta != 0 {
-                            let next = (i64::from(v) + delta).clamp(i64::from(min), i64::from(max))
-                                as u32;
+                            let next =
+                                (i64::from(v) + delta).clamp(i64::from(min), i64::from(max)) as u32;
                             if set_attr(base, spec.key, AttrValue::Uint(next)) {
                                 changed = true;
                             }
@@ -165,7 +162,11 @@ pub(super) fn render_attr_row(
                             .weak(),
                     );
                 } else if matches!(spec.kind, AttrKind::Float { .. } | AttrKind::Uint { .. }) {
-                    ui.label(RichText::new("Drag label: scrub (Ctrl = 0.1x)").small().weak());
+                    ui.label(
+                        RichText::new("Drag label: scrub (Ctrl = 0.1x)")
+                            .small()
+                            .weak(),
+                    );
                 }
             });
 
@@ -192,18 +193,19 @@ pub(super) fn render_attr_row(
 
             // 4. Per-attribute sinusoidal animation toggle (`WAVE_SINE`), aligned to right edge.
             if let Some(anim_key) = spec.anim_key {
-                let mut btn = egui::Button::new(
-                    RichText::new(ic::WAVE_SINE).size(FONT_MONO).color(if armed {
-                        if ui.visuals().dark_mode {
-                            Color32::from_rgb(145, 220, 255)
+                let mut btn =
+                    egui::Button::new(RichText::new(ic::WAVE_SINE).size(FONT_MONO).color(
+                        if armed {
+                            if ui.visuals().dark_mode {
+                                Color32::from_rgb(145, 220, 255)
+                            } else {
+                                ui.visuals().strong_text_color()
+                            }
                         } else {
-                            ui.visuals().strong_text_color()
-                        }
-                    } else {
-                        ui.visuals().weak_text_color()
-                    }),
-                )
-                .min_size(egui::vec2(ANIM_BTN_W, ROW_H + 2.0));
+                            ui.visuals().weak_text_color()
+                        },
+                    ))
+                    .min_size(egui::vec2(ANIM_BTN_W, ROW_H + 2.0));
                 if armed {
                     btn = btn
                         .fill(active_accent_tint(ui))
@@ -397,7 +399,12 @@ fn render_value_control(ui: &mut Ui, ctx: &ValueCellCtx<'_>, base: &mut DemoSett
 
 fn format_val(val: AttrValue, kind: AttrKind) -> String {
     match (val, kind) {
-        (AttrValue::Float(v), AttrKind::Float { decimals, suffix, .. }) => {
+        (
+            AttrValue::Float(v),
+            AttrKind::Float {
+                decimals, suffix, ..
+            },
+        ) => {
             format!("{v:.decimals$}{suffix}")
         }
         (AttrValue::Uint(v), AttrKind::Uint { suffix, .. }) => format!("{v}{suffix}"),
@@ -405,7 +412,12 @@ fn format_val(val: AttrValue, kind: AttrKind) -> String {
         (AttrValue::Enum(i), AttrKind::Enum { labels }) => {
             labels.get(i as usize).copied().unwrap_or("?").to_owned()
         }
-        (AttrValue::Vec3(v), AttrKind::Vec3 { decimals, suffix, .. }) => format!(
+        (
+            AttrValue::Vec3(v),
+            AttrKind::Vec3 {
+                decimals, suffix, ..
+            },
+        ) => format!(
             "[{:.decimals$}, {:.decimals$}, {:.decimals$}]{suffix}",
             v[0], v[1], v[2]
         ),

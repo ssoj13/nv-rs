@@ -35,14 +35,14 @@ pub use batched::{
     decompress_batched_async, query_decompress_sizes_async,
 };
 pub use bitcomp::{BitcompAlgo, BitcompDataType, BitcompPlan};
+/// The shared nv-rs device workspace (`cuda_core_ext::Scratch`); its errors convert into
+/// [`Error`].
+pub use cuda_core_ext::Scratch;
 pub use format::{
     Alignments, BitcompMode, BitcompOpts, BitshuffleMode, CascadedMode, CascadedOpts, DataType,
     DecompressBackend, Format, FormatKind, GdeflateOpts, Lz4Opts, SnappyOpts, ZstdOpts,
 };
 pub use manager::{CompressedBuffer, CompressedLayout, CompressionManager};
-/// The shared nv-rs device workspace (`cuda_core_ext::Scratch`); its errors convert into
-/// [`Error`].
-pub use cuda_core_ext::Scratch;
 pub use scratch::BatchStaging;
 
 /// Crate-wide result type.

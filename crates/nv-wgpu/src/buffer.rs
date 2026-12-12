@@ -143,7 +143,11 @@ impl Drop for SharedBuffer {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        wait_for_submission(&self.device, last, "SharedBuffer::drop (wait for last ownership barrier)");
+        wait_for_submission(
+            &self.device,
+            last,
+            "SharedBuffer::drop (wait for last ownership barrier)",
+        );
     }
 }
 

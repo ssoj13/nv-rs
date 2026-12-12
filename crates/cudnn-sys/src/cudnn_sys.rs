@@ -100,8 +100,8 @@ fn preload_siblings(main_path: &Path) -> Result<Vec<libloading::Library>, String
     let mut libs = Vec::with_capacity(names.len() + 1);
     for name in names {
         let sibling = dir.join(&name);
-        let lib = nv_loader::open_library(&sibling)
-            .map_err(|e| format!("failed to preload {e}"))?;
+        let lib =
+            nv_loader::open_library(&sibling).map_err(|e| format!("failed to preload {e}"))?;
         libs.push(lib);
     }
     // Optional: older cuDNN builds import zlib from here; newer ones do not ship it.
@@ -220,7 +220,9 @@ fn module_file_name(module: isize) -> Result<std::path::PathBuf, std::io::Error>
         }
         // Truncated: the result filled the whole buffer.
         if buf.len() >= MAX_LEN {
-            return Err(std::io::Error::other("module path longer than 32768 characters"));
+            return Err(std::io::Error::other(
+                "module path longer than 32768 characters",
+            ));
         }
         buf.resize((buf.len() * 2).min(MAX_LEN), 0);
     }
@@ -252,8 +254,8 @@ fn runtime_version(lib: &api::CudnnApi) -> Result<(), Rejection> {
     if status != cudnnStatus_t_CUDNN_STATUS_SUCCESS {
         return Err(format!("cudnnGetProperty(MAJOR_VERSION) returned {status}").into());
     }
-    let found =
-        u32::try_from(major).map_err(|_| format!("cudnnGetProperty reported major version {major}"))?;
+    let found = u32::try_from(major)
+        .map_err(|_| format!("cudnnGetProperty reported major version {major}"))?;
     nv_loader::check_version(CUDNN_MAJOR, found)
 }
 

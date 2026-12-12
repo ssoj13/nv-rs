@@ -1017,10 +1017,7 @@ mod tests {
             fft_type: FftType::C2C,
             batch: 4,
         };
-        assert!(matches!(
-            overlapping.min_io_elems(),
-            Err(Error::Invalid(_))
-        ));
+        assert!(matches!(overlapping.min_io_elems(), Err(Error::Invalid(_))));
 
         // Disjoint blocks: odist equals one transform's output span.
         let blocks = ManyDesc {

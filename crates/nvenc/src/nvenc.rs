@@ -455,8 +455,7 @@ impl EncodeConfig {
         vui.videoSignalTypePresentFlag = 1;
         vui.videoFullRangeFlag = 0;
         vui.colourDescriptionPresentFlag = 1;
-        vui.colourPrimaries =
-            sys::_NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vui.colourPrimaries = sys::_NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT709;
         vui.transferCharacteristics =
             sys::_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
         vui.colourMatrix = sys::_NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT709;
@@ -481,8 +480,7 @@ impl EncodeConfig {
         vui.videoSignalTypePresentFlag = 1;
         vui.videoFullRangeFlag = 0;
         vui.colourDescriptionPresentFlag = 1;
-        vui.colourPrimaries =
-            sys::_NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+        vui.colourPrimaries = sys::_NV_ENC_VUI_COLOR_PRIMARIES_NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
         vui.transferCharacteristics =
             sys::_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
         vui.colourMatrix = sys::_NV_ENC_VUI_MATRIX_COEFFS_NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
@@ -811,10 +809,7 @@ impl EncodeSession {
         let status = unsafe { set_streams(self.raw, in_cell.cast(), in_cell.add(1).cast()) };
         check("nvEncSetIOCudaStreams", status, Some(self.raw), self.list)?;
         // Replacing drops the previous streams only after NVENC accepted the new ones.
-        *self
-            .io_streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(streams);
+        *self.io_streams.lock().unwrap_or_else(|e| e.into_inner()) = Some(streams);
         Ok(())
     }
 
@@ -1569,25 +1564,46 @@ mod tests {
 
         let mut hevc = fresh(Codec::Hevc);
         hevc.set_h264_bt709_vui();
-        assert_eq!(hevc.raw.profileGUID.Data1, 0, "HEVC config must not be written");
-        assert!(matches!(hevc.check_codec(Codec::Hevc), Err(Error::Invalid(_))));
+        assert_eq!(
+            hevc.raw.profileGUID.Data1, 0,
+            "HEVC config must not be written"
+        );
+        assert!(matches!(
+            hevc.check_codec(Codec::Hevc),
+            Err(Error::Invalid(_))
+        ));
 
         let mut hevc = fresh(Codec::Hevc);
         hevc.set_hevc_10bit_pq();
         assert_eq!(hevc.raw.profileGUID.Data1, guid::HEVC_MAIN10.Data1);
         assert!(hevc.check_codec(Codec::Hevc).is_ok());
-        assert!(matches!(hevc.check_codec(Codec::H264), Err(Error::Invalid(_))));
+        assert!(matches!(
+            hevc.check_codec(Codec::H264),
+            Err(Error::Invalid(_))
+        ));
 
         let mut h264 = fresh(Codec::H264);
         h264.set_hevc_10bit_pq();
-        assert!(matches!(h264.check_codec(Codec::H264), Err(Error::Invalid(_))));
+        assert!(matches!(
+            h264.check_codec(Codec::H264),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
     fn pic_flags_keep_header_bit_values() {
-        assert_eq!(pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEINTRA), 0x1);
-        assert_eq!(pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR), 0x2);
-        assert_eq!(pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_OUTPUT_SPSPPS), 0x4);
+        assert_eq!(
+            pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEINTRA),
+            0x1
+        );
+        assert_eq!(
+            pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_FORCEIDR),
+            0x2
+        );
+        assert_eq!(
+            pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_OUTPUT_SPSPPS),
+            0x4
+        );
         assert_eq!(pic_flag(sys::_NV_ENC_PIC_FLAGS_NV_ENC_PIC_FLAG_EOS), 0x8);
     }
 
@@ -1612,7 +1628,10 @@ mod tests {
         // An odd height keeps its last chroma row: 4-wide, 5 luma + 3 chroma rows.
         assert_eq!(BufferFormat::Nv12.tight_frame_bytes(4, 5), Some(4 * 8));
         assert_eq!(BufferFormat::Nv12.locked_rows(5), Some(8));
-        assert_eq!(BufferFormat::Yuv420_10Bit.tight_frame_bytes(4, 5), Some(8 * 8));
+        assert_eq!(
+            BufferFormat::Yuv420_10Bit.tight_frame_bytes(4, 5),
+            Some(8 * 8)
+        );
         assert_eq!(BufferFormat::Abgr.tight_pitch(64), Some(256));
         assert_eq!(BufferFormat::Abgr.tight_pitch(u32::MAX), None);
     }

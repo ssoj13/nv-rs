@@ -193,10 +193,9 @@ impl Mp4Muxer {
         height: u32,
         profile: VideoProfile,
     ) -> Result<Self, String> {
-        let w = u16::try_from(width)
-            .map_err(|_| format!("MP4 width {width} exceeds u16::MAX"))?;
-        let h = u16::try_from(height)
-            .map_err(|_| format!("MP4 height {height} exceeds u16::MAX"))?;
+        let w = u16::try_from(width).map_err(|_| format!("MP4 width {width} exceeds u16::MAX"))?;
+        let h =
+            u16::try_from(height).map_err(|_| format!("MP4 height {height} exceeds u16::MAX"))?;
         if w == 0 || h == 0 {
             return Err("MP4 dimensions must be non-zero".to_string());
         }
@@ -266,11 +265,7 @@ impl Mp4Muxer {
     /// An access unit without a slice NAL (empty, or parameter sets / AUD only) adds no sample;
     /// its duration is carried into the next sample (or the last one on finish) so the container
     /// duration still matches the recorded time.
-    pub fn write_annexb_frame(
-        &mut self,
-        annexb: &[u8],
-        duration_ticks: u32,
-    ) -> Result<(), String> {
+    pub fn write_annexb_frame(&mut self, annexb: &[u8], duration_ticks: u32) -> Result<(), String> {
         let duration = duration_ticks.max(1);
         let mut is_sync = false;
         self.sample_buf.clear();
@@ -324,7 +319,7 @@ impl Mp4Muxer {
                             }
                             continue;
                         }
-                        35 => continue, // AUD
+                        35 => continue,            // AUD
                         19..=21 => is_sync = true, // IDR_W_RADL / IDR_N_LP / CRA_NUT
                         _ => {}
                     }
@@ -800,7 +795,11 @@ fn parse_avc_chroma_depth(sps: &[u8]) -> Result<(u8, u8, u8), String> {
     let luma_m8 = br.ue().ok_or_else(truncated)?;
     let chroma_m8 = br.ue().ok_or_else(truncated)?;
     // The avcC fields are 2 / 3 / 3 bits wide.
-    match (u8::try_from(chroma), u8::try_from(luma_m8), u8::try_from(chroma_m8)) {
+    match (
+        u8::try_from(chroma),
+        u8::try_from(luma_m8),
+        u8::try_from(chroma_m8),
+    ) {
         (Ok(c), Ok(l), Ok(cd)) if c <= 3 && l <= 7 && cd <= 7 => Ok((c, l, cd)),
         _ => Err(format!(
             "H.264 SPS has invalid chroma_format_idc {chroma} or bit depths {luma_m8}/{chroma_m8}"
@@ -810,7 +809,10 @@ fn parse_avc_chroma_depth(sps: &[u8]) -> Result<(u8, u8, u8), String> {
 
 fn build_stsd_avc1(width: u16, height: u16, sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, String> {
     let &[_, profile_idc, profile_compat, level_idc, ..] = sps else {
-        return Err(format!("H.264 SPS of {} bytes is too short for avcC", sps.len()));
+        return Err(format!(
+            "H.264 SPS of {} bytes is too short for avcC",
+            sps.len()
+        ));
     };
     let sps_len = u16::try_from(sps.len())
         .map_err(|_| format!("H.264 SPS of {} bytes exceeds avcC u16 length", sps.len()))?;
@@ -944,8 +946,12 @@ fn build_stts(durations: &[u32]) -> Result<Vec<u8>, String> {
 }
 
 fn build_stss(sync_samples: &[u32]) -> Result<Vec<u8>, String> {
-    let entry_count = u32::try_from(sync_samples.len())
-        .map_err(|_| format!("MP4 stss entry count {} exceeds u32::MAX", sync_samples.len()))?;
+    let entry_count = u32::try_from(sync_samples.len()).map_err(|_| {
+        format!(
+            "MP4 stss entry count {} exceeds u32::MAX",
+            sync_samples.len()
+        )
+    })?;
     let mut body = Vec::with_capacity(4 + sync_samples.len() * 4);
     body.extend_from_slice(&entry_count.to_be_bytes());
     for &idx in sync_samples {
@@ -1042,9 +1048,15 @@ mod tests {
             } else {
                 (size32, pos + 8)
             };
-            assert!(size >= body - pos, "box {fourcc:?} size {size} smaller than header");
+            assert!(
+                size >= body - pos,
+                "box {fourcc:?} size {size} smaller than header"
+            );
             let box_end = pos + size;
-            assert!(box_end <= end, "box {fourcc:?} overruns its parent ({box_end} > {end})");
+            assert!(
+                box_end <= end,
+                "box {fourcc:?} overruns its parent ({box_end} > {end})"
+            );
             out.push(BoxRef {
                 fourcc,
                 body,
@@ -1093,7 +1105,11 @@ mod tests {
         let order: Vec<[u8; 4]> = top.iter().map(|b| b.fourcc).collect();
         assert_eq!(order, [*b"ftyp", *b"mdat", *b"moov"]);
         let mdat = top[1];
-        assert_eq!(be32(buf, mdat.body - 16), 1, "mdat must use the 64-bit largesize form");
+        assert_eq!(
+            be32(buf, mdat.body - 16),
+            1,
+            "mdat must use the 64-bit largesize form"
+        );
         let payload_len: usize = expected_samples.iter().map(|s| s.len()).sum();
         assert_eq!(mdat.end - mdat.body, payload_len, "patched mdat largesize");
 
@@ -1117,7 +1133,10 @@ mod tests {
             assert_eq!(&buf[off..off + size], *sample, "sample {i} bytes");
             expected_off += size;
         }
-        assert_eq!(expected_off, mdat.end, "last sample must end at the end of mdat");
+        assert_eq!(
+            expected_off, mdat.end,
+            "last sample must end at the end of mdat"
+        );
 
         let stts = child(buf, stbl, b"stts");
         let runs: Vec<(u32, u32)> = (0..be32(buf, stts.body + 4) as usize)
@@ -1181,7 +1200,10 @@ mod tests {
         let avcc_bytes = &bytes[avcc.body..avcc.end];
         assert_eq!(&avcc_bytes[..4], &[1, 0x64, 0x00, 0x2A]);
         // High profile trailer: chroma_format_idc = 1, 8-bit luma / chroma, no SPS extensions.
-        assert_eq!(&avcc_bytes[avcc_bytes.len() - 4..], &[0xFD, 0xF8, 0xF8, 0x00]);
+        assert_eq!(
+            &avcc_bytes[avcc_bytes.len() - 4..],
+            &[0xFD, 0xF8, 0xF8, 0x00]
+        );
     }
 
     #[test]
@@ -1246,7 +1268,11 @@ mod tests {
         let mut mux = Mp4Muxer::create(&path, 64, 64, VideoProfile::SdrH264).unwrap();
         mux.write_annexb_frame(&H264_IDR_AU, 1500).unwrap();
         let tmp = mux.partial.tmp.clone();
-        assert_eq!(tmp.parent(), path.parent(), "partial file must share the directory");
+        assert_eq!(
+            tmp.parent(),
+            path.parent(),
+            "partial file must share the directory"
+        );
         assert!(tmp.exists());
         assert!(!path.exists(), "final path must not exist while recording");
         drop(mux);
@@ -1284,7 +1310,11 @@ mod tests {
         std::fs::write(&path, b"stale").unwrap();
         let mut mux = Mp4Muxer::create(&path, 64, 64, VideoProfile::SdrH264).unwrap();
         mux.write_annexb_frame(&H264_IDR_AU, 1500).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"stale", "untouched until finish");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"stale",
+            "untouched until finish"
+        );
         assert_eq!(mux.finish().unwrap(), 1);
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -1348,7 +1378,11 @@ mod tests {
         for _ in 0..8 {
             mux.write_annexb_frame(&H264_P_AU, 1500).unwrap();
         }
-        assert_eq!(mux.sample_buf.as_ptr(), ptr, "sample buffer must not be reallocated");
+        assert_eq!(
+            mux.sample_buf.as_ptr(),
+            ptr,
+            "sample buffer must not be reallocated"
+        );
         assert_eq!(mux.sample_buf.capacity(), cap);
     }
 

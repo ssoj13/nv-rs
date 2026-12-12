@@ -43,8 +43,8 @@ use windows::Win32::{
 use crate::device::{InteropBackend, effective_api_version, verify_device_interop_support};
 use crate::error::{Error, Result};
 use crate::platform::{
-    ExternalSemaphoreKind, export_vk_semaphore, record_drop_failure, vk_external_semaphore_handle_type,
-    wait_submission_bounded,
+    ExternalSemaphoreKind, export_vk_semaphore, record_drop_failure,
+    vk_external_semaphore_handle_type, wait_submission_bounded,
 };
 
 #[cfg(windows)]

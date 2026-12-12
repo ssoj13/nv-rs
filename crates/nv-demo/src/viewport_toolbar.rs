@@ -109,7 +109,10 @@ fn toolbar_anchor(edge: ToolbarEdge, viewport: Rect, size: Vec2) -> (Pos2, Corne
     let r = TB_FRAME_RADIUS;
     let round = |nw, ne, sw, se| CornerRadius { nw, ne, sw, se };
     match edge {
-        ToolbarEdge::Top => (Pos2::new(viewport.left(), viewport.top()), round(0, 0, 0, r)),
+        ToolbarEdge::Top => (
+            Pos2::new(viewport.left(), viewport.top()),
+            round(0, 0, 0, r),
+        ),
         ToolbarEdge::Bottom => (
             Pos2::new(viewport.left(), viewport.bottom() - size.y),
             round(0, r, 0, 0),
@@ -119,7 +122,10 @@ fn toolbar_anchor(edge: ToolbarEdge, viewport: Rect, size: Vec2) -> (Pos2, Corne
             round(0, r, 0, r),
         ),
         ToolbarEdge::Right => (
-            Pos2::new(viewport.right() - size.x, viewport.center().y - 0.5 * size.y),
+            Pos2::new(
+                viewport.right() - size.x,
+                viewport.center().y - 0.5 * size.y,
+            ),
             round(r, 0, r, 0),
         ),
     }
@@ -129,7 +135,10 @@ fn tb_separator(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0, TB_BTN_H), Sense::hover());
     let x = rect.center().x;
     ui.painter().line_segment(
-        [Pos2::new(x, rect.top() + 3.0), Pos2::new(x, rect.bottom() - 3.0)],
+        [
+            Pos2::new(x, rect.top() + 3.0),
+            Pos2::new(x, rect.bottom() - 3.0),
+        ],
         Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
     );
 }
@@ -166,13 +175,7 @@ fn tb_pill_btn(
 
 /// Fixed-width stepper + ComboBox control modeled on `csg-studio::viewport_toolbar` so switching
 /// between short and long labels never jitters the toolbar horizontally.
-fn tb_stepper_combo(
-    ui: &mut Ui,
-    id_salt: &str,
-    items: &[&str],
-    idx: &mut u32,
-    tooltip: &str,
-) {
+fn tb_stepper_combo(ui: &mut Ui, id_salt: &str, items: &[&str], idx: &mut u32, tooltip: &str) {
     let len = items.len();
     if len == 0 {
         return;
@@ -214,7 +217,10 @@ fn tb_stepper_combo(
         .popup_style(combo_popup_style())
         .show_ui(ui, |ui| {
             for (i, &label) in items.iter().enumerate() {
-                if ui.selectable_value(&mut selected, i as u32, label).changed() {
+                if ui
+                    .selectable_value(&mut selected, i as u32, label)
+                    .changed()
+                {
                     *idx = selected;
                 }
             }
@@ -647,10 +653,7 @@ fn draw_anim_popover_contents(
     ui.separator();
 
     ui.checkbox(&mut animator.playing, "Master Play (Space)");
-    ui.checkbox(
-        &mut animator.enabled,
-        "Sinusoidal attribute animation",
-    );
+    ui.checkbox(&mut animator.enabled, "Sinusoidal attribute animation");
     ui.checkbox(&mut settings.auto_rotate, "Auto-rotate hero fractal");
     ui.add_enabled(
         settings.sat_on,
@@ -723,21 +726,18 @@ fn draw_anim_popover_contents(
                                 .color(Color32::from_rgb(130, 210, 255)),
                         );
                         ui.label(RichText::new(anim_label(key)).size(FONT_BASE));
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(ic::X).size(FONT_SMALL))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text("Stop animating this attribute")
-                                    .clicked()
-                                {
-                                    to_remove = Some(key.clone());
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(ic::X).size(FONT_SMALL))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Stop animating this attribute")
+                                .clicked()
+                            {
+                                to_remove = Some(key.clone());
+                            }
+                        });
                     });
                 }
             });

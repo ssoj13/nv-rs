@@ -23,6 +23,7 @@ pub mod gemm;
 pub mod handle;
 pub mod lt;
 
+pub use cuda_core_ext::Scratch;
 pub use error::{Error, Result, Status};
 pub use handle::{ComputeType, DataType, GemmAlgo, Handle, MathMode, Operation, PointerMode};
 pub use lt::{
@@ -31,7 +32,6 @@ pub use lt::{
     MatmulDescAttr, MatrixLayout, MatrixLayoutAttr, MatrixScaleMode, MatrixTransformDesc,
     MatrixTransformDescAttr, Order, Preference, PreferenceAttr, ReductionScheme, SearchMode,
 };
-pub use cuda_core_ext::Scratch;
 
 pub use cublas_sys as sys;
 pub use cublaslt_sys as lt_sys;
@@ -293,7 +293,9 @@ mod tests {
         // clear_workspace restores the default pool and releases the pin.
         handle.clear_workspace().expect("clear workspace");
         sgemm_2x2(&handle, &stream_b).expect("sgemm on other stream after clear");
-        handle.clear_workspace().expect("clear without workspace is a no-op");
+        handle
+            .clear_workspace()
+            .expect("clear without workspace is a no-op");
     }
 
     #[test]

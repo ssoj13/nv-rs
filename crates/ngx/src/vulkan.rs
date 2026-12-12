@@ -723,12 +723,10 @@ impl NgxVulkan {
         {
             let params = self.capability_parameters()?;
             let available = published(params.get_i32(available_key))?.is_some_and(|v| v != 0);
-            let needs_updated_driver =
-                published(params.get_i32(needs_driver_key))?.map(|v| v != 0);
+            let needs_updated_driver = published(params.get_i32(needs_driver_key))?.map(|v| v != 0);
             let min_major = published(params.get_u32(min_major_key))?;
             let min_minor = published(params.get_u32(min_minor_key))?;
-            let feature_init_result =
-                published(params.get_i32(init_result_key))?.map(ResultCode);
+            let feature_init_result = published(params.get_i32(init_result_key))?.map(ResultCode);
             Ok(DlssAvailability {
                 available,
                 needs_updated_driver,

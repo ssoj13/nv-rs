@@ -293,7 +293,10 @@ fn stage_with(
             // The library does not exist on this OS (`cufile`/`nccl` on Windows, `nvapi` on
             // Linux): nothing to stage, so it is optional here even when requested.
             if opts.libs.is_some() {
-                skipped.push((entry.name.to_string(), "not shipped on this platform".into()));
+                skipped.push((
+                    entry.name.to_string(),
+                    "not shipped on this platform".into(),
+                ));
             }
             continue;
         }
@@ -374,10 +377,7 @@ fn stage_with(
                 dst.display()
             );
         } else {
-            crate::atomic_io::copy(src, dst).map_err(|message| StageError::Io {
-                lib,
-                message,
-            })?;
+            crate::atomic_io::copy(src, dst).map_err(|message| StageError::Io { lib, message })?;
             let _ = writeln!(
                 log,
                 "copy  {:<12} {} -> {}",
@@ -544,8 +544,10 @@ mod tests {
             libs: Some(BTreeSet::from(["not_a_real_lib".into()])),
             ..real_opts
         };
-        let err = stage_with(&bad_opts, catalog::ALL, |_| CandidateOutcome::Missing("x".into()))
-            .expect_err("unknown library");
+        let err = stage_with(&bad_opts, catalog::ALL, |_| {
+            CandidateOutcome::Missing("x".into())
+        })
+        .expect_err("unknown library");
         assert!(matches!(err, StageError::UnknownLibs { .. }), "{err}");
 
         std::fs::remove_dir_all(&root).ok();
@@ -575,7 +577,8 @@ mod tests {
                 include_driver: false,
                 dry_run,
             };
-            let err = stage_with(&opts, catalog::ALL, find).expect_err("requested libs are missing");
+            let err =
+                stage_with(&opts, catalog::ALL, find).expect_err("requested libs are missing");
             let text = err.to_string();
             assert!(matches!(err, StageError::MissingLibs { .. }), "{text}");
             assert!(
@@ -594,8 +597,8 @@ mod tests {
             include_driver: false,
             dry_run: false,
         };
-        let msg = stage_with(&opts, catalog::ALL, find)
-            .expect("missing is a warning without --libs");
+        let msg =
+            stage_with(&opts, catalog::ALL, find).expect("missing is a warning without --libs");
         assert!(msg.contains("missing cufft: not installed"), "{msg}");
         assert!(out_dir.join(cublas_file()).is_file());
 
@@ -613,7 +616,10 @@ mod tests {
         let (dlss, dlssd) = if cfg!(windows) {
             ("nvngx_dlss.dll", "nvngx_dlssd.dll")
         } else {
-            ("libnvidia-ngx-dlss.so.310.4.0", "libnvidia-ngx-dlssd.so.310.4.0")
+            (
+                "libnvidia-ngx-dlss.so.310.4.0",
+                "libnvidia-ngx-dlssd.so.310.4.0",
+            )
         };
         for name in [dlss, dlssd] {
             std::fs::write(src_dir.join(name), name.as_bytes()).expect("write runtime");
@@ -693,7 +699,10 @@ mod tests {
         for name in &siblings {
             assert!(out_dir.join(name).is_file(), "{name} was not staged: {msg}");
         }
-        assert!(msg.contains(&format!("copied {},", siblings.len() + 1)), "{msg}");
+        assert!(
+            msg.contains(&format!("copied {},", siblings.len() + 1)),
+            "{msg}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -964,7 +964,10 @@ mod tests {
         assert_eq!(MAX_ATTRIBUTE_VALUES, 8);
         let mut opts = PipelineOptions::new("params", 24, 32).expect("options");
         opts.attribute_values = MAX_ATTRIBUTE_VALUES;
-        assert!(opts.to_sys().is_ok(), "32 payload and 8 attribute words fit");
+        assert!(
+            opts.to_sys().is_ok(),
+            "32 payload and 8 attribute words fit"
+        );
         opts.attribute_values = MAX_ATTRIBUTE_VALUES + 1;
         assert!(
             matches!(opts.to_sys(), Err(Error::Invalid(_))),

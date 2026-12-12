@@ -111,7 +111,11 @@ fn encode_h264(
                 flags,
             )
             .expect("encode_picture");
-        assert_eq!(outcome, EncodeOutcome::Ready, "IPP GOP must not buffer frames");
+        assert_eq!(
+            outcome,
+            EncodeOutcome::Ready,
+            "IPP GOP must not buffer frames"
+        );
         let pkt = output.lock().expect("lock bitstream");
         packets.push(pkt.data().to_vec());
         reference_frames.push(ref_nv12);

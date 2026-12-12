@@ -672,7 +672,11 @@ fn push_linux_dir(probe: &dyn Probe, out: &mut Vec<PathBuf>, dir: &Path, names: 
             .filter(|f| glob_match(pattern, f))
             .cloned()
             .collect();
-        found.sort_by(|a, b| name_version_key(b).cmp(&name_version_key(a)).then_with(|| b.cmp(a)));
+        found.sort_by(|a, b| {
+            name_version_key(b)
+                .cmp(&name_version_key(a))
+                .then_with(|| b.cmp(a))
+        });
         found
     };
     for &name in names {
@@ -936,7 +940,10 @@ pub fn open_first_with<T, E: Into<Rejection>>(
         searched,
     } = search_plan(probe, spec);
     let present: Vec<PathBuf> = if cfg!(windows) {
-        candidates.into_iter().filter(|p| probe.is_file(p)).collect()
+        candidates
+            .into_iter()
+            .filter(|p| probe.is_file(p))
+            .collect()
     } else {
         candidates
     };
@@ -1573,7 +1580,9 @@ mod linux_tests {
             PathBuf::from("/opt/cudnn/lib/libcudnn.so.9"),
         ];
         if cfg!(target_arch = "x86_64") {
-            expected.push(PathBuf::from("/opt/cudnn/lib/Linux_x86_64/rel/libcudnn.so.9"));
+            expected.push(PathBuf::from(
+                "/opt/cudnn/lib/Linux_x86_64/rel/libcudnn.so.9",
+            ));
         }
         expected.extend([
             PathBuf::from("/opt/hint/lib/libcudnn.so.9"),
@@ -1634,11 +1643,20 @@ mod linux_tests {
 
     #[test]
     fn glob_match_handles_stars_anywhere_and_ignores_case() {
-        assert!(glob_match("cudnn_*64_*.dll", "cudnn_engines_precompiled64_9.dll"));
+        assert!(glob_match(
+            "cudnn_*64_*.dll",
+            "cudnn_engines_precompiled64_9.dll"
+        ));
         assert!(glob_match("cudnn_*64_*.dll", "CUDNN_GRAPH64_9.DLL"));
         assert!(!glob_match("cudnn_*64_*.dll", "cudnn64_9.dll"));
-        assert!(glob_match("libnvidia-ngx-dlss.so.*", "libnvidia-ngx-dlss.so.310.1.0"));
-        assert!(!glob_match("libnvidia-ngx-dlss.so.*", "libnvidia-ngx-dlssd.so.310.1.0"));
+        assert!(glob_match(
+            "libnvidia-ngx-dlss.so.*",
+            "libnvidia-ngx-dlss.so.310.1.0"
+        ));
+        assert!(!glob_match(
+            "libnvidia-ngx-dlss.so.*",
+            "libnvidia-ngx-dlssd.so.310.1.0"
+        ));
         assert!(glob_match("a*b*c", "axxbyyc") && !glob_match("a*b*c", "axxbyy"));
         assert!(glob_match("*", "") && glob_match("exact.dll", "exact.dll"));
         assert!(!glob_match("exact.dll", "exact.dll.bak"));
@@ -1773,8 +1791,8 @@ mod linux_tests {
     fn a_newer_runtime_passes_the_version_gate() {
         let _gate = read_extra_dirs_gate();
         let (fake, spec) = versioned_spec();
-        let loaded = open_first_with(&fake, &spec, |_| check_version(13, 14).map(|()| 5))
-            .expect("13 <= 14");
+        let loaded =
+            open_first_with(&fake, &spec, |_| check_version(13, 14).map(|()| 5)).expect("13 <= 14");
         assert_eq!(loaded.value, 5);
     }
 
@@ -1815,7 +1833,12 @@ mod linux_tests {
             linux: &["libnv-rs-test-absent-library.so"],
         };
         // The real entry point marks the process; the constructor never opens anything.
-        assert!(open_first(&spec, |_| Err::<(), String>("not opened by this test".into())).is_err());
+        assert!(
+            open_first(&spec, |_| Err::<(), String>(
+                "not opened by this test".into()
+            ))
+            .is_err()
+        );
         assert_eq!(
             add_search_dir("/nv-rs/test/late-dir"),
             SearchDir::RegisteredAfterLoad
@@ -1963,9 +1986,15 @@ mod tests {
 
     #[test]
     fn dll_version_key_accepts_only_version_suffixes() {
-        assert_eq!(dll_version_key("cufft64_12.dll", "cufft64_"), Some(vec![12]));
+        assert_eq!(
+            dll_version_key("cufft64_12.dll", "cufft64_"),
+            Some(vec![12])
+        );
         assert_eq!(dll_version_key("cufft64_9.dll", "cufft64_"), Some(vec![9]));
-        assert_eq!(dll_version_key("CUFFT64_12.DLL", "cufft64_"), Some(vec![12]));
+        assert_eq!(
+            dll_version_key("CUFFT64_12.DLL", "cufft64_"),
+            Some(vec![12])
+        );
         assert_eq!(
             dll_version_key("nvrtc64_130_0.dll", "nvrtc64_"),
             Some(vec![130, 0])
@@ -1994,7 +2023,11 @@ mod tests {
         fake.env.insert("CUDA_PATH", r"C:\cuda");
         fake.dirs.insert(
             PathBuf::from(r"C:\cuda\bin\x64"),
-            vec!["nvrtc64_130_0.alt.dll", "nvrtc64_130_0.dll", "nvrtc64_120_0.dll"],
+            vec![
+                "nvrtc64_130_0.alt.dll",
+                "nvrtc64_130_0.dll",
+                "nvrtc64_120_0.dll",
+            ],
         );
         let got: Vec<PathBuf> = candidates_with(&fake, &spec)
             .into_iter()
@@ -2242,8 +2275,14 @@ mod tests {
         let LoadError::NotFound { tried, .. } = &err else {
             panic!("expected NotFound, got {err}");
         };
-        assert_eq!(tried.first(), Some(&PathBuf::from(r"C:\cudnn\bin\x64\cudnn64_*.dll")));
-        assert!(err.to_string().contains(r"C:\cudnn\bin\cudnn64_*.dll"), "{err}");
+        assert_eq!(
+            tried.first(),
+            Some(&PathBuf::from(r"C:\cudnn\bin\x64\cudnn64_*.dll"))
+        );
+        assert!(
+            err.to_string().contains(r"C:\cudnn\bin\cudnn64_*.dll"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2293,9 +2332,12 @@ mod tests {
         let mut fake = Fake::default();
         fake.env.insert("NGX_SDK_ROOT", r"C:\ngx");
         let got = candidates_with(&fake, &spec);
-        assert!(got.contains(&PathBuf::from(r"C:\ngx\lib\Windows_x86_64\rel\nvngx_dlss.dll")));
+        assert!(got.contains(&PathBuf::from(
+            r"C:\ngx\lib\Windows_x86_64\rel\nvngx_dlss.dll"
+        )));
         assert!(
-            !got.iter().any(|p| p.to_string_lossy().contains("Linux_x86_64")),
+            !got.iter()
+                .any(|p| p.to_string_lossy().contains("Linux_x86_64")),
             "{got:?}"
         );
     }

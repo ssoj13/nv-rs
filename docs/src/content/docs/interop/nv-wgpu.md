@@ -7,6 +7,8 @@ sidebar:
 
 `nv-wgpu` (`crates/nv-wgpu`) bridges `wgpu` 30 rendering and compute pipelines (Vulkan on Windows and Linux, Direct3D 12 on Windows) with `cuda-core` and `cuda-core-ext`, allowing GPU buffers and textures to live in device-local VRAM with zero host copies and GPU-side timeline synchronization.
 
+![Zero-Copy CUDA to wgpu Interop in VRAM](../../../../slides/nv-wgpu-interop.svg)
+
 ## `InteropContext` and Device Matching
 
 `InteropContext` pairs a `wgpu::Device`, `wgpu::Queue`, and matching `Arc<cuda_core::Context>`:

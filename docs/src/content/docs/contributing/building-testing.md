@@ -16,7 +16,7 @@ The host workspace toolchain is pinned in `rust-toolchain.toml`:
 - **Profile**: `minimal`
 - **Edition & Resolver** (`Cargo.toml`): Rust `2024`, resolver `"3"`, `Apache-2.0` license
 
-Device crates under `device/` (`exclude = ["spikes", "device", "python"]` in `Cargo.toml`) form a separate workspace requiring a nightly toolchain for `cuda-macros`, and `python/nv-py` is built via `maturin`.
+Device crates under `device/` (`exclude = ["spikes", "device", "python"]` in `Cargo.toml`) form a separate workspace pinned in `device/rust-toolchain.toml` (`1.99.1` with `rust-src`, `rustc-dev`, and `llvm-tools` for `cuda-oxide`), and `python/nv-py` is built via `maturin`.
 
 ## Building & Verification Commands
 
@@ -40,7 +40,7 @@ cargo +1.99.1 test --workspace --lib
 
 ### GPU & Cross-Platform Verification
 
-- **CI workflow** (`.github/workflows/ci.yml`): Runs on `ubuntu-latest` and `windows-latest` for every push to `main` and pull request, verifying `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, `cargo test` on SDK-free core crates (`nv-loader`, `nv-bindgen`, `nv-bindgen-fixture`, `xtask`), and Python stub synchronization (`python -m unittest python/nv-py/tests/test_stub_sync.py -v`).
+- **CI workflow** (`.github/workflows/ci.yml`): Runs five jobs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest)` (full workspace `clippy` + `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). Documentation deploys automatically via `.github/workflows/pages.yml`.
 - **GPU integration tests**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu`, `cargo xtask gpu-test`, or `cargo +1.99.1 test -- --ignored`.
 - **WSL2 / Linux verification**: When modifying Linux-targeted crates (`nccl`, `cufile`, `nv-loader`, `nv-bindgen`, `nv-wgpu`, `ngx`), run `fmt`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace --lib` inside WSL2 or native Linux in addition to Windows.
 

@@ -14,7 +14,7 @@ sidebar:
 - `name`, `headers`, `sdks: &[Sdk]` — library short name, `#include <...>` headers, and ordered SDK search locations (`Sdk::CudaToolkit`, `Sdk::Optix`, `Sdk::EnvRoot`, `Sdk::EnvRootSubdir`, `Sdk::Nv(vcv_rs::nvsdk::Kind)`, `Sdk::CudaToolkitSubdir`, `Sdk::CrateDir`).
 - `allow_fn`, `allow_type`, `allow_var` — regex allowlists passed to `bindgen`.
 - `reuse_cuda_types` — types defined by `cuda-bindings` (such as `CUstream`) that are blocklisted during generation and re-exported from `cuda-bindings` so every sys crate shares one type.
-- `positive_enums` — enums whose C underlying type differs between MSVC (`c_int`) and GCC (`c_uint`), pinned to `c_uint` across targets.
+- `positive_enums` — enums whose C underlying type differs between MSVC (`c_int`) and GCC (`c_uint`), pinned to `c_uint` across targets (applied in both `generate` and `core_types`, matching both `::std::os::raw` and `::core::ffi` typedef spellings).
 - `clang_args` and `opaque_types` — extra `libclang` flags (for example neutralising SAL annotations) and types emitted as opaque byte blobs with C size/alignment.
 - `shape: Shape` — determines how entry points are wrapped:
   - `Shape::Exports` — generates `<name>_types.rs`, `<name>_api.rs`, `<name>_shims.rs`, and `<name>_inventory.json`.
@@ -39,8 +39,8 @@ For `Exports`, `SplitExports`, and `QueryInterface`, `ReturnPolicy` defines the 
 
 `nv_bindgen::generate` supports building without local SDK headers or `libclang`:
 
-1. If `NV_RS_USE_PREBUILT=1` (or `true`), `generate` copies pre-generated bindings directly into `$OUT_DIR`.
-2. Otherwise, if SDK discovery fails with `Error::SdkNotFound` or `Error::MissingLinkDirectory` (for non-`StaticLink` crates), or if header lookup/`bindgen`/`libclang` fails or panics, `generate` falls back to prebuilt bindings if matching files exist for `TARGET` under `NV_RS_PREBUILT_DIR` or `<CARGO_MANIFEST_DIR>/prebuilt/<TARGET>/`.
+1. If `NV_RS_USE_PREBUILT=1` (or `true`), `generate` copies pre-generated bindings directly into `$OUT_DIR` for specs that depend on external SDKs. Specs whose `sdks` are strictly in-tree (`Sdk::CrateDir`, such as `nv-bindgen-fixture`) always generate from their committed headers so CI prebuilt runs never look for non-existent fixture prebuilts.
+2. Otherwise, `generate` falls back to prebuilt bindings **only** when an external SDK is absent (`Error::SdkNotFound` for non-`StaticLink` crates) or `libclang` cannot be loaded — matching files under `NV_RS_PREBUILT_DIR` or `<CARGO_MANIFEST_DIR>/prebuilt/<TARGET>/`. Once SDK headers and `libclang` are present, any `bindgen` error or panic fails the build instead of silently hiding drift.
 
 See [Prebuilt Bindings](/nv-rs/getting-started/prebuilt-bindings/) for staging and artifact details.
 

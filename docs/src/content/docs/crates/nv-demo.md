@@ -5,7 +5,9 @@ sidebar:
   order: 4
 ---
 
-`nv-demo` (`crates/nv-demo/`) is the self-contained, 100% open-source interactive RTX showcase for `nv-rs` with **zero private git dependencies**. It exercises `optix`, `nvrtc`, `cufft`, `nvjpeg`, `nvenc`, `nvml`, `cupti`, optional `ngx`, and `nv-wgpu` inside a compact `winit` + `wgpu` + `egui` desktop app with a built-in `glam` orbit/fly camera.
+`nv-demo` (`crates/nv-demo/`) is the self-contained, 100% open-source interactive RTX showcase for `nv-rs` with **zero private git dependencies**. It exercises `optix`, `nvrtc`, `cufft`, `nvjpeg`, `nvenc`, `nvml`, `cupti`, optional `ngx`, `nv-kit`, and `nv-wgpu` inside a compact `winit` + `wgpu` + `egui` desktop app with a built-in `glam` orbit/fly camera and atomic window geometry persistence (`src/window_state.rs`).
+
+![nv-demo Interactive OptiX 9 Showcase and Telemetry](../../../../slides/nv-demo-showcase.webp)
 
 > Looking for the analytical pure-CSG city renderer, crowd/traffic/ocean simulator, Flight Lab/Player, or 16-channel `.exv` studio? That stack lives in the unified companion repository **`csg-rs`** (`crates/csg-render-optix` headless library + `crates/csg-studio` app) so `nv-rs` stays lean and 100% open-source.
 
@@ -33,15 +35,15 @@ On Windows, `ngx` is enabled by default (`default = ["ngx"]`) and gracefully fal
 ## Denoising, DLSS SR / RR, Post-Processing & Export
 
 - **AI Denoising & Upscaling**: switch live between **Off**, **OptiX AI Denoiser**, **NGX DLSS Super Resolution (DLSS SR)**, and **NGX DLSS Ray Reconstruction (DLSS RR)** (when the `ngx` feature and DLSS runtime DLLs are available).
-- **`nvrtc` Shader Hot-Reload & `cufft` Diffraction Bloom**: recompile and reload `shaders/raytracer.cu` → PTX live via `nvrtc` without restarting, and apply stream-bound batched 2D `R2C`/`C2R` optical diffraction bloom (`src/fft_bloom.rs`).
+- **`nvrtc` Shader Hot-Reload & `cufft` Diffraction Bloom**: recompile and reload `shaders/raytracer.cu` → PTX live via `nvrtc` (with content-addressed PTX disk caching in `nv_kit::gpu_export`) without restarting, and apply stream-bound batched 2D `R2C`/`C2R` optical diffraction bloom via `nv_kit::fft_bloom` (`crates/nv-kit/src/fft_bloom.rs`).
 - **Zero-Copy `nv-wgpu` Presentation**: renders directly into CUDA-imported `wgpu` shared buffers with panic-free `InteropContext::wait_submission` and `DeviceLost` tracking.
-- **Hardware Export (`nvenc` / `nvjpeg` / PNG)**: record hardware-encoded MP4 clips via `nvenc` + `src/mp4_muxer.rs`, capture GPU-encoded JPEG stills via `nvjpeg` (`src/gpu_export.rs`), or save lossless PNGs.
+- **Hardware Export (`nvenc` / `nvjpeg` / PNG)**: record hardware-encoded MP4 clips via `nvenc` + `nv_kit::mp4_muxer`, capture GPU-encoded JPEG stills via `nvjpeg` (`nv_kit::gpu_export`), or save lossless PNGs atomically.
 
 ---
 
 ## Telemetry & Camera Controls
 
-- **Non-Stalling 3-Slot `GpuPassProfiler` (`src/profiler.rs`)**: uses `cuEventQuery` to report **RT Cores (OptiX)**, **Tensor Cores (Denoiser / DLSS)**, and **CUDA Compute (cuFFT / Tonemap)** timings inside fixed-capacity `RingBuffer`s, alongside live `nvml` thermals/clocks/VRAM/power, `cupti` activity probing, and optional `NVTX3` markers (`nvtx_shim.c`).
+- **Non-Stalling 3-Slot `GpuPassProfiler` (`nv_kit::profiler`)**: uses `cuEventQuery` to report **RT Cores (OptiX)**, **Tensor Cores (Denoiser / DLSS)**, and **CUDA Compute (cuFFT / Tonemap)** timings inside fixed-capacity `RingBuffer`s, alongside live `nvml` thermals/clocks/VRAM/power, `cupti` activity probing, and optional `NVTX3` markers (`crates/nv-kit/nvtx_shim.c`).
 - **Built-in `glam` Orbit/Fly Camera (`src/camera.rs`)**:
   - **`LMB` Drag**: smooth orbit around pivot target.
   - **`MMB` Drag**: screen-space pan.

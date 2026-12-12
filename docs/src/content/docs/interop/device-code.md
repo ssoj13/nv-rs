@@ -5,7 +5,9 @@ sidebar:
   order: 3
 ---
 
-Device-side Rust crates live in a separate Cargo workspace at `device/Cargo.toml`, outside the host workspace. They target PTX compilation via `cuda-oxide` (`cargo oxide`) using the toolchain pinned in `rust-toolchain.toml`, while the host workspace builds against the `cuda-rust` host crates.
+Device-side Rust crates live in a separate Cargo workspace at `device/Cargo.toml`, outside the host workspace. They target PTX compilation via `cuda-oxide` (`cargo oxide`) using the toolchain pinned in `device/rust-toolchain.toml` (`1.99.1`), while the host workspace builds against upstream `NVIDIA/cuda-rust` host crates.
+
+![OptiX Kernels in Pure Rust via cuda-oxide and Python Extension nv_rs](../../../../slides/device-rust-python.svg)
 
 The `device` workspace contains four members:
 
@@ -19,7 +21,7 @@ The `device` workspace contains four members:
 `optix-device` provides both generated SDK bindings and a hand-written typed layer for OptiX programs (`__raygen__*`, `__miss__*`, `__closesthit__*`, etc., written with `cuda_device::kernel`):
 
 - **`raw`** — one `unsafe fn` per `_optix_*` intrinsic of the installed OptiX SDK, generated at build time by `build.rs` using `nv_bindgen::device_asm::scan_optix` and `emit`. Each wrapper emits the exact inline PTX from the SDK's device headers (`optix_device_impl*.h`) via `cuda_device::ptx_asm!`. The build fails if any header intrinsic lacks a wrapper, and writes `optix_device_inventory.json` (`INVENTORY`).
-- **`sys`** — `no_std` OptiX types and constants generated from `optix_types.h` via `nv_bindgen::core_types`.
+- **`sys`** — `no_std` OptiX types and constants generated from `optix_types.h` via `nv_bindgen::core_types` (with unsigned OptiX enums normalized to `c_uint` via `positive_enums` across Windows and Linux).
 - **Typed modules**: `state`, `payload` (`Payload`), `trace` (`trace`, `Ray`, `TraceOptions`), `coop_vec` (`CoopVec`), `exception`, `footprint`, `geometry`, `hitobject`, and `transform`, plus `direct_call!` and `continuation_call!` re-exported from `optix-device-macros`.
 
 :::caution[64-bit pointers required]

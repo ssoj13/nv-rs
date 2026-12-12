@@ -7,6 +7,8 @@ sidebar:
 
 `nv-rs` maintains a set of root-level engineering logs ("the ship's log") to track architecture decisions, platform verification checkpoints, active work queues, and FFI symbol coverage.
 
+![Safety and C-ABI Invariants Across Rust and CUDA/OptiX](../../../../slides/safety-invariants.svg)
+
 ## Ship's Log & Internal Docs Map
 
 | Document | Role |
@@ -18,7 +20,7 @@ sidebar:
 ## Workspace Boundaries (`Cargo.toml`)
 
 - Active workspace members are `crates/*` and `xtask`.
-- `spikes` (throwaway proofs with their own toolchains and lockfiles), `device` (`cuda-oxide` device-code workspace requiring nightly), and `python` (`nv-py` maturin/PyO3 extension workspace) are excluded from the root host workspace.
+- `spikes` (throwaway proofs with their own toolchains and lockfiles), `device` (`cuda-oxide` device-code workspace pinned in `device/rust-toolchain.toml` to `1.99.1`), and `python` (`nv-py` maturin/PyO3 extension workspace) are excluded from the root host workspace.
 
 ## Audit Archive
 

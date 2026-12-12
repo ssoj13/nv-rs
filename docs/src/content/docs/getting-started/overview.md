@@ -30,6 +30,8 @@ Using NVIDIA's native ecosystem from Rust usually runs into four walls:
 
 ## How `nv-rs` Works (Build Time vs. Run Time)
 
+![One Context & VRAM Spine Across 20+ NVIDIA SDKs](../../../../slides/architecture-spine.svg)
+
 Every library in `nv-rs` follows the same two-phase lifecycle:
 
 ```text
@@ -79,7 +81,7 @@ You never have to swallow the whole workspace at once. Pick the layer that match
 | **0. Core Engine** | Shared runtime loader & declarative `bindgen` pipeline | [`nv-loader`](/nv-rs/core/nv-loader/), [`nv-bindgen`](/nv-rs/core/nv-bindgen/), `nv-bindgen-fixture` |
 | **1. Raw FFI (`*-sys`)** | Generated C-ABI types, shims, and `nv-loader` dispatch tables | `cublas-sys`, `cudnn-sys`, `optix-sys`, `nvenc-sys`, `nvml-sys`, etc. |
 | **2. Safe Wrappers** | Idiomatic Rust types, RAII lifetimes, and typed errors | [Math](/nv-rs/crates/math/), [Graphics & Video](/nv-rs/crates/graphics-video/), [AI, Storage & Mgmt](/nv-rs/crates/ai-storage-mgmt/) |
-| **3. Interop & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, Rust GPU kernels | [`cuda-core-ext`](/nv-rs/interop/cuda-core-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), [`device/*`](/nv-rs/interop/device-code/) |
+| **3. Interop, Kit & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, shared RTX app kit, Rust GPU kernels | [`cuda-core-ext`](/nv-rs/interop/cuda-core-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), `nv-kit`, [`device/*`](/nv-rs/interop/device-code/) |
 | **4. Tooling** | SDK provisioning, coverage tracking, and prebuilt staging | `bootstrap.py`, `xtask` (`coverage`, `prebuilt`) |
 
 ---

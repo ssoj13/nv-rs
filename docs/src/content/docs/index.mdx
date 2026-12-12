@@ -19,6 +19,8 @@ hero:
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
+![Full RTX Frame on One Shared GPU Spine](../../../slides/rtx-pipeline.webp)
+
 `nv-rs` is an independent, multi-crate Rust workspace (Rust 2024 edition, Apache-2.0) built on `cuda-bindings` and `cuda-core` for the NVIDIA GPU stack.
 
 - **Supported host targets**: **Windows** (`x86_64`, `aarch64`) and **Linux** (`x86_64`, `aarch64`).
@@ -28,8 +30,8 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 ## Workspace Layers
 
 <CardGrid>
-  <Card title="Infrastructure" icon="setting">
-    `nv-loader` (shared runtime loader, `exports_sys!` / `split_exports_sys!` / `query_interface_sys!`), `nv-bindgen` (declarative `LibSpec` generator + prebuilt fallback), and `nv-bindgen-fixture`.
+  <Card title="Infrastructure &amp; Shared RTX Kit" icon="setting">
+    `nv-loader` (shared runtime loader, `nv_loader::catalog`, `optix_sdk`), `nv-bindgen` (declarative `LibSpec` generator + prebuilt fallback), `nv-bindgen-fixture`, and `nv-kit` (headless RTX utilities: `fft_bloom`, `gpu_export`, `mp4_muxer`, `profiler`, `nvtx`).
   </Card>
   <Card title="Interop & Extensions" icon="puzzle">
     `cuda-core-ext` (external memory/semaphores, arrays, textures/surfaces, green contexts) and `nv-wgpu` (zero-copy CUDA &lt;-&gt; `wgpu` buffer/texture/semaphore interop).

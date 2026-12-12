@@ -94,7 +94,7 @@ pub unsafe fn reorder() {
 #[inline(always)]
 pub unsafe fn invoke<P: Payload>(payload: &mut P) {
     // SAFETY: forwarded contract.
-    unsafe { invoke_typed(sys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_DEFAULT as u32, payload) }
+    unsafe { invoke_typed(sys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_DEFAULT, payload) }
 }
 
 /// [`invoke`] with an explicit payload type (one `OPTIX_PAYLOAD_TYPE_ID_*`).

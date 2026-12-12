@@ -51,11 +51,11 @@ impl Default for TraceOptions {
     fn default() -> Self {
         Self {
             visibility_mask: 0xFF,
-            ray_flags: sys::OptixRayFlags_OPTIX_RAY_FLAG_NONE as u32,
+            ray_flags: sys::OptixRayFlags_OPTIX_RAY_FLAG_NONE,
             sbt_offset: 0,
             sbt_stride: 1,
             miss_index: 0,
-            payload_type: sys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_DEFAULT as u32,
+            payload_type: sys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_DEFAULT,
         }
     }
 }

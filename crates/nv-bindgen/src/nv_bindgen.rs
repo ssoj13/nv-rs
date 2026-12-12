@@ -409,8 +409,12 @@ pub fn generate(spec: &LibSpec) -> Result<Inventory, Error> {
             });
         }
     }
-    let use_prebuilt = std::env::var("NV_RS_USE_PREBUILT")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // Specs whose headers live strictly in-tree (`Sdk::CrateDir`) have no external SDK to bypass,
+    // so `NV_RS_USE_PREBUILT=1` (used in CI for external NVIDIA SDKs) does not redirect them to a
+    // non-existent `prebuilt/` directory.
+    let use_prebuilt = !is_in_tree_only(spec.sdks)
+        && std::env::var("NV_RS_USE_PREBUILT")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let static_libs = match spec.shape {
         Shape::StaticLink { link_libs, .. } => link_libs,
         _ => &[],
@@ -898,12 +902,14 @@ pub fn core_types(spec: &LibSpec) -> Result<String, Error> {
     for v in spec.allow_var {
         b = b.allowlist_var(*v);
     }
-    b.generate()
+    let raw = b
+        .generate()
         .map(|g| g.to_string())
         .map_err(|e| Error::Bindgen {
             lib: spec.name,
             msg: e.to_string(),
-        })
+        })?;
+    normalize_positive_enums(spec.name, &raw, spec.positive_enums)
 }
 
 /// Runs bindgen for `spec` against explicit include directories (`include_dirs` searched first,
@@ -1859,6 +1865,11 @@ fn wrapped_bare_fn<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a TypeBareFn> {
     }
 }
 
+/// Whether every SDK entry in `sdks` is an in-tree [`Sdk::CrateDir`] (no external SDK).
+fn is_in_tree_only(sdks: &[Sdk]) -> bool {
+    !sdks.is_empty() && sdks.iter().all(|s| matches!(s, Sdk::CrateDir(_)))
+}
+
 /// Pins each of `enums` to `c_uint`; an entry that names no `c_int`/`c_uint` typedef in `source` is
 /// a recipe error (a typo, a renamed typedef or a changed bindgen spelling), not a silent no-op.
 fn normalize_positive_enums(
@@ -1873,6 +1884,8 @@ fn normalize_positive_enums(
             let pinned = enums.iter().position(|e| {
                 line == format!("pub type {e} = ::std::os::raw::c_int;")
                     || line == format!("pub type {e} = ::std::os::raw::c_uint;")
+                    || line == format!("pub type {e} = ::core::ffi::c_int;")
+                    || line == format!("pub type {e} = ::core::ffi::c_uint;")
             });
             match (pinned, line.split_once(" = ")) {
                 (Some(i), Some((lhs, _))) => {
@@ -2580,12 +2593,28 @@ mod tests {
         let raw = "\
 pub type winPos = ::std::os::raw::c_int;\n\
 pub type gccPos = ::std::os::raw::c_uint;\n\
+pub type coreWinPos = ::core::ffi::c_int;\n\
+pub type coreGccPos = ::core::ffi::c_uint;\n\
 pub type signedErr = ::std::os::raw::c_int;\n";
         let normalized =
-            normalize_positive_enums("t", raw, &["winPos", "gccPos"]).expect("both are typedefs");
+            normalize_positive_enums("t", raw, &["winPos", "gccPos", "coreWinPos", "coreGccPos"])
+                .expect("all four are typedefs");
         assert!(normalized.contains("pub type winPos = ::core::ffi::c_uint;\n"));
         assert!(normalized.contains("pub type gccPos = ::core::ffi::c_uint;\n"));
+        assert!(normalized.contains("pub type coreWinPos = ::core::ffi::c_uint;\n"));
+        assert!(normalized.contains("pub type coreGccPos = ::core::ffi::c_uint;\n"));
         assert!(normalized.contains("pub type signedErr = ::std::os::raw::c_int;\n"));
+    }
+
+    #[test]
+    fn in_tree_only_distinguishes_crate_dir_fixtures_from_external_sdks() {
+        assert!(is_in_tree_only(&[Sdk::CrateDir("fixture")]));
+        assert!(!is_in_tree_only(&[]));
+        assert!(!is_in_tree_only(&[Sdk::CudaToolkit]));
+        assert!(!is_in_tree_only(&[
+            Sdk::CrateDir("fixture"),
+            Sdk::CudaToolkit
+        ]));
     }
 
     #[test]

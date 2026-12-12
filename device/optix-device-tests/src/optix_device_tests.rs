@@ -4,6 +4,10 @@
 //! with its first mismatches, and the process exits non-zero when any case fails. The cases
 //! live in [`cases`], one module each.
 #![expect(non_snake_case, reason = "OptiX entry points are named by their semantic prefix (`__raygen__*`, `__closesthit__*`, ...)")]
+// Host `optix::sys` C enums have underlying type `i32` on Windows MSVC and `u32` on Linux
+// GCC/Clang, so `as u32` casts needed on Windows are flagged as redundant on Linux (matches
+// `crates/optix/src/optix.rs`).
+#![cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 
 mod cases;
 

@@ -44,7 +44,13 @@ fn main() {
         allow_type: &["^Optix.*"],
         allow_var: &["^OPTIX_.*"],
         reuse_cuda_types: &[],
-        positive_enums: &[],
+        positive_enums: &[
+            "OptixCoopVecElemType",
+            "OptixCoopVecMatrixLayout",
+            "OptixHitKind",
+            "OptixPayloadTypeID",
+            "OptixRayFlags",
+        ],
         clang_args: &[],
         opaque_types: &[],
         shape: nv_bindgen::Shape::FunctionTable {

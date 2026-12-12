@@ -281,7 +281,7 @@ macro_rules! regs64 {
 unsafe fn op1<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI: usize>(
     a: &CoopVec<I, NI>,
 ) -> CoopVec<O, NO> {
-    let (oe, no, ie, ni) = (O::ELEM as u32, NO as u32, I::ELEM as u32, NI as u32);
+    let (oe, no, ie, ni) = (O::ELEM, NO as u32, I::ELEM, NI as u32);
     if by_ptr::<I>(NI) || by_ptr::<O>(NO) {
         let mut out = MaybeUninit::<[O; NO]>::uninit();
         // SAFETY: caller's contract; `a` is live for the call and OptiX writes all `NO` result
@@ -313,7 +313,7 @@ unsafe fn op2<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI
     a: &CoopVec<I, NI>,
     b: &CoopVec<I, NI>,
 ) -> CoopVec<O, NO> {
-    let (oe, no, ie, ni) = (O::ELEM as u32, NO as u32, I::ELEM as u32, NI as u32);
+    let (oe, no, ie, ni) = (O::ELEM, NO as u32, I::ELEM, NI as u32);
     if by_ptr::<I>(NI) || by_ptr::<O>(NO) {
         let mut out = MaybeUninit::<[O; NO]>::uninit();
         // SAFETY: caller's contract; operands are live for the call and OptiX writes all `NO`
@@ -346,7 +346,7 @@ unsafe fn op3<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI
     b: &CoopVec<I, NI>,
     c: &CoopVec<I, NI>,
 ) -> CoopVec<O, NO> {
-    let (oe, no, ie, ni) = (O::ELEM as u32, NO as u32, I::ELEM as u32, NI as u32);
+    let (oe, no, ie, ni) = (O::ELEM, NO as u32, I::ELEM, NI as u32);
     if by_ptr::<I>(NI) || by_ptr::<O>(NO) {
         let mut out = MaybeUninit::<[O; NO]>::uninit();
         // SAFETY: caller's contract; operands are live for the call and OptiX writes all `NO`
@@ -376,7 +376,7 @@ unsafe fn op3<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI
 /// 16-byte aligned regardless of `T` and `N`, with `N` readable elements of type `T`.
 #[inline(always)]
 pub unsafe fn load<T: CoopElem, const N: usize>(ptr: u64) -> CoopVec<T, N> {
-    let (e, n) = (T::ELEM as u32, N as u32);
+    let (e, n) = (T::ELEM, N as u32);
     if by_ptr::<T>(N) {
         let mut out = MaybeUninit::<[T; N]>::uninit();
         // SAFETY: forwarded contract; OptiX writes all `N` elements through the result address
@@ -585,8 +585,8 @@ unsafe fn matvec<
     bias: u64,
     bias_off: u32,
 ) -> CoopVec<O, N> {
-    let (oe, no, ie, ni) = (O::ELEM as u32, N as u32, I::ELEM as u32, K as u32);
-    let (interp, layout, tr, me, be) = (INTERP as u32, LAYOUT as u32, TRANSPOSE as u32, MAT as u32, BIAS as u32);
+    let (oe, no, ie, ni) = (O::ELEM, N as u32, I::ELEM, K as u32);
+    let (interp, layout, tr, me, be) = (INTERP, LAYOUT, TRANSPOSE as u32, MAT, BIAS);
     if by_ptr::<I>(K) || by_ptr::<O>(N) {
         let mut out = MaybeUninit::<[O; N]>::uninit();
         // SAFETY: caller's contract; `v` is live for the call and OptiX writes all `N` result
@@ -705,7 +705,7 @@ pub unsafe fn matmul<
 /// multiple of 4.
 #[inline(always)]
 pub unsafe fn reduce_sum_acc<T: CoopElem, const N: usize>(v: &CoopVec<T, N>, out: u64, off: u32) {
-    let (e, n) = (T::ELEM as u32, N as u32);
+    let (e, n) = (T::ELEM, N as u32);
     if by_ptr::<T>(N) {
         // SAFETY: forwarded contract; `v` is live for the call.
         unsafe { raw::reduce_sum_accumulate_ptr(e, n, out, off, v.addr()) }
@@ -744,7 +744,7 @@ pub unsafe fn outer_product_acc<
     off: u32,
     stride: u32,
 ) {
-    let (ae, an, be, bn, layout) = (A::ELEM as u32, NA as u32, B::ELEM as u32, NB as u32, LAYOUT as u32);
+    let (ae, an, be, bn, layout) = (A::ELEM, NA as u32, B::ELEM, NB as u32, LAYOUT);
     if by_ptr::<A>(NA) || by_ptr::<B>(NB) {
         // SAFETY: forwarded contract; both operands are live for the call.
         unsafe { raw::outer_product_accumulate_ptr(ae, an, be, bn, out, off, layout, stride, a.addr(), b.addr()) }
@@ -777,5 +777,5 @@ pub unsafe fn matrix_size<
     const STRIDE: u32,
 >() -> u32 {
     // SAFETY: forwarded contract.
-    unsafe { raw::coop_vec_get_matrix_size(N, K, ELEM as u32, LAYOUT as u32, STRIDE) }
+    unsafe { raw::coop_vec_get_matrix_size(N, K, ELEM, LAYOUT, STRIDE) }
 }

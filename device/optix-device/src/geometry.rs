@@ -292,7 +292,7 @@ pub unsafe fn is_front_face_hit() -> bool {
 #[inline(always)]
 pub unsafe fn is_triangle_front_face_hit() -> bool {
     // SAFETY: forwarded contract.
-    unsafe { state::hit_kind() == sys::OptixHitKind_OPTIX_HIT_KIND_TRIANGLE_FRONT_FACE as u32 }
+    unsafe { state::hit_kind() == sys::OptixHitKind_OPTIX_HIT_KIND_TRIANGLE_FRONT_FACE }
 }
 
 /// Whether the current hit is a back-face built-in triangle hit (`optixIsTriangleBackFaceHit()`).
@@ -303,7 +303,7 @@ pub unsafe fn is_triangle_front_face_hit() -> bool {
 #[inline(always)]
 pub unsafe fn is_triangle_back_face_hit() -> bool {
     // SAFETY: forwarded contract.
-    unsafe { state::hit_kind() == sys::OptixHitKind_OPTIX_HIT_KIND_TRIANGLE_BACK_FACE as u32 }
+    unsafe { state::hit_kind() == sys::OptixHitKind_OPTIX_HIT_KIND_TRIANGLE_BACK_FACE }
 }
 
 /// Whether the current hit is a built-in triangle hit, front or back (`optixIsTriangleHit()`).

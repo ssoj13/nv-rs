@@ -46,8 +46,8 @@ fn ray(x: u32) -> Ray {
     Ray::new([ox, 0.25 + x as f32 * 0.01, -1.0], [0.0, 0.0, 1.0], 0.0, 1.0e16)
 }
 
-const ID0: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_0 as u32;
-const ID1: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_1 as u32;
+const ID0: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_0;
+const ID1: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_1;
 
 /// `fn(u32, f32, u64, f64) -> f32`: `a + b + *p + d`.
 #[device(export)]

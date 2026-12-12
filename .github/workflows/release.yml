@@ -52,17 +52,8 @@ jobs:
             libvulkan-dev
           echo "VULKAN_SDK=/usr" >> "$GITHUB_ENV"
 
-      - name: Setup Vulkan Headers (Windows)
-        if: matrix.os == 'windows-latest'
-        shell: bash
-        run: |
-          # v1.4.369 (Vulkan-Headers); fetching by commit keeps the build reproducible.
-          git init --quiet "${GITHUB_WORKSPACE}/vulkan-headers"
-          git -C "${GITHUB_WORKSPACE}/vulkan-headers" fetch --quiet --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git d277a0a3cda9c682708c93279f0c72cd6b0ae3f3
-          git -C "${GITHUB_WORKSPACE}/vulkan-headers" checkout --quiet FETCH_HEAD
-          mkdir -p "${GITHUB_WORKSPACE}/vulkan-sdk"
-          mv "${GITHUB_WORKSPACE}/vulkan-headers/include" "${GITHUB_WORKSPACE}/vulkan-sdk/Include"
-          echo "VULKAN_SDK=${GITHUB_WORKSPACE}/vulkan-sdk" >> "$GITHUB_ENV"
+      - name: Setup Vulkan Headers
+        uses: ./.github/actions/setup-vulkan-headers
 
       - name: Setup CUDA Toolkit
         uses: ./.github/actions/setup-cuda

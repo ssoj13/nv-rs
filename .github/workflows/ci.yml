@@ -73,6 +73,9 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
 
+      - name: Setup Vulkan Headers
+        uses: ./.github/actions/setup-vulkan-headers
+
       - name: Setup CUDA Toolkit
         uses: ./.github/actions/setup-cuda
 
@@ -94,16 +97,11 @@ jobs:
   # CUDA Toolkit and the OptiX headers (host crates `optix` / `cuda-core-ext` are path deps) but no
   # GPU or driver, so it runs on ubuntu-26.04 (the image setup-cuda targets). `cargo oxide run`
   # (the 15 GPU cases, wave_6_device.md D1) needs an RTX GPU and stays a manual check on hardware.
-  # The cuda-oxide fork `ssoj13/cuda-rust_b` is private, so this job needs a repository secret
-  # CUDA_RUST_B_TOKEN (fine-grained PAT, Contents: read on that repo). It is skipped for fork PRs,
-  # which cannot read secrets; everywhere else a missing token fails the job instead of skipping it.
+  # Depends strictly on public upstream `https://github.com/NVIDIA/cuda-rust.git`.
   device:
     name: device build (cargo oxide)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-26.04
     timeout-minutes: 90
-    env:
-      CUDA_RUST_B_TOKEN: ${{ secrets.CUDA_RUST_B_TOKEN }}
 
     steps:
       - name: Checkout
@@ -113,15 +111,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-
-      - name: Require fork access token
-        shell: bash
-        run: |
-          if [ -z "${CUDA_RUST_B_TOKEN}" ]; then
-            echo "::error::secret CUDA_RUST_B_TOKEN is not set; device/ depends on the private ssoj13/cuda-rust_b fork"
-            exit 1
-          fi
-          git config --global url."https://x-access-token:${CUDA_RUST_B_TOKEN}@github.com/ssoj13/cuda-rust_b".insteadOf "https://github.com/ssoj13/cuda-rust_b"
 
       # device/rust-toolchain.toml is the pin for this workspace (cuda-oxide refuses other
       # toolchains and needs rust-src, rustc-dev and llvm-tools); rustup installs exactly it,
@@ -152,15 +141,15 @@ jobs:
           python bootstrap.py deps dl --only optix
           echo "OPTIX_ROOT=${GITHUB_WORKSPACE}/.sdk/optix" >> "$GITHUB_ENV"
 
-      # Install cargo-oxide from the same fork revision device/Cargo.lock builds against, so the
-      # driver and the cuda-device/cuda-core crates it compiles with cannot drift apart.
+      # Install cargo-oxide from the exact NVIDIA/cuda-rust revision device/Cargo.lock builds
+      # against, so the driver and the cuda-device/cuda-core crates it compiles with cannot drift.
       - name: Install cargo-oxide (revision from device/Cargo.lock)
         shell: bash
         working-directory: device
         run: |
-          rev="$(python -c "import re; print(re.search(r'cuda-rust_b\.git\?branch=main#([0-9a-f]{40})', open('Cargo.lock').read()).group(1))")"
+          rev="$(python -c "import re; print(re.search(r'NVIDIA/cuda-rust\.git\?branch=main#([0-9a-f]{40})', open('Cargo.lock').read()).group(1))")"
           echo "cargo-oxide revision: ${rev}"
-          cargo install --locked --git https://github.com/ssoj13/cuda-rust_b.git --rev "${rev}" cargo-oxide
+          cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git --rev "${rev}" cargo-oxide
 
       - name: Build device code (PTX)
         working-directory: device/optix-device-tests

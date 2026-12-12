@@ -1,0 +1,26 @@
+name: Setup Vulkan Headers
+description: >-
+  Fetches pinned KhronosGroup/Vulkan-Headers on Windows and exports VULKAN_SDK so ngx-sys can
+  include vulkan/vulkan.h when building against the static NGX SDK.
+
+inputs:
+  rev:
+    description: Pinned KhronosGroup/Vulkan-Headers commit SHA (v1.4.369).
+    default: "d277a0a3cda9c682708c93279f0c72cd6b0ae3f3"
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch pinned Vulkan-Headers (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      env:
+        VULKAN_HEADERS_REV: ${{ inputs.rev }}
+      run: |
+        rm -rf "${RUNNER_TEMP}/vulkan-headers" "${RUNNER_TEMP}/vulkan-sdk"
+        git init --quiet "${RUNNER_TEMP}/vulkan-headers"
+        git -C "${RUNNER_TEMP}/vulkan-headers" fetch --quiet --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "${VULKAN_HEADERS_REV}"
+        git -C "${RUNNER_TEMP}/vulkan-headers" checkout --quiet FETCH_HEAD
+        mkdir -p "${RUNNER_TEMP}/vulkan-sdk"
+        mv "${RUNNER_TEMP}/vulkan-headers/include" "${RUNNER_TEMP}/vulkan-sdk/Include"
+        echo "VULKAN_SDK=${RUNNER_TEMP}/vulkan-sdk" >> "$GITHUB_ENV"

@@ -73,7 +73,6 @@ Owner `lead` = this repository's session; `csg-rs` = the csg-rs session. Pointer
 
 | ID | Description | Owner | Pointer |
 | --- | --- | --- | --- |
-| `CI:EXEC` | Replaces `W5.4`. Workflows (`a246a6a`, fixed in `a7b7b49`) are written and `actionlint` v1.7.12 is clean (only its unknown `ubuntu-26.04` label), but CI was never executed. With zero private git deps in `nv-rs`, the root workspace job runs 100% publicly; `device/` also consumes public `NVIDIA/cuda-rust` upstream `main`. | lead | `wave_final.md` CI / W5.4 |
 | `PREBUILT:REGEN` | Committed prebuilt sets (NVAPI, cuDNN, NGX, OptiX) come from newer SDKs than this machine has (NVAPI 62115 vs local 61683), so regenerating here would downgrade them; only `nvenc_types.rs` was regenerated. The committed NVAPI prebuilt shims still resolve the id on every call (L-30). Run `cargo xtask prebuilt` on a machine with the matching SDKs. | lead (needs newer SDKs) | `wave_final.md` Not done |
 | `LDR:L-31a` | cuDNN still preloads every `cudnn_*` sibling eagerly. The alternatives (`AddDllDirectory` / `SetDllDirectory`) change the process-wide DLL search and no test covers the effect on other DLLs. | lead | `wave_final.md` L-31 |
 | `DEV:FORK` | Monitor upstream `NVIDIA/cuda-rust` `main` alignment for `device/` (currently unified on upstream `NVIDIA/cuda-rust` `main`). | lead | ADR-3 |
@@ -97,7 +96,9 @@ All pure-CSG world renderer, ocean/surf, overlay, studio UX, and benchmark items
 | `BK:PROFILE` | Wrapper hot paths (`criterion`, A/B release) have not been benchmarked. | lead | same; `wave_final.md` Performance |
 | `CUPTI:PANIC-RESET` | P2 (`#458` #9): `cupti::ActivityProfiler` clears `st.records`/`st.dropped` in `Drop` when `refs.live == 0` but leaves `st.panic_msg` set (and skips `check_callback_panic()` on error-path `close()`), leaking a prior session's panic to a later `ActivityProfiler`. | lead | `git log` `9b9eb94` |
 
-Item count: 15 open rows in `nv-rs` (6 verification/review, 4 build/release/CI, 1 python/docs, 4 backlog/follow-up; `GATE:FINAL` closed at `9b9eb94`; all CSG renderer items live in `csg-rs/PLAN.md`).
+Item count: 14 open rows in `nv-rs` (6 verification/review, 3 build/release/CI, 1 python/docs, 4 backlog/follow-up; `GATE:FINAL` closed at `9b9eb94`; `CI:EXEC` closed at `3a67b7c`; all CSG renderer items live in `csg-rs/PLAN.md`).
+
+Closed on 2026-12-12 (CI/CD Remediation, `434ca96..3a67b7c`): `CI:EXEC` (live GitHub Actions run `49034508039` 5/5 GREEN: `check (ubuntu-latest)` 30s, `check (windows-latest)` 2m51s, `cargo deny` 20s, `device build (cargo oxide)` 5m31s, `workspace (windows-latest)` 13m28s, plus `Deploy Docs to GitHub Pages` `49034507942` 19s).
 
 Closed on 2026-11-29 (Wave 1 + Open-Source Split + Post-Split `/bughunt`, `25312f2..9b9eb94`): `GATE:FINAL` (`nv-rs@9b9eb94`: `409` unit + `4` RTX GPU tests PASS, `cargo deny check` PASS, 0 private git deps, fresh `~/.cargo/bin/nv-demo.exe`), `HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `W7.1`, `DPY:P17` (26 PEP 561 `.pyi` stubs; `test_stub_sync.py` 8/8 OK), `APP:F21`, `RAIL:ROLL` (`csg-rs@78a3dc9`), and `DENY:LIC`.
 

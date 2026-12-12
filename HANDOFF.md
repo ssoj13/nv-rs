@@ -16,7 +16,8 @@ Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The p
 ## Exact resume point
 
 - [x] **Open-Source Split, Core/Python Hardening & Post-Split `/bughunt` Gate (2026-11-29..30)**: `nv-rs@9b9eb94` gated 100% GREEN (`409` release unit + `4` RTX GPU tests incl. live NVRTC `FftBloomPass`, `cargo deny check` PASS, 0 `ssoj13` deps, fresh `~/.cargo/bin/nv-demo.exe`); companion `csg-rs` 32-crate unification & docs synced; `HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `W7.1`, `DPY:P17`, `APP:F21`, `RAIL:ROLL`, and `DENY:LIC` closed.
-- [ ] **Remaining `nv-rs` Open Items (`PLAN.md` Section 2)**: `CI:EXEC` (live GitHub Actions execution), `VIS:DEMO` (interactive visual check of slim `nv-demo`), `LNX:ALL` (live Linux NCCL/cuFile runtime), `SYS:NGX-HARNESS`, `PREBUILT:REGEN`, `BK:SANITIZER` (`compute-sanitizer`), `BK:SPAN-TRAIT`, `BK:PROFILE`, `CUPTI:PANIC-RESET`.
+- [x] **CI/CD Remediation & Live GitHub Actions Gate (2026-12-12, `434ca96..3a67b7c`)**: `CI:EXEC` closed — GitHub Actions `CI` run `49034508039` 5/5 GREEN (`check (ubuntu-latest)`, `check (windows-latest)`, `cargo deny`, `device build (cargo oxide)`, `workspace (windows-latest)`) + `Deploy Docs to GitHub Pages` `49034507942` GREEN.
+- [ ] **Remaining `nv-rs` Open Items (`PLAN.md` Section 2)**: `VIS:DEMO` (interactive visual check of slim `nv-demo`), `LNX:ALL` (live Linux NCCL/cuFile runtime), `SYS:NGX-HARNESS`, `PREBUILT:REGEN`, `BK:SANITIZER` (`compute-sanitizer`), `BK:SPAN-TRAIT`, `BK:PROFILE`, `CUPTI:PANIC-RESET`.
 
 ## Operator rules
 

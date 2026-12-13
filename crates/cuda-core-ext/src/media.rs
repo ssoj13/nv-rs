@@ -15,9 +15,7 @@
 //! **Used by** `nvenc` (`BufferFormat` sizes, error text), `nvdec` (mapped-frame copies, tests),
 //! `nvofa` (plane copies, error text) and the `nvjpeg` tests.
 
-use cuda_core::sys;
-use cuda_core::{DriverError, IntoResult, Stream};
-use std::ffi::c_void;
+pub use crate::transfer::{copy_2d_device_to_host, copy_2d_host_to_device};
 
 /// Rows of a tight 4:2:0 frame (planar or semi-planar): `height` luma rows plus
 /// `ceil(height / 2)` chroma rows, or `None` on overflow.
@@ -64,77 +62,6 @@ pub fn psnr_u8(a: &[u8], b: &[u8]) -> Option<f64> {
     } else {
         Some(10.0 * (255.0_f64 * 255.0_f64 / mse).log10())
     }
-}
-
-/// Enqueues `copy` on `stream` and waits for it. The stream's context is made current first.
-///
-/// # Safety
-///
-/// `copy` describes memory that is valid for its extents and stays valid until this returns.
-unsafe fn copy_2d(stream: &Stream, copy: &sys::CUDA_MEMCPY2D) -> Result<(), DriverError> {
-    stream.context().bind_to_thread()?;
-    // SAFETY: forwarded contract; the wait below keeps host memory borrowed until the copy ran.
-    unsafe { sys::cuMemcpy2DAsync_v2(copy, stream.cu_stream()) }.result()?;
-    stream.synchronize()
-}
-
-/// Copies `rows` rows of `width_bytes` from a device surface (`src_pitch` bytes per row) into
-/// tightly packed host memory at `dst`, and waits for `stream`.
-///
-/// # Safety
-///
-/// `src` addresses `rows` rows of `src_pitch >= width_bytes` bytes in `stream`'s context; `dst` is
-/// writable for `width_bytes * rows` bytes; neither is used by another thread meanwhile.
-pub unsafe fn copy_2d_device_to_host(
-    stream: &Stream,
-    src: sys::CUdeviceptr,
-    src_pitch: usize,
-    dst: *mut c_void,
-    width_bytes: usize,
-    rows: usize,
-) -> Result<(), DriverError> {
-    // SAFETY: an all-zero bit pattern is valid for `CUDA_MEMCPY2D`.
-    let mut copy: sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
-    copy.srcMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
-    copy.srcDevice = src;
-    copy.srcPitch = src_pitch;
-    copy.dstMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
-    copy.dstHost = dst;
-    copy.dstPitch = width_bytes;
-    copy.WidthInBytes = width_bytes;
-    copy.Height = rows;
-    // SAFETY: forwarded contract.
-    unsafe { copy_2d(stream, &copy) }
-}
-
-/// Copies `rows` rows of `width_bytes` from tightly packed host memory at `src` into a device
-/// surface (`dst_pitch` bytes per row), and waits for `stream`.
-///
-/// # Safety
-///
-/// `src` is readable for `width_bytes * rows` bytes; `dst` addresses `rows` rows of
-/// `dst_pitch >= width_bytes` bytes in `stream`'s context; neither is used by another thread
-/// meanwhile.
-pub unsafe fn copy_2d_host_to_device(
-    stream: &Stream,
-    src: *const c_void,
-    dst: sys::CUdeviceptr,
-    dst_pitch: usize,
-    width_bytes: usize,
-    rows: usize,
-) -> Result<(), DriverError> {
-    // SAFETY: an all-zero bit pattern is valid for `CUDA_MEMCPY2D`.
-    let mut copy: sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
-    copy.srcMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
-    copy.srcHost = src;
-    copy.srcPitch = width_bytes;
-    copy.dstMemoryType = sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
-    copy.dstDevice = dst;
-    copy.dstPitch = dst_pitch;
-    copy.WidthInBytes = width_bytes;
-    copy.Height = rows;
-    // SAFETY: forwarded contract.
-    unsafe { copy_2d(stream, &copy) }
 }
 
 #[cfg(test)]

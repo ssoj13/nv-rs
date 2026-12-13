@@ -53,6 +53,7 @@ pub mod span;
 pub mod sparse;
 pub mod teardown;
 pub mod texture;
+pub mod transfer;
 
 pub use array::{Array, ArrayDesc, ArrayFormat, MipmappedArray};
 pub use device_id::{DeviceRef, Luid, device_luid, device_uuid};

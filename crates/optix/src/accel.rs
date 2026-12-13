@@ -33,7 +33,7 @@
 //! compacted size back via `to_host_vec`), and peak budget checks count the output buffer twice
 //! (uncompacted + worst-case compacted) plus the 8-byte size word.
 //! **Persistent IAS.** [`InstanceBuffer`] stages uploads through one page-locked host buffer
-//! (`cuMemAllocHost_v2`) and records a `CUevent` after each copy out of it; the next upload waits
+//! (`PinnedHostBuffer`) and records a `CUevent` after each copy out of it; the next upload waits
 //! on that event before it rewrites the staging bytes, which returns at once when the copy has
 //! already run.
 //! **Used by** `micromap` (shared helpers, [`RelocationInfo`]), `cluster` ([`VertexFormat`],
@@ -45,7 +45,6 @@ use crate::xform::{Child, MotionOptions};
 use crate::{DeviceContext, Error, Result, check, entry, sys};
 use cuda_core::{DeviceBuffer, DeviceCopy, IntoResult, Stream};
 use cuda_core_ext::same_stream;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -330,8 +329,7 @@ pub enum CurveType {
 }
 
 impl CurveType {
-    /// The built-in primitive of this curve type: the one mapping to OptiX's primitive type and
-    /// pipeline flag ([`Primitive::raw`], [`Primitive::flag`]).
+    /// The built-in OptiX primitive for this curve. Use [`Primitive::flag`] for its pipeline flag.
     pub fn primitive(self) -> Primitive {
         match self {
             Self::RoundLinear => Primitive::RoundLinear,
@@ -897,54 +895,28 @@ pub const INSTANCE_STAGING_BYTES: usize = 256 * 1024;
 /// system resource, and one structure that size is far beyond any frame-rate workload.
 pub const INSTANCE_STAGING_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Reusable page-locked host staging buffer (`cuMemAllocHost_v2` / `cuMemFreeHost`) and the event
-/// that marks the end of the last asynchronous copy out of it.
+/// Both the event and the allocation are owned by cuda-core.
 struct PinnedHostStaging {
-    ptr: *mut c_void,
-    bytes: usize,
-    // Recorded on the stream after every copy out of `ptr`; waited on before `ptr` is rewritten
-    // or freed. A never-recorded event counts as complete.
+    host: cuda_core::PinnedHostBuffer<u8>,
     done: cuda_core::Event,
-    ctx: Arc<cuda_core::Context>,
 }
-
-// SAFETY: page-locked CUDA host memory is context-owned and not bound to a single OS thread;
-// mutable access is exclusively serialized through `&mut InstanceBuffer`; `Event` is `Send`.
-unsafe impl Send for PinnedHostStaging {}
 
 impl PinnedHostStaging {
     fn new(ctx: &Arc<cuda_core::Context>, bytes: usize) -> Result<Self> {
-        let done = ctx.new_event_with_flags(None)?;
-        ctx.bind_to_thread()?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `ctx` is current on this thread and `ptr` is a valid out-pointer.
-        unsafe { cuda_core::sys::cuMemAllocHost_v2(&mut ptr, bytes) }.result()?;
-        if ptr.is_null() {
-            return Err(Error::Invalid("cuMemAllocHost returned a null pointer"));
-        }
         Ok(Self {
-            ptr,
-            bytes,
-            done,
-            ctx: ctx.clone(),
+            done: ctx.new_event_with_flags(None)?,
+            host: cuda_core::PinnedHostBuffer::zeroed(ctx, bytes)?,
         })
     }
 }
 
-impl Drop for PinnedHostStaging {
-    fn drop(&mut self) {
-        // A sticky error would make every bind below fail; take it now and restore it last, so
-        // the wait and the free still run against this context.
-        let earlier = self.ctx.check_err();
-        // The last copy out of the staging bytes must have read them before they are freed.
-        self.ctx.record_err(self.done.synchronize());
-        self.ctx.record_err(self.ctx.bind_to_thread());
-        // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` on `self.ctx` and is freed only
-        // here; the copies reading it completed above.
-        self.ctx
-            .record_err(unsafe { cuda_core::sys::cuMemFreeHost(self.ptr) }.result());
-        self.ctx.record_err(earlier);
-    }
+#[derive(Clone, Copy)]
+enum UploadFence {
+    Idle,
+    /// The event covers the most recent pinned copy.
+    Recorded,
+    /// Pageable copy, or submission attempted without a confirmed event.
+    Stream,
 }
 
 /// Persistent, grow-only device `OptixInstance` array paired with a reusable pinned host staging
@@ -956,8 +928,9 @@ impl Drop for PinnedHostStaging {
 /// stream drains never tear. Growing replaces the staging buffer; the old one is freed only
 /// after its last copy has run. Payloads above [`INSTANCE_STAGING_MAX_BYTES`], and payloads that
 /// do not fit when the staging buffer could not be allocated or grown
-/// ([`InstanceBuffer::staging_error`]), are copied from pageable memory, which the driver stages
-/// before the copy call returns.
+/// ([`InstanceBuffer::staging_error`]), use pageable scratch retained until stream completion.
+/// A failed wait preserves the previous batch. A failed submission invalidates the batch
+/// until a successful full upload.
 pub struct InstanceBuffer {
     ctx: Arc<DeviceContext>,
     stream: Arc<Stream>,
@@ -967,6 +940,7 @@ pub struct InstanceBuffer {
     raw_scratch: Vec<sys::OptixInstance>,
     children: Vec<Child>,
     pinned: Option<PinnedHostStaging>,
+    fence: UploadFence,
     // Why `pinned` is `None` or could not grow; growth is not retried after a failure.
     staging_error: Option<Error>,
 }
@@ -991,6 +965,7 @@ impl InstanceBuffer {
             raw_scratch: Vec::new(),
             children: Vec::new(),
             pinned,
+            fence: UploadFence::Idle,
             staging_error,
         }
     }
@@ -1004,13 +979,13 @@ impl InstanceBuffer {
 
     /// Current pinned staging capacity in bytes (`0` when none could be allocated).
     pub fn staging_capacity_bytes(&self) -> usize {
-        self.pinned.as_ref().map_or(0, |p| p.bytes)
+        self.pinned.as_ref().map_or(0, |p| p.host.len())
     }
 
     /// Makes the pinned staging buffer hold `bytes`, growing it to the next power of two (at most
     /// [`INSTANCE_STAGING_MAX_BYTES`]); `false` when the payload must take the pageable path.
     fn ensure_staging(&mut self, bytes: usize) -> bool {
-        if self.pinned.as_ref().is_some_and(|p| p.bytes >= bytes) {
+        if self.staging_capacity_bytes() >= bytes {
             return true;
         }
         if bytes > INSTANCE_STAGING_MAX_BYTES || self.staging_error.is_some() {
@@ -1021,7 +996,6 @@ impl InstanceBuffer {
             .clamp(INSTANCE_STAGING_BYTES, INSTANCE_STAGING_MAX_BYTES);
         match PinnedHostStaging::new(self.ctx.cuda(), grown) {
             Ok(p) => {
-                // Dropping the old staging buffer waits for its last copy before freeing it.
                 self.pinned = Some(p);
                 true
             }
@@ -1068,6 +1042,7 @@ impl InstanceBuffer {
         }
         check_children(&self.ctx, &self.stream, instances)?;
         let _ = count(instances.len(), "too many instances")?;
+        self.wait_upload()?;
 
         if instances.len() > self.cap_instances {
             let new_cap = instances
@@ -1090,6 +1065,7 @@ impl InstanceBuffer {
             self.cap_instances = new_cap;
         }
 
+        self.len_instances = 0;
         self.raw_scratch.clear();
         self.raw_scratch.reserve(instances.len());
         self.children.clear();
@@ -1098,10 +1074,8 @@ impl InstanceBuffer {
             self.raw_scratch.push(inst.raw());
             self.children.push(inst.child.clone());
         }
+        self.copy_raw_range_to_device(0)?;
         self.len_instances = instances.len();
-
-        let dst = self.device_ptr();
-        self.copy_raw_range_to_device(stream, dst, 0)?;
         Ok(())
     }
 
@@ -1132,7 +1106,10 @@ impl InstanceBuffer {
             ));
         }
         check_children(&self.ctx, &self.stream, instances)?;
+        self.wait_upload()?;
 
+        let len = self.len_instances;
+        self.len_instances = 0;
         self.raw_scratch.clear();
         self.raw_scratch.reserve(instances.len());
         for (i, inst) in instances.iter().enumerate() {
@@ -1142,78 +1119,91 @@ impl InstanceBuffer {
             }
         }
 
-        let base_ptr = self.device_ptr();
-        let byte_offset = (offset * size_of::<sys::OptixInstance>()) as u64;
-        self.copy_raw_range_to_device(stream, base_ptr, byte_offset)?;
+        self.copy_raw_range_to_device(offset)?;
+        self.len_instances = len;
         Ok(())
     }
 
-    /// Streams `self.raw_scratch` to `base_ptr + byte_offset` through the pinned host staging
-    /// buffer (grown to fit, see [`Self::ensure_staging`]), or as a pageable H2D copy otherwise.
-    fn copy_raw_range_to_device(
-        &mut self,
-        stream: &Arc<Stream>,
-        base_ptr: u64,
-        byte_offset: u64,
-    ) -> Result<()> {
+    /// A failed wait leaves the fence armed. Never reuse either source or publish
+    /// different child handles until the preceding upload is known to be done.
+    fn wait_upload(&mut self) -> std::result::Result<(), cuda_core::DriverError> {
+        match (&self.fence, &self.pinned) {
+            (UploadFence::Idle, _) => return Ok(()),
+            (UploadFence::Recorded, Some(pinned)) => pinned.done.synchronize()?,
+            _ => self.stream.synchronize()?,
+        }
+        self.fence = UploadFence::Idle;
+        Ok(())
+    }
+
+    fn copy_raw_range_to_device(&mut self, offset: usize) -> Result<()> {
         let total_bytes = size_of_val(self.raw_scratch.as_slice());
-        if total_bytes == 0 {
-            return Ok(());
-        }
-        if base_ptr == 0 {
-            return Err(Error::Invalid(
-                "instance buffer holds no device memory (upload_all first)",
-            ));
-        }
-        let dst_ptr = base_ptr + byte_offset;
-        let staged = self.ensure_staging(total_bytes);
-        if staged
-            && let Some(ref pinned) = self.pinned
-            && total_bytes <= pinned.bytes
+        let byte_offset = offset
+            .checked_mul(size_of::<sys::OptixInstance>())
+            .ok_or(Error::Invalid("instance offset overflow"))?;
+        let device = self
+            .device
+            .as_ref()
+            .ok_or(Error::Invalid("missing instance buffer"))?;
+        if byte_offset
+            .checked_add(total_bytes)
+            .is_none_or(|end| end > device.len())
         {
-            // The previous copy out of the staging bytes must have read them before they are
-            // rewritten. With one upload per frame behind a frame fence it has long completed and
-            // this returns at once; it blocks only when a second upload arrives before the stream
-            // reached the first one.
-            pinned.done.synchronize()?;
-            // SAFETY: `OptixInstance` is 80 B with no padding (const-asserted above);
-            // `pinned.ptr` holds `pinned.bytes >= total_bytes` page-locked host bytes, which no
-            // queued copy reads any more (waited above); `dst_ptr` points within `self.device`
-            // with at least `total_bytes` remaining.
+            return Err(Error::Invalid("instance copy exceeds buffer"));
+        }
+        let dst_ptr = device.cu_deviceptr() + byte_offset as u64;
+        // Bind the owning context and reject capture before borrowing staging storage.
+        self.stream.query()?;
+        let staged = self.ensure_staging(total_bytes);
+        let mut pinned = self.pinned.as_mut().filter(|_| staged);
+        let src = if let Some(p) = pinned.as_deref_mut() {
+            debug_assert!(p.host.len() >= total_bytes);
+            // SAFETY: OptixInstance has no padding. The prior fence was retired
+            // before this call and ensure_staging checked the full byte count.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     self.raw_scratch.as_ptr().cast::<u8>(),
-                    pinned.ptr.cast::<u8>(),
+                    p.host.as_mut_ptr(),
                     total_bytes,
                 );
-                cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                    dst_ptr,
-                    pinned.ptr,
-                    total_bytes,
-                    stream.cu_stream(),
-                )
             }
-            .result()?;
-            if let Err(e) = pinned.done.record(stream) {
-                // The event does not cover the copy just queued, so the next upload could not
-                // wait for it: wait for it here instead.
-                stream.synchronize()?;
-                return Err(e.into());
-            }
-            return Ok(());
-        }
-        // SAFETY: `OptixInstance` has no padding; CUDA stages pageable host sources synchronously
-        // before returning from `cuMemcpyHtoDAsync_v2`; `dst_ptr` holds `>= total_bytes` bytes.
+            p.host.as_ptr().cast()
+        } else {
+            self.raw_scratch.as_ptr().cast()
+        };
+
+        // Even a failed submission may report an earlier asynchronous error.
+        // An old event must never authorize reuse of the new copy's storage.
+        self.fence = UploadFence::Stream;
+        // SAFETY: both endpoints cover total_bytes and self owns them until the
+        // event or stream completes, including on errors recording the event.
         unsafe {
-            cuda_core::sys::cuMemcpyHtoDAsync_v2(
-                dst_ptr,
-                self.raw_scratch.as_ptr().cast(),
-                total_bytes,
-                stream.cu_stream(),
-            )
+            cuda_core::sys::cuMemcpyHtoDAsync_v2(dst_ptr, src, total_bytes, self.stream.cu_stream())
         }
         .result()?;
+        if let Some(p) = pinned {
+            p.done.record(&self.stream)?;
+            self.fence = UploadFence::Recorded;
+        }
         Ok(())
+    }
+}
+
+impl Drop for InstanceBuffer {
+    fn drop(&mut self) {
+        let ctx = self.stream.context().clone();
+        let earlier = ctx.check_err();
+        if let Err(error) = self.wait_upload() {
+            if self.stream.synchronize().is_err() {
+                // Completion is uncertain. Do not free either possible DMA source
+                // or the destination, even if the last event could not be recorded.
+                std::mem::forget(self.pinned.take());
+                std::mem::forget(std::mem::take(&mut self.raw_scratch));
+                std::mem::forget(self.device.take());
+            }
+            ctx.record_err::<()>(Err(error));
+        }
+        ctx.record_err(earlier);
     }
 }
 

@@ -37,7 +37,7 @@
 //! cross-stream ordering the caller's job). By contrast, SBT records ([`ShaderBindingTable`]) and
 //! transforms ([`xform::Transform`]) use synchronous allocations (`DeviceBuffer::from_host`:
 //! `cuMemAlloc` + synchronized copy, freed synchronously), and [`InstanceBuffer`] holds a
-//! page-locked host staging buffer (`cuMemAllocHost_v2`) synchronized via a `CUevent`. Errors are
+//! page-locked `cuda_core::PinnedHostBuffer` synchronized via a `CUevent`. Errors are
 //! [`Error`], carrying the OptiX log when the call produced one.
 //!
 //! **Device code** is written in Rust with cuda-oxide (`device/optix-device`). **Used by**

@@ -7,6 +7,8 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+- OptiX `InstanceBuffer` now waits before replacing instance records or child handles. A failed wait preserves the previous batch. A failed submission requires a new full upload. If teardown cannot confirm completion, it retains the DMA buffers to prevent premature reuse.
+
 - `nv-bindgen` now uses the same in-process formatter for host and device bindings. A missing `rustfmt` could flatten generated declarations into one line, causing valid CUDA enums and header probes to fail validation.
 
 ### 2026-12-13 — cuBLAS arenas, runtime selection and CUDA graph capture

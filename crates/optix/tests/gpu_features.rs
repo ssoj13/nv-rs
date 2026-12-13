@@ -3656,6 +3656,71 @@ fn ias_into(
 
 #[test]
 #[ignore = "GPU"]
+fn instance_buffer_failed_wait_does_not_publish_new_instances() {
+    let mut rig = rig(Cfg::default());
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let stream = rig.stream.clone();
+    let mut buf = InstanceBuffer::new(&rig.ctx, &stream);
+    assert!(buf.staging_error().is_none());
+    buf.upload_all(&stream, &numbered(&gas, 10, 1))
+        .expect("initial upload");
+    let fail_wait = || {
+        stream
+            .context()
+            .record_err::<()>(Err(cuda_core::DriverError(
+                cuda_core::sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE,
+            )));
+    };
+    fail_wait();
+    assert!(matches!(
+        buf.upload_all(&stream, &numbered(&gas, 20, 3)),
+        Err(Error::Driver(_))
+    ));
+    assert_eq!(buf.len(), 1);
+    assert_eq!(resident_ids(&stream, &buf), [10]);
+    buf.upload_all(&stream, &numbered(&gas, 30, 2))
+        .expect("retry");
+    fail_wait();
+    assert!(matches!(
+        buf.update_prefix(&stream, 1, &numbered(&gas, 40, 1)),
+        Err(Error::Driver(_))
+    ));
+    assert_eq!(resident_ids(&stream, &buf), [30, 31]);
+    buf.update_prefix(&stream, 1, &numbered(&gas, 50, 1))
+        .expect("retry");
+    assert_eq!(resident_ids(&stream, &buf), [30, 50]);
+}
+
+#[test]
+#[ignore = "GPU"]
+fn instance_buffer_drop_drains_despite_pending_error() {
+    let mut rig = rig(Cfg::default());
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let stream = rig.stream.clone();
+    let mut buf = InstanceBuffer::new(&rig.ctx, &stream);
+    buf.upload_all(&stream, &numbered(&gas, 1, 1))
+        .expect("initial");
+    stream.synchronize().expect("sync");
+    let (tx, rx) = std::sync::mpsc::channel();
+    stream
+        .launch_host_function(move || {
+            let _ = tx.send(());
+        })
+        .expect("marker");
+    buf.update_prefix(&stream, 0, &numbered(&gas, 2, 1))
+        .expect("update");
+    let code = cuda_core::sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE;
+    stream
+        .context()
+        .record_err::<()>(Err(cuda_core::DriverError(code)));
+    drop(buf);
+    assert_eq!(stream.context().check_err().unwrap_err().0, code);
+    rx.try_recv().expect("marker before upload completed");
+    stream.synchronize().expect("subsequent work");
+}
+
+#[test]
+#[ignore = "GPU"]
 fn instance_buffer_back_to_back_updates_do_not_tear() {
     let mut rig = rig(Cfg::default());
     let gas = default_gas(&mut rig, 0.0, BuildOptions::default());

@@ -34,9 +34,9 @@ nv-kit::profiler + nv-kit::nvtx (+ nvtx_shim.c via build.rs)
 - `src/profiler.rs`: `RingBuffer<N>`, 3-slot non-stalling `GpuPassProfiler`, `FrameTimings`, `GpuSnapshot`, and `Profiler` (NVML/CUPTI/optional NGX).
 - `src/nvtx.rs` + `nvtx_shim.c` + `build.rs`: Optional header-only NVTX3 ranges (`cfg(has_nvtx3)` when `<nvtx3/nvToolsExt.h>` is found, inline Rust no-ops otherwise).
 
-## Traps (Audited 2026-12-09 — see `../../plan3.md`)
+## Traps (Audited 2026-12-09 — closed in `10dd143`, see `CHANGELOG.md`)
 - **Feature isolation**: verify all 4 feature combinations (`default`, `ngx`, `wgpu`, `ngx,wgpu`) with `cargo clippy -p nv-kit --all-targets -- -D warnings`. `csg-render-optix --no-default-features` relies on `nv-kit` having `default = []` with zero `wgpu` dependency.
-- **CUDA context & stream contracts**: every CUDA handle/event method must bind its `Arc<CudaContext>` (`bind_to_thread()`) on entry and in `Drop`; `FftBloomPass` must synchronize its *previous* `self.scratch.stream()` before tearing down plans/buffers on resize or `Drop`, and validate `same_stream` on reuse (tracked in `plan3.md` `BH3-01`, `BH3-02`).
+- **CUDA context & stream contracts**: every CUDA handle/event method must bind its `Arc<CudaContext>` (`bind_to_thread()`) on entry and in `Drop`; `FftBloomPass` must synchronize its *previous* `self.scratch.stream()` before tearing down plans/buffers on resize or `Drop`, and validate `same_stream` on reuse (`BH3-01`, `BH3-02`).
 - **Cross-compilation in `build.rs`**: always check `CARGO_CFG_TARGET_OS` rather than host `cfg!(target_os = ...)` (`BH3-05`).
 - **Headerless NVRTC**: `FFT_BLOOM_CU` and `gpu_export` color-conversion kernels must never `#include` external headers so NVRTC compiles with empty `include_dirs`.
 - **Rustdoc cleanliness**: keep `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p nv-kit -p nv-loader --all-features` free of `private_intra_doc_links` (`BH3-22`).

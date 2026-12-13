@@ -1,6 +1,6 @@
 # Repository guide
 
-Doc sync 2026-11-30 against `main` (`nv-rs@9b9eb94`: `409` release unit + `4` RTX GPU tests incl. live NVRTC `FftBloomPass`, zero private git deps; `nv-demo` compact `<= 11.0` typography & smooth `glam` orbit/fly navigation; companion pure-CSG geometry, 19-node `csg-studio-nodes` DAG, OptiX 9 renderer & modular `sl-studio`-hosted studio unified in `csg-rs` [33-crate acyclic monorepo with `csg-flight-nav` + `csg-render-optix` + `csg-studio-nodes` + `csg-studio`]; post-split `nv-demo` bughunt remediation closed & consolidated into `PLAN.md`). Status, open items and decisions live in [`PLAN.md`](PLAN.md); resume pointer in [`HANDOFF.md`](HANDOFF.md). See [crate guidance](crates/AGENTS.md), [architecture diagrams](DIAGRAMS.md), and [build instructions](README.md#building--verification).
+Doc sync 2026-12-12 against `main` (`nv-rs@6c2c8e3`: `169/169` live RTX GPU tests + `2/2` live `ngx` Vulkan harness tests + `compute-sanitizer` 0 errors/hazards, zero private git deps; `nv-demo` NURBS hyperboloid astral rain OMM veil, compact `<= 11.0` typography & smooth `glam` orbit/fly navigation; companion pure-CSG geometry, OptiX 9 renderer & studio live in `csg-rs`). Status, resume pointer, open items, active ADRs, and verification gates live in [`PLAN.md`](PLAN.md). See [crate guidance](crates/AGENTS.md), [architecture diagrams](DIAGRAMS.md), and [build instructions](README.md#building--verification).
 
 ## Workspace boundaries
 

@@ -97,7 +97,7 @@ flowchart TD
   KitMods --> CsgOptix["csg-rs/crates/csg-render-optix (headless default, opt. wgpu)"]
 ```
 
-`nv-kit` eliminates ~5,500 LOC of duplicated utilities between `nv-demo` and `csg-render-optix` while preserving strict `--no-default-features` `wgpu`-free headless isolation in `csg-render-optix` and zero private git dependencies in `nv-rs`. See [`plan3.md`](plan3.md) for the 2026-12-09 `/bughunt` audit of this layer.
+`nv-kit` eliminates ~5,500 LOC of duplicated utilities between `nv-demo` and `csg-render-optix` while preserving strict `--no-default-features` `wgpu`-free headless isolation in `csg-render-optix` and zero private git dependencies in `nv-rs`. See [`CHANGELOG.md`](CHANGELOG.md) (`10dd143`) for the closed 2026-12-09 `/bughunt` audit of this layer.
 
 ## Systemic defects found by the workspace audit (`plan2_full.md`, 2026-11-23)
 

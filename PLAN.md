@@ -62,19 +62,14 @@ Owner `lead` = this repository's session; `csg-rs` = the csg-rs session. Pointer
 
 | ID | Description | Owner | Pointer |
 | --- | --- | --- | --- |
-| `REV:W1` | Read the diffs of every P0 fix of Wave 1 and check each new test analytically (does its assertion depend on the fixed line?). No revert-and-rerun mutation runs (operator decision 2026-11-23). The final wave did not repeat it. | lead | `plan2_full.md` Wave 1; `wave_final.md` "Not done" |
-| `REV:W2` | Review the `nv-wgpu` encoder-based submit diff. | lead | `plan2_full.md` W2.2; `06_coreext_wgpu.md` |
-| `VIS:DEMO` | Interactive visual check of slim classic `nv-demo` (SDF fractals, OMM Halo, SER, DLSS SR/RR, cuFFT bloom, NVRTC hot-reload, MP4/JPEG capture). *(Pure-CSG AOVs, projections, Flight Lab, EXV Media Router, and gizmo checks live in `csg-rs/PLAN.md`.)* | lead (needs a person at the machine) | `plan2_full.md` Status; `wave_final.md` "Not done" |
-| `GPU:RERUN` | Narrowed: ignored GPU tests were rerun in the final wave + 2026-11-29 Wave 1 (`cuda-core-ext`, `cupti`, `nv-wgpu`, `optix`, `cublas`, `cudnn`, `cusolver`, `cusparse`, `nvenc`, `nvdec`, `nvofa`, `nvjpeg`, `nvenc-sys`, `nvapi-sys`, `nv-demo`, all 0 failed). Crates not in that list (for example `cufft`, `curand`, `nvcomp`) were not rerun recently. | lead | `wave_final.md` Gate results |
+| `VIS:DEMO` | Interactive visual check of slim classic `nv-demo` (SDF fractals, parametric NURBS hyperboloid astral rain OMM veil, SER, DLSS SR/RR, cuFFT bloom, NVRTC hot-reload, MP4/JPEG capture). *(Pure-CSG AOVs, projections, Flight Lab, EXV Media Router, and gizmo checks live in `csg-rs/PLAN.md`.)* | lead (needs a person at the machine) | `plan2_full.md` Status; `wave_final.md` "Not done" |
 | `LNX:ALL` | Narrowed: Linux code now compiles and `cargo clippy --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings` is clean except `nvcomp-sys` / `nvcomp` (no Linux nvCOMP headers); Linux loader search (globbing, versioned sonames, `extras/CUPTI/lib64`) done in `208e628`. Still open: nothing ever ran on Linux (NCCL needs 2+ GPUs, cuFile needs GDS), `python/` not cross-compiled (PyO3 needs a Linux interpreter config), `nvcomp` on Linux needs Linux headers. | lead (needs a Linux host) | `wave_final.md` Linux-only code, Not done |
-| `SYS:NGX-HARNESS` | Vulkan test harness for `ngx` (`ash` as dev-dependency); `SYS:NGX-2`, `SYS:NGX-7`, `SYS:NGX-11` have documentation only. | lead | `07_system_xtask.md` |
 
 ### Build, release, CI
 
 | ID | Description | Owner | Pointer |
 | --- | --- | --- | --- |
 | `PREBUILT:REGEN` | Committed prebuilt sets (NVAPI, cuDNN, NGX, OptiX) come from newer SDKs than this machine has (NVAPI 62115 vs local 61683), so regenerating here would downgrade them; only `nvenc_types.rs` was regenerated. The committed NVAPI prebuilt shims still resolve the id on every call (L-30). Run `cargo xtask prebuilt` on a machine with the matching SDKs. | lead (needs newer SDKs) | `wave_final.md` Not done |
-| `LDR:L-31a` | cuDNN still preloads every `cudnn_*` sibling eagerly. The alternatives (`AddDllDirectory` / `SetDllDirectory`) change the process-wide DLL search and no test covers the effect on other DLLs. | lead | `wave_final.md` L-31 |
 | `DEV:FORK` | Monitor upstream `NVIDIA/cuda-rust` `main` alignment for `device/` (currently unified on upstream `NVIDIA/cuda-rust` `main`). | lead | ADR-3 |
 
 ### Moved to `csg-rs` (`csg-rs/PLAN.md`)
@@ -87,16 +82,17 @@ All pure-CSG world renderer, ocean/surf, overlay, studio UX, and benchmark items
 | --- | --- | --- | --- |
 | `DPY:DLPACK-WAIT` | Exact `__dlpack__` wait: `cuda-core` keeps pending write events private (`allocation.rs:33` at `348895e`); today a context-wide synchronize. | lead (blocked on external `cuda-core`) | `wave_final.md` DPY |
 
-### Old backlog (from the former `PLAN.md`, not re-verified)
+Item count: 5 open rows in `nv-rs` (all externally or human-blocked: `VIS:DEMO`, `LNX:ALL`, `PREBUILT:REGEN`, `DEV:FORK`, `DPY:DLPACK-WAIT`; all CSG renderer items live in `csg-rs/PLAN.md`).
 
-| ID | Description | Owner | Pointer |
-| --- | --- | --- | --- |
-| `BK:SANITIZER` | P2: `cargo test --workspace -- --ignored` plus `compute-sanitizer` on live GPU paths (`cufft` `ManyDesc` / `Scratch` growth, `cudnn`, `cufile`, `optix`). The probabilistic scratch-race tests in `cufft` and `cusparse` have not run under the sanitizer. | lead | `audit/history/PLAN_milestones_M1-M6.md` |
-| `BK:SPAN-TRAIT` | P3: consolidate the sealed `DeviceSpan` / `DeviceSpanMut` contracts of `cudnn`, `nccl`, `cufile` into `cuda-core-ext`. | lead | same |
-| `BK:PROFILE` | Wrapper hot paths (`criterion`, A/B release) have not been benchmarked. | lead | same; `wave_final.md` Performance |
-| `CUPTI:PANIC-RESET` | P2 (`#458` #9): `cupti::ActivityProfiler` clears `st.records`/`st.dropped` in `Drop` when `refs.live == 0` but leaves `st.panic_msg` set (and skips `check_callback_panic()` on error-path `close()`), leaking a prior session's panic to a later `ActivityProfiler`. | lead | `git log` `9b9eb94` |
-
-Item count: 14 open rows in `nv-rs` (6 verification/review, 3 build/release/CI, 1 python/docs, 4 backlog/follow-up; `GATE:FINAL` closed at `9b9eb94`; `CI:EXEC` closed at `3a67b7c`; all CSG renderer items live in `csg-rs/PLAN.md`).
+Closed on 2026-12-12 (M1..M6 Hardening, Audit & `nv-demo` NURBS Astral Rain OMM Veil):
+- `CUPTI:PANIC-RESET`: `finish_session_if_last` in `crates/cupti/src/activity.rs` clears `st.panic_msg` (alongside `st.records`/`st.dropped`) whenever `refs.live == 0` on both `close()` error paths and `Drop`, returning `CallbackPanicked` on ok-path `close()`; gated by `finish_session_clears_panic_msg_only_when_last_profiler_exits`.
+- `GPU:RERUN` & `BK:SANITIZER`: **169/169** live RTX 3080 Ti `#[ignore]` GPU tests PASS across all 18 runtime-backed targets (`cufft` 3, `curand` 4, `cupti` 5, `cusparse` 11, `cudnn` 5, `optix` 68, `nv-wgpu` 14, `nv-kit` 2, `cublas` 9, `cusolver` 9, `nvrtc` 4, `nvjpeg` 7, `nvml` 1, `nvenc` 4, `cuda-core-ext` 14, `nvapi` 1, `npp` 4, `nv-demo` 3; `nvcomp` skipped on this host without `nvcomp64_*.dll`); `compute-sanitizer --tool memcheck` **0 errors** on `cufft`, `cusparse`, `cudnn`, `cublas`, `optix`, `nv-demo` (NURBS OMM veil); `synccheck` **0 errors** (`cufft`, `optix`); `racecheck` **0 hazards** (`cufft`).
+- `BK:SPAN-TRAIT`: consolidated `DeviceSpan` / `DeviceSpanMut` into `crates/cuda-core-ext/src/span.rs` (`pub unsafe trait DeviceSpan` + `DeviceSpanMut`) and re-exported in `cudnn`, `nccl`, and `cufile` (`RegisteredBuffer<B>` implements both with explicit `// SAFETY:` proofs); all 5 `compile_fail` doctests pass.
+- `SYS:NGX-HARNESS`: added real `ash` Vulkan integration harness (`crates/ngx/tests/vulkan_harness.rs`), verified live on RTX 3080 Ti (**2/2 PASS**, 0 teardown errors) covering `SYS:NGX-2` (duplicate `VkDevice` rejection & post-teardown re-init), `SYS:NGX-7` (`Parameters` session pinning across `NgxVulkan` drop), and `SYS:NGX-11` (live `create_dlss_sr` + pre-FFI `read_write=false` and subrect validation).
+- `BK:PROFILE`: added `criterion` `hot_paths` benches (`nv-loader`, `cuda-core-ext`, `nv-kit`) with release baselines (`diag::is_enabled` 2.73 ns, `teardown::check` 2.63 ns, `glob_match` 720 ns, `diag_gpu_alloc_free_pair` 724 ns, `media::psnr_u8` 1080p 2.68 ms / 737.5 MiB/s, `unpack_pitched_rgba8_1080p` 937 µs / 8.25 GiB/s, `ptx_cache_key_128_32kib` 49.6 µs / 618.7 MiB/s, `mp4_muxer_write_16kib_pframe` 45.4 µs / 344.5 MiB/s).
+- `REV:W1` & `REV:W2`: analytical source audit confirmed every Wave 1 P0 test assertion depends directly on its fixed line (`cublas::Handle::bind_stream` cache-hit bind & workspace retention, `cufft::Plan` `!Sync` + scratch lifetime, `optix::InstanceBuffer` fence/growth, `nv-wgpu::InteropSemaphore` drop order, `curand` `enqueue_leased`) and `nv-wgpu` performs zero raw `vkQueueSubmit` calls (all barriers/raw Vulkan work flow through `submit_vulkan_raw` + `wgpu::Queue::submit` with rollback on failed signal staging and `catch_unwind` `DeviceLost` handling).
+- `LDR:L-31a`: recorded as ADR-28 below (keep leaf-first sibling preload + `adopt` over process-global `AddDllDirectory`/`SetDllDirectory`).
+- `nv-demo` NURBS Astral Rain Veil: replaced the static satin-gold filigree cylinder with a sculpted periodic bicubic NURBS hyperboloid warped in smooth 3D noisy space (`48 × 12` triangles, exact analytical $C^2$ NURBS normals in `__closesthit__hit`, 32-phase Hardware OMM streaming astral rain via `Accel::refit_triangles`, synchronized `__anyhit__omm`, iridescent Fresnel shading, live RTX GPU test `optix_nurbs_astral_rain_veil_omm_and_anyhit_render`, and fresh `~/.cargo/bin/nv-demo.exe`).
 
 Closed on 2026-12-12 (CI/CD Remediation, `434ca96..3a67b7c`): `CI:EXEC` (live GitHub Actions run `49034508039` 5/5 GREEN: `check (ubuntu-latest)` 30s, `check (windows-latest)` 2m51s, `cargo deny` 20s, `device build (cargo oxide)` 5m31s, `workspace (windows-latest)` 13m28s, plus `Deploy Docs to GitHub Pages` `49034507942` 19s).
 
@@ -141,6 +137,7 @@ Newest decisions last. Operator delegated design decisions to the lead on 2026-1
 | 25 | RT pass is 98 % of the frame; the only available lever is the shader, which needs Nsight Compute and can change the image. | No speculative shader change; recorded as `PERF:RT`. | Host-side micro-optimisation: under 3 % of the frame, no measurable gain. |
 | 26 | `cargo deny` licenses: crates without a `license` field. | Do not invent a license; per-crate exceptions only for real third-party licenses (`clipboard-win`, `error-code`, `epaint_default_fonts`). | A blanket `clarify` for the operator's crates: asserts a license nobody chose. |
 | 27 | `nv-demo` accumulated 14 private `ssoj13/*` git dependencies (`csg-rs`, `exr-rs`, `fnav-rs`, `camera-rs`, `appbus-rs`, `egui-widgets-rs`), blocking clean open-source CI and vendoring of `nv-rs`. | Extract the analytical pure-CSG OptiX 9 engine and desktop studio into companion repo `csg-render-rs` (`csg-render-optix` headless zero-UI library + `csg-studio` binary, `528d204`), shrink `nv-rs` `nv-demo` to a self-contained open-source classic RTX showcase, switch `cuda-core-ext` dev-dep `gpu-info-rs` to crates.io, and restrict `deny.toml` `allow-git` to `["https://github.com/NVIDIA/cuda-rust.git"]`. | Keep private git deps behind feature flags inside `nv-rs`: `Cargo.lock` and `cargo deny` would still carry private SSH URLs and proprietary crates. |
+| 28 | `cudnn64_9.dll` dynamically loads split companion DLLs (`cudnn_graph64_9.dll`, `cudnn_ops64_9.dll`, `cudnn_cnn64_9.dll`, ...) by bare filename on Windows (`LDR:L-31a`). | Keep leaf-first eager `preload_siblings` (`crates/cudnn-sys/src/cudnn_sys.rs`) paired with the `loaded_copy` `adopt` hook so siblings resolve deterministically from the exact chosen cuDNN directory without mutating process-global loader state. | `SetDllDirectoryW` / `AddDllDirectory`: alters DLL resolution globally for unrelated host plugins/wheels, is not thread-safe against concurrent `LoadLibrary`, and risks silent ABI shadowing; lazy per-feature loading fails mid-inference when a cuDNN 9 graph plan opens an unexpected sub-library. |
 
 ## 4. Done history
 

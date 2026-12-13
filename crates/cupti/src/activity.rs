@@ -22,7 +22,8 @@
 //! same teardown without panicking, keeping any CUPTI failure with its real `CUptiResult` in
 //! `cuda_core_ext::teardown` (`Library::Cupti`) and any failed context bind on
 //! `cuda_core::Context::record_err`. When the last live profiler closes or drops, undrained
-//! records are discarded so the next session starts empty.
+//! records, drop counts, and any unreported callback panic are discarded so the next session
+//! starts clean.
 
 use crate::{Error, Result, check, ensure_loaded, panic_payload_to_string, sys};
 use cuda_core::Context;
@@ -483,6 +484,20 @@ pub struct ActivityProfiler {
     closed: bool,
 }
 
+fn finish_session_if_last(refs: &mut KindRefs) -> Option<String> {
+    refs.live = refs.live.saturating_sub(1);
+    if refs.live == 0 {
+        // No profiler is left to drain what the flush above delivered; discard it so the next
+        // profiler does not report records, drop counts, or a callback panic of a finished session.
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.records.clear();
+        st.dropped = 0;
+        st.panic_msg.take()
+    } else {
+        None
+    }
+}
+
 impl ActivityProfiler {
     /// Registers the global CUPTI activity buffer callbacks (idempotent across instances) and
     /// returns an [`ActivityProfiler`] whose CUPTI calls bind `cuda` first.
@@ -627,17 +642,14 @@ impl ActivityProfiler {
         {
             first_err = Err(err);
         }
-        refs.live = refs.live.saturating_sub(1);
-        if refs.live == 0 {
-            // No profiler is left to drain what the flush above delivered; discard it so the next
-            // profiler does not report records and drop counts of a finished session.
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.records.clear();
-            st.dropped = 0;
-        }
+        let finished_panic = finish_session_if_last(&mut refs);
         drop(refs);
         if first_err.is_ok() {
-            first_err = self.check_callback_panic();
+            if let Some(msg) = finished_panic {
+                first_err = Err(Error::CallbackPanicked(msg));
+            } else {
+                first_err = self.check_callback_panic();
+            }
         }
         first_err
     }
@@ -676,14 +688,9 @@ impl Drop for ActivityProfiler {
             rc as i64,
             sys::CUptiResult_CUPTI_SUCCESS as i64,
         );
-        refs.live = refs.live.saturating_sub(1);
-        if refs.live == 0 {
-            // No profiler is left to drain what the flush above delivered; discard it so the next
-            // profiler does not report records and drop counts of a finished session.
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            st.records.clear();
-            st.dropped = 0;
-        }
+        // Discard any unreported callback panic when the last live profiler drops so the next
+        // session starts clean (callers that need the panic message call `close()`).
+        drop(finish_session_if_last(&mut refs));
     }
 }
 
@@ -769,5 +776,52 @@ mod tests {
                 correlation_id: 4,
             }
         );
+    }
+
+    #[test]
+    fn finish_session_clears_panic_msg_only_when_last_profiler_exits() {
+        // CUPTI:PANIC-RESET: a callback panic must stay visible while another profiler is live,
+        // and must be cleared once the last live profiler exits (both `Drop` and `close()` error
+        // paths) so a subsequent session never inherits a stale `CallbackPanicked`.
+        let mut refs = KindRefs {
+            live: 2,
+            enabled: Vec::new(),
+        };
+        {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.records.push(ActivityRecord::Kernel {
+                name: String::new(),
+                start_ns: 1,
+                end_ns: 2,
+                device_id: 0,
+                context_id: 0,
+                stream_id: 0,
+                correlation_id: 1,
+            });
+            st.dropped = 7;
+            st.panic_msg = Some("simulated callback panic".to_string());
+        }
+
+        // First profiler exits while another is still live (`2 -> 1`): state stays intact.
+        assert_eq!(finish_session_if_last(&mut refs), None);
+        assert_eq!(refs.live, 1);
+        {
+            let st = state().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(st.records.len(), 1);
+            assert_eq!(st.dropped, 7);
+            assert_eq!(st.panic_msg.as_deref(), Some("simulated callback panic"));
+        }
+
+        // Last profiler exits (`1 -> 0`): records, dropped count, and panic_msg are all cleared,
+        // and the caller receives the panic message (used by `close()` when `first_err.is_ok()`).
+        let taken = finish_session_if_last(&mut refs);
+        assert_eq!(taken.as_deref(), Some("simulated callback panic"));
+        assert_eq!(refs.live, 0);
+        {
+            let st = state().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(st.records.is_empty());
+            assert_eq!(st.dropped, 0);
+            assert_eq!(st.panic_msg, None);
+        }
     }
 }

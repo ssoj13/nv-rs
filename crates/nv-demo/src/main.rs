@@ -2,7 +2,7 @@
 //!
 //! **What.** Runs a 60 Hz paced `winit` + `nv-wgpu` + `egui` viewport hosting the background
 //! OptiX 9 Classic RTX path tracer (Hero SDF Fractals, scratched metal floor, orbiting glass
-//! satellites, neon ring, dual-GAS hardware Opacity Micro-Map filigree halo, OptiX 9 SER, OptiX
+//! satellites, neon ring, dual-GAS hardware Opacity Micro-Map parametric NURBS astral rain veil, OptiX 9 SER, OptiX
 //! AI Denoiser, optional `#[cfg(feature = "ngx")]` DLSS SR & RR, cuFFT 2D diffraction bloom,
 //! NVRTC hot-reload, NVENC MP4 recording, nvJPEG/PNG still capture, and NVML/CUPTI telemetry).
 //! **Why.** Provides a crisp, zero-private-dependency showcase proving every NVIDIA wrapper crate

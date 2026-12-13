@@ -17,5 +17,12 @@ thiserror.workspace = true
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [lints]
 workspace = true

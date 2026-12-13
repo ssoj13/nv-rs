@@ -32,6 +32,11 @@ cuda-bindings = { workspace = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }
+criterion.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false
 
 [build-dependencies]
 cc = "1"

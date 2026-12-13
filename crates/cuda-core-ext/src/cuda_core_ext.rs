@@ -22,6 +22,8 @@
 //! - [`lease`] — keeps buffers allocated until work a native library queued on them completes.
 //! - [`identity`] — the one context / stream identity rule (by value, not by `Arc`).
 //! - [`scratch`] — the one reusable, budget-bounded, stream-ordered device workspace.
+//! - [`span`] — the one `DeviceSpan` / `DeviceSpanMut` contract shared by `cudnn`, `nccl`, and
+//!   `cufile`.
 //! - [`media`] — 4:2:0 frame geometry, pitched 2D copies, PSNR and error-detail text shared by the
 //!   video and image wrapper crates.
 //! - [`teardown`] — the process-wide sink for native teardown failures in `Drop`.
@@ -45,6 +47,7 @@ pub mod identity;
 pub mod lease;
 pub mod media;
 pub mod scratch;
+pub mod span;
 pub mod sparse;
 pub mod teardown;
 pub mod texture;
@@ -61,6 +64,7 @@ pub use host::{HostRegistration, ManagedBuffer, MappedPinnedBuffer};
 pub use identity::{same_context, same_stream};
 pub use lease::{Access, enqueue_leased};
 pub use scratch::{Scratch, ScratchError};
+pub use span::{DeviceSpan, DeviceSpanMut};
 pub use sparse::{SparseProperties, TilePool, sparse_arrays_supported};
 pub use teardown::{Drained, Library, TeardownError};
 pub use texture::{AddressMode, FilterMode, SurfaceObject, TextureDesc, TextureObject};

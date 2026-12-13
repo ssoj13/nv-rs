@@ -7,7 +7,7 @@
 // - Orbiting dielectric glass satellites (analytic sphere or triangle mesh, Beer-Lambert absorption,
 //   Schlick Fresnel, TIR, and split glass-pass budget).
 // - Emissive pulsing neon accent ring.
-// - Dual-GAS Opacity Micro-Map (OMM) perforated satin-gold filigree halo with matching `__anyhit__omm`.
+// - Dual-GAS Opacity Micro-Map (OMM) parametric NURBS astral rain veil with 32-phase live refit & matching `__anyhit__omm`.
 // - OptiX 9 Shader Execution Reordering (`optixTraverse` / `optixReorder` / `optixInvoke`).
 // - 5 procedural HDR skies, thin-lens Depth of Field, per-instance classic motion vectors, and
 //   full AOV outputs (Beauty, Albedo, Normal, Depth, Motion, Diffuse/Specular Albedo) for OptiX
@@ -56,7 +56,7 @@ struct Params {
     float sun_dir[4];                          // offset 352 (xyz, fractal roughness in .w)
     float floor_params[4];                     // offset 368 [roughness, scratch, scale, metallic]
     float sky_params[4];                       // offset 384 [sky_intensity, 0, horizon_haze, sky_mode]
-    float glass_params[4];                     // offset 400 [ior, absorption, roughness, 0]
+    float glass_params[4];                     // offset 400 [ior, absorption, roughness, omm_phase]
     float env_params[8];                       // offset 416
 };
 
@@ -989,11 +989,49 @@ extern "C" __global__ void __raygen__render() {
                 rough = fmaxf(0.03f, fminf(0.88f, f_rough + 0.18f * (1.0f - patina) + 0.22f * groove));
                 metallic = fmaxf(0.0f, fminf(1.0f, f_metal * (1.0f - groove * 0.25f)));
             } else if (inst_id == 4u) {
-                // Brushed satin-gold OMM filigree halo
-                float brush = fbm2(hit_pos.y * 28.0f, atan2f(hit_pos.z, hit_pos.x) * 14.0f);
-                base_col = make_float3(0.74f + 0.14f * brush, 0.56f + 0.12f * brush, 0.26f + 0.08f * brush);
-                metallic = 0.88f;
-                rough = 0.16f + 0.10f * (1.0f - brush);
+                // Parametric NURBS hyperboloid with cascading luminous astral rain (OMM / Any-Hit)
+                float cell_u = (float)(p5 & 0xFFFFu) * (1.0f / 65535.0f);
+                float cell_v = (float)((p5 >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
+                unsigned int quad = p7 >> 1u;
+                unsigned int col = quad % 48u;
+                unsigned int row = quad / 48u;
+                unsigned int base_phase = ((unsigned int)params.glass_params[3]) & 31u;
+                unsigned int col_off = (col * 13u + col * col * 5u) & 31u;
+                float phase_norm = (float)((base_phase + col_off) & 31u) * (1.0f / 32.0f);
+                float vs = cell_v + phase_norm;
+                vs -= floorf(vs);
+
+                // Measure proximity to each falling droplet's leading head for hot luminous tips.
+                float h0 = vs - 0.12f; h0 -= floorf(h0);
+                float h1 = vs - 0.48f; h1 -= floorf(h1);
+                float h2 = vs - 0.78f; h2 -= floorf(h2);
+                float head_t = (cell_u < 0.35f) ? h0 : ((cell_u < 0.68f) ? h1 : h2);
+                float head_hot = expf(-head_t * 14.0f);
+                float tail_fade = expf(-head_t * 3.2f);
+                float v_global = ((float)row + cell_v) * (1.0f / 12.0f);
+                float env_fade = sinf(fminf(1.0f, fmaxf(0.0f, v_global)) * 3.14159265f);
+                float ndotv = fmaxf(0.0f, f3_dot(n, f3_mul(dir, -1.0f)));
+                float fres = powf(1.0f - ndotv, 2.2f);
+
+                // Iridescent astral palette: deep sapphire-violet -> electric cyan/emerald -> hot white-gold tips.
+                float hue_wave = 0.5f + 0.5f * sinf((float)col * 0.42f - params.time * 1.3f + v_global * 4.5f);
+                float3 col_sapphire = make_float3(0.18f, 0.45f, 1.35f);
+                float3 col_emerald  = make_float3(0.12f, 1.45f, 1.15f);
+                float3 col_tip      = make_float3(2.40f, 2.05f, 1.25f);
+                float3 body_col = f3_add(f3_mul(col_sapphire, 1.0f - hue_wave), f3_mul(col_emerald, hue_wave));
+                float3 rain_rad = f3_add(
+                    f3_mul(body_col, (0.55f + 1.35f * tail_fade + 0.85f * fres) * (0.45f + 0.55f * env_fade)),
+                    f3_mul(col_tip, head_hot * 2.10f)
+                );
+
+                sample_col = f3_add(sample_col, f3_mul3(throughput, rain_rad));
+                base_col = make_float3(
+                    fminf(1.0f, rain_rad.x * 0.42f),
+                    fminf(1.0f, rain_rad.y * 0.42f),
+                    fminf(1.0f, rain_rad.z * 0.42f)
+                );
+                metallic = 0.72f;
+                rough = 0.12f;
             } else {
                 // Hero SDF fractal
                 metallic = params.fractal_r1[0];
@@ -1137,16 +1175,107 @@ extern "C" __global__ void __closesthit__shadow() {
     optixSetPayload_0(1u);
 }
 
+// Periodic cubic B-spline basis matching `nurbs_veil_eval` in renderer.rs.
+static __forceinline__ __device__ void cubic_bspline_weights_dev(float t, float w[4]) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    float omt = 1.0f - t;
+    w[0] = (omt * omt * omt) * (1.0f / 6.0f);
+    w[1] = (3.0f * t3 - 6.0f * t2 + 4.0f) * (1.0f / 6.0f);
+    w[2] = (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * (1.0f / 6.0f);
+    w[3] = t3 * (1.0f / 6.0f);
+}
+
+// Exact rational bicubic NURBS hyperboloid in noisy space; matches `nurbs_veil_eval` in renderer.rs.
+static __forceinline__ __device__ float3 nurbs_veil_eval_dev(float u, float v) {
+    const int NC_U = 12;
+    const int NC_V = 5;
+    const float PROF_Y[5] = { -1.22f, -0.55f, 0.18f, 0.98f, 1.85f };
+    const float PROF_R[5] = {  2.62f,  2.06f, 1.88f, 2.22f, 2.86f };
+    const float PROF_W[5] = {  1.00f,  1.15f, 1.48f, 1.15f, 1.00f };
+    const float TAU = 6.28318530718f;
+
+    float uf = u - floorf(u);
+    float su = uf * (float)NC_U;
+    int seg_u = ((int)floorf(su)) % NC_U;
+    float bu[4];
+    cubic_bspline_weights_dev(su - floorf(su), bu);
+
+    float vc = fminf(1.0f, fmaxf(0.0f, v));
+    float sv = vc * (float)(NC_V - 1);
+    int seg_v = (int)floorf(sv);
+    if (seg_v > NC_V - 2) seg_v = NC_V - 2;
+    float bv[4];
+    cubic_bspline_weights_dev(sv - (float)seg_v, bv);
+
+    float3 num = make_float3(0.0f, 0.0f, 0.0f);
+    float den = 0.0f;
+    for (int ku = 0; ku < 4; ++ku) {
+        int iu = (seg_u + NC_U - 1 + ku) % NC_U;
+        float cu = (float)iu * (1.0f / (float)NC_U);
+        float theta_base = TAU * cu;
+        for (int kv = 0; kv < 4; ++kv) {
+            int iv = seg_v + kv - 1;
+            if (iv < 0) iv = 0;
+            if (iv > NC_V - 1) iv = NC_V - 1;
+            float cv = (float)iv * (1.0f / (float)(NC_V - 1));
+            float twist = 0.42f * (cv - 0.5f) + 0.12f * sinf(2.0f * theta_base + 3.0f * cv);
+            float theta = theta_base + twist;
+            float noise_r = 0.24f * sinf(3.0f * theta_base + 2.4f * cv)
+                + 0.12f * cosf(5.0f * theta_base - 4.1f * cv)
+                + 0.06f * sinf(2.0f * theta_base - 5.2f * cv);
+            float noise_y = 0.13f * cosf(3.0f * theta_base - 2.2f * cv)
+                + 0.06f * sinf(4.0f * theta_base + 3.5f * cv);
+            float r = PROF_R[iv] + noise_r;
+            float y = PROF_Y[iv] + noise_y * (0.35f + 0.65f * (1.0f - fabsf(2.0f * cv - 1.0f)));
+            float w = bu[ku] * bv[kv] * PROF_W[iv];
+            num.x += r * cosf(theta) * w;
+            num.y += y * w;
+            num.z += r * sinf(theta) * w;
+            den += w;
+        }
+    }
+    float inv = (den > 1e-6f) ? (1.0f / den) : 1.0f;
+    return f3_mul(num, inv);
+}
+
 extern "C" __global__ void __closesthit__hit() {
     OptixTraversableHandle gas = optixGetGASTraversableHandle();
     unsigned int prim_idx = optixGetPrimitiveIndex();
     unsigned int sbt_idx = optixGetSbtGASIndex();
-    float3 tri[3];
-    optixGetTriangleVertexData(gas, prim_idx, sbt_idx, 0.0f, tri);
+    unsigned int raw_inst = optixGetInstanceId();
+    unsigned int inst_id = raw_inst & 0xFFu;
 
-    float3 e1 = f3_sub(tri[1], tri[0]);
-    float3 e2 = f3_sub(tri[2], tri[0]);
-    float3 obj_n = f3_norm(f3_cross(e1, e2));
+    float3 obj_n;
+    unsigned int packed_p5 = 0xFFE0E0E0u;
+    if (inst_id == 4u) {
+        // Smooth analytical C^2 normal from the parametric NURBS hyperboloid + pack cell (u, v).
+        float2 bary = optixGetTriangleBarycentrics();
+        unsigned int odd = prim_idx & 1u;
+        float u_cell = odd ? bary.x : (bary.x + bary.y);
+        float v_cell = odd ? (bary.x + bary.y) : bary.y;
+        unsigned int quad = prim_idx >> 1u;
+        unsigned int col = quad % 48u;
+        unsigned int row = quad / 48u;
+        float ug = ((float)col + u_cell) * (1.0f / 48.0f);
+        float vg = ((float)row + v_cell) * (1.0f / 12.0f);
+        const float eps = 0.002f;
+        float3 du = f3_sub(nurbs_veil_eval_dev(ug + eps, vg), nurbs_veil_eval_dev(ug - eps, vg));
+        float3 dv = f3_sub(
+            nurbs_veil_eval_dev(ug, fminf(1.0f, vg + eps)),
+            nurbs_veil_eval_dev(ug, fmaxf(0.0f, vg - eps))
+        );
+        obj_n = f3_norm(f3_cross(du, dv));
+        unsigned int pu = (unsigned int)(fminf(1.0f, fmaxf(0.0f, u_cell)) * 65535.0f + 0.5f);
+        unsigned int pv = (unsigned int)(fminf(1.0f, fmaxf(0.0f, v_cell)) * 65535.0f + 0.5f);
+        packed_p5 = (pu & 0xFFFFu) | ((pv & 0xFFFFu) << 16u);
+    } else {
+        float3 tri[3];
+        optixGetTriangleVertexData(gas, prim_idx, sbt_idx, 0.0f, tri);
+        float3 e1 = f3_sub(tri[1], tri[0]);
+        float3 e2 = f3_sub(tri[2], tri[0]);
+        obj_n = f3_norm(f3_cross(e1, e2));
+    }
     float3 world_n = f3_norm(optixTransformNormalFromObjectToWorldSpace(obj_n));
 
     optixSetPayload_0(1u);
@@ -1154,35 +1283,61 @@ extern "C" __global__ void __closesthit__hit() {
     optixSetPayload_2(__float_as_uint(world_n.x));
     optixSetPayload_3(__float_as_uint(world_n.y));
     optixSetPayload_4(__float_as_uint(world_n.z));
-    optixSetPayload_5(0xFFE0E0E0u);
-    optixSetPayload_6(optixGetInstanceId());
+    optixSetPayload_5(packed_p5);
+    optixSetPayload_6(raw_inst);
     optixSetPayload_7(prim_idx);
 }
 
-// Exact 1-Lipschitz 2D SDF for the perforated filigree halo band; matches `filigree_sdf` in renderer.rs.
-static __forceinline__ __device__ float filigree_sdf(float u, float v) {
-    float d_border = fminf(v, 1.0f - v) - 0.06f;
-    float s1 = u * 2.0f + v * 2.0f;
-    float f1 = s1 - floorf(s1);
-    float d_diag1 = (fabsf(f1 - 0.5f) - 0.075f) * 0.35355339f;
-    float s2 = u * 2.0f - v * 2.0f + 4.0f;
-    float f2 = s2 - floorf(s2);
-    float d_diag2 = (fabsf(f2 - 0.5f) - 0.075f) * 0.35355339f;
-    float dx = u - 0.5f;
-    float dy = v - 0.5f;
-    float d_ring = fabsf(sqrtf(dx * dx + dy * dy) - 0.30f) - 0.042f;
-    float cu = fminf(u, 1.0f - u);
-    float cv = fminf(v, 1.0f - v);
-    float d_corner = fabsf(sqrtf(cu * cu + cv * cv) - 0.22f) - 0.036f;
-    return fminf(d_border, fminf(fminf(d_diag1, d_diag2), fminf(d_ring, d_corner)));
+// Exact 1-Lipschitz periodic tapered raindrop SDF; matches `rain_streak_sdf` in renderer.rs.
+static __forceinline__ __device__ float rain_streak_sdf(
+    float u, float v, float u_c, float v_head, float len, float r_head, float r_tail
+) {
+    float du = u - u_c;
+    float dv = v - v_head;
+    dv -= floorf(dv);
+    float t0 = fminf(len, fmaxf(0.0f, dv));
+    float rad0 = r_head + (r_tail - r_head) * (t0 / len);
+    float dy0 = dv - t0;
+    float d0 = sqrtf(du * du + dy0 * dy0) - rad0;
+
+    float y1 = dv - 1.0f;
+    float t1 = fminf(len, fmaxf(0.0f, y1));
+    float rad1 = r_head + (r_tail - r_head) * (t1 / len);
+    float dy1 = y1 - t1;
+    float d1 = sqrtf(du * du + dy1 * dy1) - rad1;
+    return fminf(d0, d1);
+}
+
+// Exact 1-Lipschitz 2D SDF for cascading mystical astral rain; matches `astral_rain_sdf` in renderer.rs.
+static __forceinline__ __device__ float astral_rain_sdf(float u, float v, float phase_norm) {
+    float vs = v + phase_norm;
+    vs -= floorf(vs);
+    float d0 = rain_streak_sdf(u, vs, 0.18f, 0.12f, 0.50f, 0.052f, 0.013f);
+    float d1 = rain_streak_sdf(u, vs, 0.52f, 0.48f, 0.44f, 0.048f, 0.012f);
+    float d2 = rain_streak_sdf(u, vs, 0.84f, 0.78f, 0.48f, 0.046f, 0.012f);
+
+    float du0 = u - 0.35f;
+    float sv0 = vs - 0.82f; sv0 -= floorf(sv0); if (sv0 > 0.5f) sv0 -= 1.0f;
+    float s0 = sqrtf(du0 * du0 + sv0 * sv0) - 0.028f;
+
+    float du1 = u - 0.68f;
+    float sv1 = vs - 0.24f; sv1 -= floorf(sv1); if (sv1 > 0.5f) sv1 -= 1.0f;
+    float s1 = sqrtf(du1 * du1 + sv1 * sv1) - 0.026f;
+
+    return fminf(fminf(d0, d1), fminf(d2, fminf(s0, s1)));
 }
 
 extern "C" __global__ void __anyhit__omm() {
     float2 bary = optixGetTriangleBarycentrics();
-    unsigned int odd = optixGetPrimitiveIndex() & 1u;
+    unsigned int prim_idx = optixGetPrimitiveIndex();
+    unsigned int odd = prim_idx & 1u;
     float u = odd ? bary.x : (bary.x + bary.y);
     float v = odd ? (bary.x + bary.y) : bary.y;
-    if (filigree_sdf(u, v) > 0.0f) {
+    unsigned int col = (prim_idx >> 1u) % 48u;
+    unsigned int base_phase = ((unsigned int)params.glass_params[3]) & 31u;
+    unsigned int col_off = (col * 13u + col * col * 5u) & 31u;
+    float phase_norm = (float)((base_phase + col_off) & 31u) * (1.0f / 32.0f);
+    if (astral_rain_sdf(u, v, phase_norm) > 0.0f) {
         optixIgnoreIntersection();
     }
 }

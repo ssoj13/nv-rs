@@ -19,11 +19,12 @@
 pub mod handle;
 
 use std::fmt;
-use std::sync::Arc;
 
-use cuda_core::{Context, DeviceBuffer, DeviceBufferView};
+#[cfg(target_os = "linux")]
+use cuda_core::Context;
 use thiserror::Error;
 
+pub use cuda_core_ext::{DeviceSpan, DeviceSpanMut};
 pub use handle::{
     AsyncIoSlot, BufRegisterFlags, DriverProperties, DriverSession, FileHandle, NvfsProperties,
     RegisteredBuffer, RegisteredStream, StreamFlags,
@@ -339,146 +340,6 @@ pub(crate) fn record_teardown_cufile(
     }
 }
 
-mod sealed {
-    use super::*;
-
-    pub trait Sealed {}
-
-    impl<T> Sealed for DeviceBuffer<T> {}
-    impl<T> Sealed for DeviceBufferView<'_, T> {}
-    impl<T: DeviceSpan + ?Sized> Sealed for &mut T {}
-    impl<T: DeviceSpan + ?Sized> Sealed for Arc<T> {}
-    impl<B: DeviceSpan> Sealed for RegisteredBuffer<B> {}
-}
-
-/// Read-only device span accepted by cuFile write operations (`DeviceBuffer<T>`,
-/// `DeviceBufferView<'_, T>`, or [`RegisteredBuffer`]).
-///
-/// # Safety Invariant & Obligations
-/// This trait is sealed via the internal [`sealed::Sealed`] supertrait and cannot be implemented
-/// by external or downstream crates. This guarantees that:
-/// - **Allocation validity**: [`cu_deviceptr`](DeviceSpan::cu_deviceptr) points to a genuinely
-///   allocated CUDA device memory region in [`context`](DeviceSpan::context).
-/// - **Extent bounds**: The allocation contains at least [`num_bytes`](DeviceSpan::num_bytes)
-///   contiguous, allocated bytes accessible to cuFile driver operations.
-/// - **Lifetime**: The allocation remains alive and stationary for the duration of synchronous
-///   or stream-ordered async transfers referencing this span.
-/// - **Context association**: [`context`](DeviceSpan::context) is the exact CUDA [`Context`] that owns
-///   the allocation and matches the file handle and stream.
-///
-/// Downstream code cannot fabricate untrusted device spans with arbitrary addresses or lengths:
-/// ```compile_fail
-/// struct FabricatedSpan;
-/// impl cufile::DeviceSpan for FabricatedSpan {
-///     fn context(&self) -> &std::sync::Arc<cuda_core::Context> { unimplemented!() }
-///     fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr { 0xdeadbeef }
-///     fn num_bytes(&self) -> usize { 1024 * 1024 }
-/// }
-/// ```
-pub trait DeviceSpan: sealed::Sealed {
-    /// Owning CUDA context.
-    fn context(&self) -> &Arc<Context>;
-    /// Base CUDA device pointer.
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr;
-    /// Byte length of the device region.
-    fn num_bytes(&self) -> usize;
-}
-
-/// Mutable device span accepted by cuFile read operations (`DeviceBuffer<T>`, `&mut` of a
-/// mutable span, or [`RegisteredBuffer`] over one).
-///
-/// # Safety Invariant & Obligations
-/// This trait extends [`DeviceSpan`] and is sealed via the internal [`sealed::Sealed`] supertrait.
-/// External crates cannot implement this trait, preventing untrusted code from manufacturing
-/// destination buffers for cuFile read operations.
-///
-/// Implementors represent valid, writable device memory that the holder owns exclusively.
-/// Shared handles are deliberately excluded: a `DeviceBufferView` borrows its parent through `&`
-/// and an [`Arc`] can be cloned, so a cuFile DMA write through either would race with readers
-/// that cuda-core's access tracker cannot see.
-///
-/// ```compile_fail
-/// fn assert_mut<T: cufile::DeviceSpanMut>() {}
-/// assert_mut::<cuda_core::DeviceBufferView<'static, u8>>();
-/// ```
-///
-/// ```compile_fail
-/// fn assert_mut<T: cufile::DeviceSpanMut>() {}
-/// assert_mut::<std::sync::Arc<cuda_core::DeviceBuffer<u8>>>();
-/// ```
-///
-/// Downstream code cannot fabricate untrusted mutable device spans:
-/// ```compile_fail
-/// struct FabricatedSpanMut;
-/// impl cufile::DeviceSpan for FabricatedSpanMut {
-///     fn context(&self) -> &std::sync::Arc<cuda_core::Context> { unimplemented!() }
-///     fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr { 0xdeadbeef }
-///     fn num_bytes(&self) -> usize { 1024 * 1024 }
-/// }
-/// impl cufile::DeviceSpanMut for FabricatedSpanMut {}
-/// ```
-pub trait DeviceSpanMut: DeviceSpan {}
-
-impl<T> DeviceSpan for DeviceBuffer<T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBuffer::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBuffer::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBuffer::num_bytes(self)
-    }
-}
-
-impl<T> DeviceSpanMut for DeviceBuffer<T> {}
-
-impl<T> DeviceSpan for DeviceBufferView<'_, T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBufferView::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBufferView::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBufferView::num_bytes(self)
-    }
-}
-
-impl<T: DeviceSpan + ?Sized> DeviceSpan for &mut T {
-    fn context(&self) -> &Arc<Context> {
-        (**self).context()
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        (**self).cu_deviceptr()
-    }
-
-    fn num_bytes(&self) -> usize {
-        (**self).num_bytes()
-    }
-}
-
-impl<T: DeviceSpanMut + ?Sized> DeviceSpanMut for &mut T {}
-
-impl<T: DeviceSpan + ?Sized> DeviceSpan for Arc<T> {
-    fn context(&self) -> &Arc<Context> {
-        (**self).context()
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        (**self).cu_deviceptr()
-    }
-
-    fn num_bytes(&self) -> usize {
-        (**self).num_bytes()
-    }
-}
-
 /// Returns the loaded `libcufile` library version integer.
 pub fn version() -> Result<i32> {
     #[cfg(target_os = "linux")]
@@ -499,6 +360,8 @@ pub fn version() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuda_core::{Context, DeviceBuffer, DeviceBufferView};
+    use std::sync::Arc;
 
     #[test]
     fn t0_status_and_io_ret_decoding() {

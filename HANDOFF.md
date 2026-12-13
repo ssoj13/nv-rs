@@ -1,4 +1,4 @@
-# HANDOFF - resume pointer (updated 2026-11-30)
+# HANDOFF - resume pointer (updated 2026-12-12)
 
 Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The pure-CSG geometry engine, OptiX 9 renderer (`csg-render-optix`), desktop studio (`csg-studio`), and flight bridge (`csg-flight-nav`) are unified in companion repository **`csg-rs`** (`ssoj13/csg-rs`, 32-crate acyclic monorepo).
 
@@ -16,8 +16,9 @@ Read [`PLAN.md`](PLAN.md) first (status, open items, ADRs, gate commands). The p
 ## Exact resume point
 
 - [x] **Open-Source Split, Core/Python Hardening & Post-Split `/bughunt` Gate (2026-11-29..30)**: `nv-rs@9b9eb94` gated 100% GREEN (`409` release unit + `4` RTX GPU tests incl. live NVRTC `FftBloomPass`, `cargo deny check` PASS, 0 `ssoj13` deps, fresh `~/.cargo/bin/nv-demo.exe`); companion `csg-rs` 32-crate unification & docs synced; `HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `W7.1`, `DPY:P17`, `APP:F21`, `RAIL:ROLL`, and `DENY:LIC` closed.
-- [x] **CI/CD Remediation & Live GitHub Actions Gate (2026-12-12, `434ca96..3a67b7c`)**: `CI:EXEC` closed — GitHub Actions `CI` run `49034508039` 5/5 GREEN (`check (ubuntu-latest)`, `check (windows-latest)`, `cargo deny`, `device build (cargo oxide)`, `workspace (windows-latest)`) + `Deploy Docs to GitHub Pages` `49034507942` GREEN.
-- [ ] **Remaining `nv-rs` Open Items (`PLAN.md` Section 2)**: `VIS:DEMO` (interactive visual check of slim `nv-demo`), `LNX:ALL` (live Linux NCCL/cuFile runtime), `SYS:NGX-HARNESS`, `PREBUILT:REGEN`, `BK:SANITIZER` (`compute-sanitizer`), `BK:SPAN-TRAIT`, `BK:PROFILE`, `CUPTI:PANIC-RESET`.
+- [x] **CI/CD Remediation & Live GitHub Actions Gate (2026-12-12, `434ca96..6939871`)**: `CI:EXEC` closed — GitHub Actions `CI` 5/5 GREEN + `Deploy Docs to GitHub Pages` GREEN; 6 generated vector/WebP visual assets embedded across `README.md` and Starlight `docs/`.
+- [x] **M1..M6 Hardening, Audit & `nv-demo` NURBS Astral Rain OMM Veil (2026-12-12)**: Closed `CUPTI:PANIC-RESET`, `GPU:RERUN` (**169/169** live RTX 3080 Ti GPU tests PASS), `BK:SANITIZER` (`compute-sanitizer` memcheck/synccheck/racecheck 0 errors/hazards), `BK:SPAN-TRAIT` (`cuda_core_ext::span::{DeviceSpan, DeviceSpanMut}` SSOT), `SYS:NGX-HARNESS` (live `ash` Vulkan NGX harness **2/2 PASS**), `BK:PROFILE` (`criterion` release baselines), `REV:W1`/`REV:W2` analytical audits, `LDR:L-31a` (ADR-28), and `nv-demo` parametric NURBS hyperboloid astral rain OMM veil + fresh `~/.cargo/bin/nv-demo.exe`.
+- [ ] **Remaining `nv-rs` Open Items (`PLAN.md` Section 2 — 5 external/human-blocked)**: `VIS:DEMO` (interactive visual check of `nv-demo` NURBS astral rain veil), `LNX:ALL` (live Linux NCCL/cuFile runtime), `PREBUILT:REGEN` (newer SDKs), `DEV:FORK` (upstream `NVIDIA/cuda-rust` tracking), `DPY:DLPACK-WAIT` (upstream `cuda-core` private write events).
 
 ## Operator rules
 

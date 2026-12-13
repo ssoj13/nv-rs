@@ -1,7 +1,7 @@
 //! Asynchronous OptiX 9 Classic RTX Showcase path-tracing engine and worker thread.
 //!
 //! **What.** Owns [`OptixRig`] (OptiX 9 pipeline with SER, dual-GAS hardware Opacity Micro-Map
-//! filigree halo, Hero SDF Fractal, scratched metal floor, orbiting glass satellites, neon ring,
+//! parametric NURBS astral rain veil, Hero SDF Fractal, scratched metal floor, orbiting glass satellites, neon ring,
 //! OptiX AI Denoiser, cuFFT 2D diffraction bloom, CUDA ACES/scRGB tonemapper, and DLSS-RR FP16
 //! AOV packer) plus [`RenderHandle`] for non-blocking background rendering.
 //! **Why.** Keeps all OptiX/CUDA compilation, IAS updates, ray tracing, denoising, and bloom
@@ -443,7 +443,7 @@ pub struct DemoSettings {
     pub glass_rough: f32,
     /// Emissive pulsing neon accent torus ring toggle.
     pub neon_on: bool,
-    /// Filigree halo OMM mode (`0=Off`, `1=Hardware OMM`, `2=Any-Hit`).
+    /// NURBS astral rain veil OMM mode (`0=Off`, `1=Hardware OMM`, `2=Any-Hit`).
     pub omm_mode: u32,
 
     /// Procedural sky mode (`0..=4`).
@@ -973,22 +973,399 @@ pub(crate) const fn denoiser_needs_create(
 
 // --- Geometry & OMM Builders ---
 
-/// Exact 1-Lipschitz 2D SDF for the perforated filigree halo; matches `filigree_sdf` in `raytracer.cu`.
-pub(crate) fn filigree_sdf(u: f32, v: f32) -> f32 {
-    let d_border = v.min(1.0 - v) - 0.06;
-    let s1 = u * 2.0 + v * 2.0;
-    let f1 = s1 - s1.floor();
-    let d_diag1 = ((f1 - 0.5).abs() - 0.075) * 0.353_553_38;
-    let s2 = u * 2.0 - v * 2.0 + 4.0;
-    let f2 = s2 - s2.floor();
-    let d_diag2 = ((f2 - 0.5).abs() - 0.075) * 0.353_553_38;
-    let dx = u - 0.5;
-    let dy = v - 0.5;
-    let d_ring = ((dx * dx + dy * dy).sqrt() - 0.30).abs() - 0.042;
-    let cu = u.min(1.0 - u);
-    let cv = v.min(1.0 - v);
-    let d_corner = ((cu * cu + cv * cv).sqrt() - 0.22).abs() - 0.036;
-    d_border.min(d_diag1.min(d_diag2).min(d_ring.min(d_corner)))
+/// Total OMM animation phases baked into the shared `OpacityMicromapArray` (`32 * 2 = 64` OMMs, ~16 KB).
+const OMM_PHASES: u32 = 32;
+/// Azimuthal quad columns for the parametric NURBS hyperboloid veil.
+const OMM_U_SEGS: u32 = 48;
+/// Vertical quad rings for the parametric NURBS hyperboloid veil.
+const OMM_V_SEGS: u32 = 12;
+/// Subdivision level for the dual-GAS astral rain Opacity Micro-Map (`4^5 = 1024` micro-tris/base tri).
+const OMM_SUBDIV_LEVEL: u32 = 5;
+
+/// Deterministic per-column phase offset so astral rain streams cascade organically around the veil.
+#[inline]
+pub(crate) const fn omm_col_phase_offset(col: u32) -> u32 {
+    (col.wrapping_mul(13)
+        .wrapping_add(col.wrapping_mul(col).wrapping_mul(5)))
+        & (OMM_PHASES - 1)
+}
+
+/// Evaluates one periodic vertical raindrop comet (tapered capsule SDF, Lipschitz <= 1.01) along `v`.
+#[inline]
+fn rain_streak_sdf(
+    u: f32,
+    v: f32,
+    u_c: f32,
+    v_head: f32,
+    len: f32,
+    r_head: f32,
+    r_tail: f32,
+) -> f32 {
+    let du = u - u_c;
+    // Periodic offset `dv` in `[0, 1)` where `0` is the falling leading head and `len` is the upper tail.
+    let dv = (v - v_head).rem_euclid(1.0);
+    let eval_copy = |y: f32| -> f32 {
+        let t = y.clamp(0.0, len);
+        let frac = t / len;
+        let rad = r_head + (r_tail - r_head) * frac;
+        let dy = y - t;
+        (du * du + dy * dy).sqrt() - rad
+    };
+    // Check both primary and wrapped copy so distance stays exact 1-Lipschitz across `v = 0 / 1` seam.
+    eval_copy(dv).min(eval_copy(dv - 1.0))
+}
+
+/// Exact 1-Lipschitz 2D SDF for cascading mystical astral rain droplets & sparks;
+/// matches `astral_rain_sdf` in `shaders/raytracer.cu`.
+pub(crate) fn astral_rain_sdf(u: f32, v: f32, phase_norm: f32) -> f32 {
+    let vs = (v + phase_norm).rem_euclid(1.0);
+    let d0 = rain_streak_sdf(u, vs, 0.18, 0.12, 0.50, 0.052, 0.013);
+    let d1 = rain_streak_sdf(u, vs, 0.52, 0.48, 0.44, 0.048, 0.012);
+    let d2 = rain_streak_sdf(u, vs, 0.84, 0.78, 0.48, 0.046, 0.012);
+    // Two delicate falling astral sparks between streaks.
+    let spark = |uc: f32, vc: f32, r: f32| -> f32 {
+        let du = u - uc;
+        let dv0 = (vs - vc).rem_euclid(1.0);
+        let dv = if dv0 > 0.5 { dv0 - 1.0 } else { dv0 };
+        (du * du + dv * dv).sqrt() - r
+    };
+    let s0 = spark(0.35, 0.82, 0.028);
+    let s1 = spark(0.68, 0.24, 0.026);
+    d0.min(d1).min(d2).min(s0).min(s1)
+}
+
+/// Uniform cubic B-spline basis weights for parameter `t in [0, 1]`.
+#[inline]
+fn cubic_bspline_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let omt = 1.0 - t;
+    [
+        (omt * omt * omt) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0,
+    ]
+}
+
+/// Evaluates the periodic rational bicubic NURBS hyperboloid warped in smooth 3D noisy space.
+/// Matches `nurbs_veil_eval` in `shaders/raytracer.cu` for exact analytical C^2 shading normals.
+pub(crate) fn nurbs_veil_eval(u: f32, v: f32) -> [f32; 3] {
+    use std::f32::consts::TAU;
+    const NC_U: usize = 12;
+    const NC_V: usize = 5;
+    // Rational hyperboloid vertical profile: flared skirt (-1.22) -> taut waist (+0.18) -> flared crown (+1.85).
+    const PROF_Y: [f32; NC_V] = [-1.22, -0.55, 0.18, 0.98, 1.85];
+    const PROF_R: [f32; NC_V] = [2.62, 2.06, 1.88, 2.22, 2.86];
+    const PROF_W: [f32; NC_V] = [1.00, 1.15, 1.48, 1.15, 1.00];
+
+    let ctrl_pt = |iu: usize, iv: usize| -> ([f32; 3], f32) {
+        let cu = (iu % NC_U) as f32 / (NC_U as f32);
+        let cv = (iv.min(NC_V - 1)) as f32 / ((NC_V - 1) as f32);
+        let theta_base = TAU * cu;
+        // Helical twist + multi-octave noisy-space warp of the NURBS control cage.
+        let twist = 0.42 * (cv - 0.5) + 0.12 * (2.0 * theta_base + 3.0 * cv).sin();
+        let theta = theta_base + twist;
+        let noise_r = 0.24 * (3.0 * theta_base + 2.4 * cv).sin()
+            + 0.12 * (5.0 * theta_base - 4.1 * cv).cos()
+            + 0.06 * (2.0 * theta_base - 5.2 * cv).sin();
+        let noise_y =
+            0.13 * (3.0 * theta_base - 2.2 * cv).cos() + 0.06 * (4.0 * theta_base + 3.5 * cv).sin();
+        let r = PROF_R[iv.min(NC_V - 1)] + noise_r;
+        let y = PROF_Y[iv.min(NC_V - 1)] + noise_y * (0.35 + 0.65 * (1.0 - (2.0 * cv - 1.0).abs()));
+        (
+            [r * theta.cos(), y, r * theta.sin()],
+            PROF_W[iv.min(NC_V - 1)],
+        )
+    };
+
+    // Periodic cubic B-spline in `u` (`NC_U` spans).
+    let su = u.rem_euclid(1.0) * (NC_U as f32);
+    let seg_u = (su.floor() as usize) % NC_U;
+    let bu = cubic_bspline_weights(su - su.floor());
+
+    // Clamped-like endpoint-replicated cubic B-spline in `v` (maps `v in [0, 1]` across `NC_V - 1` spans).
+    let sv = v.clamp(0.0, 1.0) * ((NC_V - 1) as f32);
+    let seg_v = (sv.floor() as usize).min(NC_V - 2);
+    let bv = cubic_bspline_weights(sv - seg_v as f32);
+
+    let mut num = [0.0f32; 3];
+    let mut den = 0.0f32;
+    for (ku, &wu) in bu.iter().enumerate() {
+        let iu = (seg_u + NC_U - 1 + ku) % NC_U;
+        for (kv, &wv) in bv.iter().enumerate() {
+            let iv = (seg_v as isize + kv as isize - 1).clamp(0, (NC_V - 1) as isize) as usize;
+            let (p, w_ctrl) = ctrl_pt(iu, iv);
+            let w = wu * wv * w_ctrl;
+            num[0] += p[0] * w;
+            num[1] += p[1] * w;
+            num[2] += p[2] * w;
+            den += w;
+        }
+    }
+    let inv = if den > 1e-6 { 1.0 / den } else { 1.0 };
+    [num[0] * inv, num[1] * inv, num[2] * inv]
+}
+
+fn build_nurbs_veil_tris(u_segs: u32, v_segs: u32) -> Vec<[f32; 3]> {
+    let mut tris = Vec::with_capacity((u_segs * v_segs * 6) as usize);
+    for row in 0..v_segs {
+        let v0 = row as f32 / v_segs as f32;
+        let v1 = (row + 1) as f32 / v_segs as f32;
+        for col in 0..u_segs {
+            let u0 = col as f32 / u_segs as f32;
+            let u1 = (col + 1) as f32 / u_segs as f32;
+            let p00 = nurbs_veil_eval(u0, v0);
+            let p10 = nurbs_veil_eval(u1, v0);
+            let p11 = nurbs_veil_eval(u1, v1);
+            let p01 = nurbs_veil_eval(u0, v1);
+            tris.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
+        }
+    }
+    tris
+}
+
+/// Bakes `OMM_PHASES * 2` shared 4-state Opacity Micro-Maps (`[phase0_even, phase0_odd, ...]`)
+/// at subdivision `level` for live streaming astral rain along `v`.
+pub(crate) fn bake_astral_rain_omm_bytes(level: u32) -> Result<Vec<u8>, String> {
+    const STATE_TRANSPARENT: u8 = 0;
+    const STATE_OPAQUE: u8 = 1;
+    const STATE_UNKNOWN_TRANSPARENT: u8 = 2;
+    const STATE_UNKNOWN_OPAQUE: u8 = 3;
+
+    let micro_count = 1u32 << (2 * level);
+    let bytes_per_map = ((micro_count as usize) * 2).div_ceil(8);
+    let total_maps = (OMM_PHASES as usize) * 2;
+    let mut bytes = vec![0u8; bytes_per_map * total_maps];
+
+    // Precompute micro-triangle barycentric centers and bounding radii once for even & odd base tris.
+    let mut micro_geom: [Vec<(f32, f32, f32)>; 2] = [
+        Vec::with_capacity(micro_count as usize),
+        Vec::with_capacity(micro_count as usize),
+    ];
+    for (odd_idx, odd) in [false, true].into_iter().enumerate() {
+        for idx in 0..micro_count {
+            let barys = micro_to_base_bary(idx, level)
+                .map_err(|e| format!("micro_to_base_bary({idx}, {level}) failed: {e}"))?;
+            let uvs: [[f32; 2]; 3] =
+                barys.map(|[b1, b2]| if odd { [b1, b1 + b2] } else { [b1 + b2, b2] });
+            let uc = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+            let vc = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
+            let mut rad = 0.0f32;
+            for [u, v] in uvs {
+                let du = u - uc;
+                let dv = v - vc;
+                rad = rad.max((du * du + dv * dv).sqrt());
+            }
+            // Conservative 1.05 margin accounts for the slight droplet-taper slope (Lipschitz <= 1.01).
+            micro_geom[odd_idx].push((uc, vc, rad * 1.05 + 1.0e-5));
+        }
+    }
+
+    for phase in 0..OMM_PHASES {
+        let phase_norm = phase as f32 / OMM_PHASES as f32;
+        for (odd_idx, geom) in micro_geom.iter().enumerate() {
+            let map_idx = (phase as usize) * 2 + odd_idx;
+            let map_slice = &mut bytes[map_idx * bytes_per_map..(map_idx + 1) * bytes_per_map];
+            for (idx, &(uc, vc, margin)) in geom.iter().enumerate() {
+                let d = astral_rain_sdf(uc, vc, phase_norm);
+                let state = if d <= -margin {
+                    STATE_OPAQUE
+                } else if d > margin {
+                    STATE_TRANSPARENT
+                } else if d <= 0.0 {
+                    STATE_UNKNOWN_OPAQUE
+                } else {
+                    STATE_UNKNOWN_TRANSPARENT
+                };
+                map_slice[idx / 4] |= state << ((idx % 4) * 2);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Live animated Hardware OMM + Any-Hit dual-GAS state for the parametric NURBS astral rain veil.
+struct OmmVeil {
+    gas: Arc<Accel>,
+    anyhit_gas: Arc<Accel>,
+    verts: DeviceBuffer<[f32; 3]>,
+    omm_array: Arc<OpacityMicromapArray>,
+    indices_pinned: PinnedHostBuffer<i16>,
+    indices_dev: DeviceBuffer<i16>,
+    upload_done: Event,
+    tri_count: u32,
+    last_phase: u32,
+}
+
+impl OmmVeil {
+    fn fill_phase_indices(out: &mut [i16], base_phase: u32) {
+        for (prim, dst) in out.iter_mut().enumerate() {
+            let quad = (prim as u32) >> 1;
+            let col = quad % OMM_U_SEGS;
+            let odd = (prim as u32) & 1;
+            let p = (base_phase + omm_col_phase_offset(col)) & (OMM_PHASES - 1);
+            *dst = (p * 2 + odd) as i16;
+        }
+    }
+
+    fn build(
+        cuda: &Arc<CudaContext>,
+        optix_ctx: &Arc<DeviceContext>,
+        stream: &Arc<Stream>,
+        scratch: &mut Scratch,
+    ) -> Result<Self, String> {
+        let tris = build_nurbs_veil_tris(OMM_U_SEGS, OMM_V_SEGS);
+        let tri_count = (tris.len() / 3) as u32;
+        let verts = DeviceBuffer::from_host(stream, &tris)
+            .map_err(|e| format!("OMM NURBS veil vertex upload failed: {e}"))?;
+
+        let omm_bytes = bake_astral_rain_omm_bytes(OMM_SUBDIV_LEVEL)?;
+        let total_maps = (OMM_PHASES as usize) * 2;
+        let per_map_bytes = (omm_bytes.len() / total_maps) as u32;
+        let omm_data = DeviceBuffer::from_host(stream, &omm_bytes)
+            .map_err(|e| format!("OMM data upload failed: {e}"))?;
+        let descs: Vec<MicromapDesc> = (0..total_maps)
+            .map(|i| {
+                MicromapDesc::new(
+                    (i as u32) * per_map_bytes,
+                    OMM_SUBDIV_LEVEL as u16,
+                    MicromapFormat::FourState,
+                )
+            })
+            .collect();
+        let omm_array = OpacityMicromapArray::build(
+            optix_ctx,
+            stream,
+            scratch,
+            &omm_data,
+            &descs,
+            MicromapOptions::default(),
+        )
+        .map_err(|e| format!("OpacityMicromapArray build failed: {e}"))?;
+
+        let mut indices_pinned = PinnedHostBuffer::<i16>::zeroed(cuda, tri_count as usize)
+            .map_err(|e| format!("OMM index pinned staging alloc failed: {e}"))?;
+        Self::fill_phase_indices(indices_pinned.as_mut_slice(), 0);
+        let indices_dev = DeviceBuffer::from_host(stream, indices_pinned.as_slice())
+            .map_err(|e| format!("OMM index upload failed: {e}"))?;
+        let upload_done = cuda
+            .new_event_with_flags(None)
+            .map_err(|e| format!("OMM index event alloc failed: {e}"))?;
+
+        let usage = [MicromapCount {
+            count: tri_count,
+            level: OMM_SUBDIV_LEVEL,
+            format: MicromapFormat::FourState,
+        }];
+        let omm_build_opts = BuildOptions {
+            prefer_fast_trace: true,
+            allow_update: true,
+            allow_micromap_update: true,
+            random_vertex_access: true,
+            ..Default::default()
+        };
+        // SAFETY: every entry in `indices_dev` is in `0..(OMM_PHASES * 2)` matching `omm_array`
+        // (`OMM_SUBDIV_LEVEL` / `FourState`), and `usage` covers all `tri_count` triangles.
+        let omm_use = unsafe {
+            MicromapUse::indexed(&omm_array, MicromapIndices::I16(&indices_dev), 0, &usage)
+        };
+        let gas = Accel::triangles(
+            optix_ctx,
+            stream,
+            scratch,
+            &[TriangleMesh {
+                flags: &[GeometryFlags::NONE],
+                micromap: Some(omm_use),
+                ..TriangleMesh::new(&verts)
+            }],
+            omm_build_opts,
+        )
+        .map_err(|e| format!("OMM GAS build failed: {e}"))?;
+
+        let anyhit_gas = Accel::triangles(
+            optix_ctx,
+            stream,
+            scratch,
+            &[TriangleMesh {
+                flags: &[GeometryFlags::NONE],
+                ..TriangleMesh::new(&verts)
+            }],
+            BuildOptions {
+                prefer_fast_trace: true,
+                random_vertex_access: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("OMM any-hit GAS build failed: {e}"))?;
+
+        Ok(Self {
+            gas,
+            anyhit_gas,
+            verts,
+            omm_array,
+            indices_pinned,
+            indices_dev,
+            upload_done,
+            tri_count,
+            last_phase: 0,
+        })
+    }
+
+    /// Streams the new OMM rain phase into the live Hardware OMM GAS with zero allocations.
+    fn update_phase(
+        &mut self,
+        stream: &Arc<Stream>,
+        scratch: &mut Scratch,
+        phase: u32,
+    ) -> Result<(), String> {
+        let phase = phase & (OMM_PHASES - 1);
+        if phase == self.last_phase {
+            return Ok(());
+        }
+        self.upload_done
+            .synchronize()
+            .map_err(|e| format!("OMM index sync failed: {e}"))?;
+        Self::fill_phase_indices(self.indices_pinned.as_mut_slice(), phase);
+        // SAFETY: `upload_done` synchronized before mutating `indices_pinned`; `indices_dev` and
+        // `indices_pinned` have identical length (`tri_count`) and live through `upload_done`.
+        unsafe {
+            self.indices_dev
+                .copy_from_host_async_unchecked(stream, self.indices_pinned.as_slice())
+        }
+        .map_err(|e| format!("OMM index HtoD failed: {e}"))?;
+        self.upload_done
+            .record(stream)
+            .map_err(|e| format!("OMM index event record failed: {e}"))?;
+
+        let usage = [MicromapCount {
+            count: self.tri_count,
+            level: OMM_SUBDIV_LEVEL,
+            format: MicromapFormat::FourState,
+        }];
+        // SAFETY: `indices_dev` indices are all in `0..(OMM_PHASES * 2)` and `gas` was built with
+        // `allow_update` + `allow_micromap_update`; all OptiX launches on `stream` are strictly ordered.
+        unsafe {
+            let omm_use = MicromapUse::indexed(
+                &self.omm_array,
+                MicromapIndices::I16(&self.indices_dev),
+                0,
+                &usage,
+            );
+            self.gas.refit_triangles(
+                stream,
+                scratch,
+                &[TriangleMesh {
+                    flags: &[GeometryFlags::NONE],
+                    micromap: Some(omm_use),
+                    ..TriangleMesh::new(&self.verts)
+                }],
+            )
+        }
+        .map_err(|e| format!("OMM GAS refit failed: {e}"))?;
+        self.last_phase = phase;
+        Ok(())
+    }
 }
 
 fn build_uv_sphere(stacks: u32, slices: u32) -> Vec<[f32; 3]> {
@@ -1038,64 +1415,6 @@ fn build_torus_ring(major_r: f32, minor_r: f32, segs: u32, tube_segs: u32) -> Ve
     tris
 }
 
-fn build_filigree_band_tris(radius: f32, half_h: f32, segs: u32) -> Vec<[f32; 3]> {
-    use std::f32::consts::TAU;
-    let mut tris = Vec::with_capacity((segs * 6) as usize);
-    for i in 0..segs {
-        let a0 = TAU * (i as f32 / segs as f32);
-        let a1 = TAU * ((i + 1) as f32 / segs as f32);
-        let p00 = [radius * a0.cos(), -half_h, radius * a0.sin()];
-        let p10 = [radius * a1.cos(), -half_h, radius * a1.sin()];
-        let p11 = [radius * a1.cos(), half_h, radius * a1.sin()];
-        let p01 = [radius * a0.cos(), half_h, radius * a0.sin()];
-        tris.extend_from_slice(&[p00, p10, p11, p00, p11, p01]);
-    }
-    tris
-}
-
-/// Bakes 2 shared 4-state Opacity Micro-Maps (`[even, odd]`) at subdivision `level`.
-pub(crate) fn bake_filigree_omm_bytes(level: u32) -> Result<Vec<u8>, String> {
-    const STATE_TRANSPARENT: u8 = 0;
-    const STATE_OPAQUE: u8 = 1;
-    const STATE_UNKNOWN_TRANSPARENT: u8 = 2;
-    const STATE_UNKNOWN_OPAQUE: u8 = 3;
-
-    let micro_count = 1u32 << (2 * level);
-    let bytes_per_map = ((micro_count as usize) * 2).div_ceil(8);
-    let mut bytes = vec![0u8; bytes_per_map * 2];
-
-    for (map_idx, odd) in [false, true].into_iter().enumerate() {
-        let map_slice = &mut bytes[map_idx * bytes_per_map..(map_idx + 1) * bytes_per_map];
-        for idx in 0..micro_count {
-            let barys = micro_to_base_bary(idx, level)
-                .map_err(|e| format!("micro_to_base_bary({idx}, {level}) failed: {e}"))?;
-            let uvs: [[f32; 2]; 3] =
-                barys.map(|[b1, b2]| if odd { [b1, b1 + b2] } else { [b1 + b2, b2] });
-            let uc = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
-            let vc = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
-            let mut rad = 0.0f32;
-            for [u, v] in uvs {
-                let du = u - uc;
-                let dv = v - vc;
-                rad = rad.max((du * du + dv * dv).sqrt());
-            }
-            let margin = rad * 1.02 + 1.0e-5;
-            let d = filigree_sdf(uc, vc);
-            let state = if d <= -margin {
-                STATE_OPAQUE
-            } else if d > margin {
-                STATE_TRANSPARENT
-            } else if d <= 0.0 {
-                STATE_UNKNOWN_OPAQUE
-            } else {
-                STATE_UNKNOWN_TRANSPARENT
-            };
-            map_slice[(idx / 4) as usize] |= state << ((idx % 4) * 2);
-        }
-    }
-    Ok(bytes)
-}
-
 fn build_sphere_mesh_gas(
     optix_ctx: &Arc<DeviceContext>,
     stream: &Arc<Stream>,
@@ -1124,88 +1443,6 @@ fn build_sphere_mesh_gas(
     .map_err(|e| format!("glass sphere GAS build failed: {e}"))
 }
 
-/// Subdivision level for the dual-GAS filigree Opacity Micro-Map (`4^5 = 1024` micro-tris/base tri).
-const OMM_SUBDIV_LEVEL: u32 = 5;
-
-fn build_omm_gases(
-    optix_ctx: &Arc<DeviceContext>,
-    stream: &Arc<Stream>,
-    scratch: &mut Scratch,
-) -> Result<(Arc<Accel>, Arc<Accel>), String> {
-    const OMM_SEGS: u32 = 24;
-    let tris = build_filigree_band_tris(2.15, 0.45, OMM_SEGS);
-    let tri_count = (tris.len() / 3) as u32;
-    let verts = DeviceBuffer::from_host(stream, &tris)
-        .map_err(|e| format!("OMM vertex upload failed: {e}"))?;
-
-    let omm_bytes = bake_filigree_omm_bytes(OMM_SUBDIV_LEVEL)?;
-    let per_map_bytes = (omm_bytes.len() / 2) as u32;
-    let omm_data = DeviceBuffer::from_host(stream, &omm_bytes)
-        .map_err(|e| format!("OMM data upload failed: {e}"))?;
-    let descs = [
-        MicromapDesc::new(0, OMM_SUBDIV_LEVEL as u16, MicromapFormat::FourState),
-        MicromapDesc::new(
-            per_map_bytes,
-            OMM_SUBDIV_LEVEL as u16,
-            MicromapFormat::FourState,
-        ),
-    ];
-    let omm_array = OpacityMicromapArray::build(
-        optix_ctx,
-        stream,
-        scratch,
-        &omm_data,
-        &descs,
-        MicromapOptions::default(),
-    )
-    .map_err(|e| format!("OpacityMicromapArray build failed: {e}"))?;
-
-    let indices_host: Vec<i16> = (0..tri_count).map(|i| (i & 1) as i16).collect();
-    let indices_buf = DeviceBuffer::from_host(stream, &indices_host)
-        .map_err(|e| format!("OMM index upload failed: {e}"))?;
-    let usage = [MicromapCount {
-        count: tri_count,
-        level: OMM_SUBDIV_LEVEL,
-        format: MicromapFormat::FourState,
-    }];
-    let build_opts = BuildOptions {
-        prefer_fast_trace: true,
-        random_vertex_access: true,
-        ..Default::default()
-    };
-
-    // SAFETY: `indices_buf` values are `0` or `1`, both valid micromaps in `omm_array` at
-    // `OMM_SUBDIV_LEVEL` / `FourState`, and `usage` accounts for all `tri_count` triangles.
-    let omm_use =
-        unsafe { MicromapUse::indexed(&omm_array, MicromapIndices::I16(&indices_buf), 0, &usage) };
-    let omm_gas = Accel::triangles(
-        optix_ctx,
-        stream,
-        scratch,
-        &[TriangleMesh {
-            flags: &[GeometryFlags::NONE],
-            micromap: Some(omm_use),
-            ..TriangleMesh::new(&verts)
-        }],
-        build_opts,
-    )
-    .map_err(|e| format!("OMM GAS build failed: {e}"))?;
-
-    let omm_anyhit_gas = Accel::triangles(
-        optix_ctx,
-        stream,
-        scratch,
-        &[TriangleMesh {
-            flags: &[GeometryFlags::NONE],
-            ..TriangleMesh::new(&verts)
-        }],
-        build_opts,
-    )
-    .map_err(|e| format!("OMM any-hit GAS build failed: {e}"))?;
-
-    Ok((omm_gas, omm_anyhit_gas))
-}
-
 struct ClassicGases {
     floor: Arc<Accel>,
     fractal: Arc<Accel>,
@@ -1213,12 +1450,12 @@ struct ClassicGases {
     glass_mesh: Arc<Accel>,
     glass_mesh_segs: (u32, u32),
     neon: Arc<Accel>,
-    omm: Arc<Accel>,
-    omm_anyhit: Arc<Accel>,
+    omm: OmmVeil,
 }
 
 impl ClassicGases {
     fn build(
+        cuda: &Arc<CudaContext>,
         optix_ctx: &Arc<DeviceContext>,
         stream: &Arc<Stream>,
         scratch: &mut Scratch,
@@ -1304,7 +1541,7 @@ impl ClassicGases {
         )
         .map_err(|e| format!("neon GAS build failed: {e}"))?;
 
-        let (omm, omm_anyhit) = build_omm_gases(optix_ctx, stream, scratch)?;
+        let omm = OmmVeil::build(cuda, optix_ctx, stream, scratch)?;
         Ok(Self {
             floor,
             fractal,
@@ -1313,7 +1550,6 @@ impl ClassicGases {
             glass_mesh_segs: (sat_u_segs, sat_v_segs),
             neon,
             omm,
-            omm_anyhit,
         })
     }
 }
@@ -1937,6 +2173,7 @@ impl OptixRig {
 
         let (pipeline, sbt) = initial_pipeline(&optix_ctx, &stream)?;
         let gases = ClassicGases::build(
+            cuda,
             &optix_ctx,
             &stream,
             &mut scratch,
@@ -2155,9 +2392,9 @@ impl OptixRig {
 
         if settings.omm_mode == 1 || settings.omm_mode == 2 {
             let gas = if settings.omm_mode == 1 {
-                &self.gases.omm
+                &self.gases.omm.gas
             } else {
-                &self.gases.omm_anyhit
+                &self.gases.omm.anyhit_gas
             };
             let mut i4 = Instance::new(gas);
             i4.id = 4;
@@ -2226,6 +2463,13 @@ impl OptixRig {
             .gpu_profiler
             .as_mut()
             .map(|p| p.begin_frame(&self.stream));
+
+        let omm_phase = ((sim_time * 14.0).floor().rem_euclid(OMM_PHASES as f32)) as u32;
+        if settings.omm_mode == 1 {
+            self.gases
+                .omm
+                .update_phase(&self.stream, &mut self.scratch, omm_phase)?;
+        }
 
         let cur_xforms = self.update_ias(settings, spin_rad, orbit_rad)?;
         let mut motion_table = [IDENTITY_3X4; CLASSIC_MOTION_SLOTS];
@@ -2403,7 +2647,7 @@ impl OptixRig {
                 settings.glass_ior,
                 settings.glass_absorb,
                 settings.glass_rough,
-                0.0,
+                omm_phase as f32,
             ],
             env_params: settings.env.pack(settings.sky_mode),
         };
@@ -3112,7 +3356,8 @@ fn worker_loop(
 
         let animated = state.settings.auto_rotate
             || (state.settings.sat_on && state.settings.sat_orbit && state.settings.sat_count > 0)
-            || state.settings.neon_on;
+            || state.settings.neon_on
+            || state.settings.omm_mode != 0;
         if state.settings.auto_rotate {
             spin_rad = (spin_rad + state.settings.rotate_speed.to_radians() * dt)
                 .rem_euclid(std::f32::consts::TAU);
@@ -3349,12 +3594,42 @@ mod tests {
     }
 
     #[test]
-    fn omm_filigree_bake_produces_opaque_transparent_and_unknown_states() {
+    fn omm_astral_rain_bake_and_nurbs_veil_invariants() {
+        // Leading raindrop head at `(0.18, 0.12)` for `phase = 0` must be strictly inside (`< 0`).
         assert!(
-            filigree_sdf(0.5, 0.01) < 0.0,
-            "top/bottom border must be solid"
+            astral_rain_sdf(0.18, 0.12, 0.0) < 0.0,
+            "raindrop head must be solid"
         );
-        let bytes = bake_filigree_omm_bytes(OMM_SUBDIV_LEVEL).expect("bake OMM at runtime level");
+        // Empty space between streaks must be strictly outside (`> 0`).
+        assert!(
+            astral_rain_sdf(0.02, 0.50, 0.0) > 0.0,
+            "gap between rain streaks must be transparent"
+        );
+        // Vertical periodicity across row seams (`v = 0` equals `v = 1`).
+        assert!(
+            (astral_rain_sdf(0.52, 0.0, 0.25) - astral_rain_sdf(0.52, 1.0, 0.25)).abs() < 1e-5,
+            "rain SDF must be seamless across row boundaries"
+        );
+        // Parametric NURBS hyperboloid waist (`v = 0.5`) must stay outside the fractal and smoothly
+        // flare toward top (`v = 1.0`) and bottom (`v = 0.0`).
+        let r_at = |u: f32, v: f32| {
+            let p = nurbs_veil_eval(u, v);
+            (p[0] * p[0] + p[2] * p[2]).sqrt()
+        };
+        assert!(r_at(0.0, 0.5) < r_at(0.0, 1.0));
+        assert!(r_at(0.0, 0.5) < r_at(0.0, 0.0));
+        // Azimuthal periodicity (`u = 0` matches `u = 1`).
+        let p0 = nurbs_veil_eval(0.0, 0.42);
+        let p1 = nurbs_veil_eval(1.0, 0.42);
+        assert!(
+            (p0[0] - p1[0]).abs() < 1e-5
+                && (p0[1] - p1[1]).abs() < 1e-5
+                && (p0[2] - p1[2]).abs() < 1e-5,
+            "NURBS veil must close seamlessly in u"
+        );
+
+        let bytes =
+            bake_astral_rain_omm_bytes(OMM_SUBDIV_LEVEL).expect("bake OMM at runtime level");
         let mut counts = [0usize; 4];
         for b in bytes {
             for shift in [0, 2, 4, 6] {
@@ -3509,6 +3784,96 @@ mod tests {
         assert!(
             (luma_last - luma_first).abs() < 25.0 && luma_last < 235.0,
             "bloom feedback blowout detected: frame 0 mean={luma_first:.2}, frame 7 mean={luma_last:.2}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs RTX GPU with CUDA + OptiX 9 runtime"]
+    fn optix_nurbs_astral_rain_veil_omm_and_anyhit_render() {
+        let cuda = Arc::new(CudaContext::new(0).expect("CUDA context 0"));
+        let mut settings = DemoSettings {
+            ai_mode: AiMode::Off,
+            bloom_on: false,
+            auto_rotate: false,
+            sat_orbit: false,
+            spp: 1,
+            bounces: 3,
+            omm_mode: 0,
+            ..DemoSettings::default()
+        };
+        let mut rig = OptixRig::new(&cuda, &settings).expect("OptixRig::new");
+        let cam = CameraFrame::default();
+        let (w, h) = (256u32, 144u32);
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let out_buf = DeviceBuffer::<u8>::zeroed(&rig.stream, byte_len).expect("out_buf");
+
+        let render_at = |rig: &mut OptixRig, s: &DemoSettings, t_sec: f32| -> Vec<u8> {
+            let mut status = None;
+            rig.render_into_ptrs(
+                s,
+                &cam,
+                w,
+                h,
+                0,
+                t_sec,
+                0.0,
+                0.0,
+                out_buf.cu_deviceptr(),
+                None,
+                0,
+                0,
+                None,
+                &mut status,
+            )
+            .expect("render_into_ptrs");
+            let mut host = vec![0u8; byte_len];
+            // SAFETY: `out_buf` is synchronized at end of `render_into_ptrs`.
+            let rc = unsafe {
+                cu::cuMemcpyDtoH_v2(host.as_mut_ptr().cast(), out_buf.cu_deviceptr(), byte_len)
+            };
+            assert_eq!(rc, cu::cudaError_enum_CUDA_SUCCESS);
+            host
+        };
+
+        let frame_off = render_at(&mut rig, &settings, 0.0);
+
+        // Mode 1: Hardware OMM with live 32-phase `refit_triangles` animation.
+        settings.omm_mode = 1;
+        let frame_omm_t0 = render_at(&mut rig, &settings, 0.0);
+        let frame_omm_t1 = render_at(&mut rig, &settings, 0.35);
+        let frame_omm_t2 = render_at(&mut rig, &settings, 0.70);
+
+        // Mode 2: Any-Hit analytical SDF at matching phase.
+        settings.omm_mode = 2;
+        let frame_anyhit_t1 = render_at(&mut rig, &settings, 0.35);
+
+        let diff_px = |a: &[u8], b: &[u8]| -> usize {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0.iter())
+                .filter(|(p, q)| {
+                    p[0].abs_diff(q[0]) > 4 || p[1].abs_diff(q[1]) > 4 || p[2].abs_diff(q[2]) > 4
+                })
+                .count()
+        };
+
+        let veil_vs_off = diff_px(&frame_omm_t0, &frame_off);
+        let phase_motion =
+            diff_px(&frame_omm_t0, &frame_omm_t1) + diff_px(&frame_omm_t1, &frame_omm_t2);
+        let anyhit_vs_off = diff_px(&frame_anyhit_t1, &frame_off);
+
+        assert!(
+            veil_vs_off > 400,
+            "Hardware OMM NURBS astral rain veil must visibly affect the frame (diff={veil_vs_off} px)"
+        );
+        assert!(
+            phase_motion > 200,
+            "Live 32-phase OMM refit must visibly animate rain streaks across time (motion={phase_motion} px)"
+        );
+        assert!(
+            anyhit_vs_off > 400,
+            "Any-Hit NURBS astral rain veil must visibly affect the frame (diff={anyhit_vs_off} px)"
         );
     }
 }

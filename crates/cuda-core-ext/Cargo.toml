@@ -20,4 +20,9 @@ workspace = true
 [dev-dependencies]
 gpu-info-rs.workspace = true
 wgpu = "30"
-ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+ash.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false

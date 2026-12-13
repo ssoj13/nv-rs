@@ -15,12 +15,12 @@
 pub mod comm;
 
 use std::fmt;
-use std::sync::Arc;
 
-use cuda_core::{Context, DeviceBuffer, DeviceBufferView, Stream};
+use cuda_core::{Context, Stream};
 use thiserror::Error;
 
 pub use comm::{AsyncState, Comm, GroupGuard, UniqueId, group, group_end, group_start};
+pub use cuda_core_ext::{DeviceSpan, DeviceSpanMut};
 
 /// Crate-wide result type.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -260,75 +260,6 @@ impl RedOp {
     }
 }
 
-mod sealed {
-    use super::*;
-
-    pub trait Sealed {}
-
-    impl<T> Sealed for DeviceBuffer<T> {}
-    impl<T> Sealed for DeviceBufferView<'_, T> {}
-}
-
-/// Read-only device span accepted as collective send input (`DeviceBuffer<T>` or `DeviceBufferView<T>`).
-///
-/// # Safety Invariant & Obligations
-/// This trait is sealed via the internal [`sealed::Sealed`] supertrait and cannot be implemented
-/// by external or downstream crates. This guarantees that:
-/// - **Allocation validity**: [`cu_deviceptr`](DeviceSpan::cu_deviceptr) points to a genuinely
-///   allocated device memory region in [`context`](DeviceSpan::context).
-/// - **Extent bounds**: The allocation contains at least [`num_bytes`](DeviceSpan::num_bytes)
-///   contiguous, allocated bytes accessible to collective communication kernels.
-/// - **Lifetime**: The allocation remains alive and stationary for the duration of any collective
-///   or point-to-point transfer referencing this span.
-/// - **Context & stream synchronization**: [`context`](DeviceSpan::context) is the owning CUDA
-///   context of the communicator; callers ensure stream dependencies are synchronized before enqueue.
-///
-/// Downstream code cannot fabricate untrusted device spans with arbitrary addresses or lengths:
-/// ```compile_fail
-/// struct FabricatedSpan;
-/// impl nccl::DeviceSpan for FabricatedSpan {
-///     fn context(&self) -> &std::sync::Arc<cuda_core::Context> { unimplemented!() }
-///     fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr { 0xdeadbeef }
-///     fn num_bytes(&self) -> usize { 1024 * 1024 }
-/// }
-/// ```
-pub trait DeviceSpan: sealed::Sealed {
-    /// Owning CUDA context.
-    fn context(&self) -> &Arc<Context>;
-    /// Base device pointer.
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr;
-    /// Byte length of the span.
-    fn num_bytes(&self) -> usize;
-}
-
-impl<T> DeviceSpan for DeviceBuffer<T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBuffer::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBuffer::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBuffer::num_bytes(self)
-    }
-}
-
-impl<T> DeviceSpan for DeviceBufferView<'_, T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBufferView::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBufferView::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBufferView::num_bytes(self)
-    }
-}
-
 /// Returns the loaded NCCL library version integer (`MAJOR * 10000 + MINOR * 100 + PATCH` on 2.9+).
 pub fn version() -> Result<i32> {
     #[cfg(target_os = "linux")]
@@ -349,6 +280,7 @@ pub fn version() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuda_core::{DeviceBuffer, DeviceBufferView};
 
     #[test]
     fn t0_status_dtype_redop_invariants() {

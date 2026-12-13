@@ -24,15 +24,15 @@ use std::ffi::CStr;
 use std::fmt;
 use std::sync::Arc;
 
-use cuda_core::{Context, DeviceBuffer, DeviceBufferView, Stream};
+use cuda_core::{Context, Stream};
 use cuda_core_ext::ScratchError;
 use cuda_core_ext::teardown::{self, Library};
 use cudnn_sys as sys;
 use thiserror::Error;
 
-/// The shared nv-rs device workspace (`cuda_core_ext::Scratch`); its errors convert into
-/// [`Error`].
-pub use cuda_core_ext::Scratch;
+/// The shared nv-rs device span contract (`cuda_core_ext::DeviceSpan`) and workspace
+/// (`cuda_core_ext::Scratch`); `ScratchError` converts into [`Error`].
+pub use cuda_core_ext::{DeviceSpan, DeviceSpanMut, Scratch};
 pub use descriptor::{
     ActivationDescriptor, ActivationMode, ConvBwdDataAlgo, ConvBwdFilterAlgo, ConvFwdAlgo,
     ConvMode, ConvolutionDescriptor, FilterDescriptor, MAX_DIMS, MathType, PoolingDescriptor,
@@ -310,76 +310,6 @@ impl NanPropagation {
     }
 }
 
-mod sealed {
-    use super::*;
-
-    pub trait Sealed {}
-
-    impl<T> Sealed for DeviceBuffer<T> {}
-    impl<T> Sealed for DeviceBufferView<'_, T> {}
-}
-
-/// Read-only device memory view accepted by cuDNN forward operators, allowing typed
-/// [`DeviceBuffer<T>`] and [`DeviceBufferView<T>`] slices without extra wrappers.
-///
-/// # Safety Invariant & Obligations
-/// This trait is sealed via the internal [`sealed::Sealed`] supertrait and cannot be implemented
-/// by external or downstream crates. This guarantees that:
-/// - **Allocation validity**: [`cu_deviceptr`](DeviceSpan::cu_deviceptr) points to a genuinely
-///   allocated device memory region in [`context`](DeviceSpan::context).
-/// - **Extent bounds**: The allocation contains at least [`num_bytes`](DeviceSpan::num_bytes)
-///   contiguous, allocated bytes accessible to CUDA driver operations.
-/// - **Lifetime**: The allocation remains alive and stationary for the duration of any operation
-///   referencing this span.
-/// - **Context & stream synchronization**: [`context`](DeviceSpan::context) is the owning CUDA
-///   context matching the operation stream; callers ensure prior stream dependencies are synchronized.
-///
-/// Downstream code cannot fabricate untrusted device spans with arbitrary addresses or lengths:
-/// ```compile_fail
-/// struct FabricatedSpan;
-/// impl cudnn::DeviceSpan for FabricatedSpan {
-///     fn context(&self) -> &std::sync::Arc<cuda_core::Context> { unimplemented!() }
-///     fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr { 0xdeadbeef }
-///     fn num_bytes(&self) -> usize { 1024 * 1024 }
-/// }
-/// ```
-pub trait DeviceSpan: sealed::Sealed {
-    /// Owning CUDA context.
-    fn context(&self) -> &Arc<Context>;
-    /// Base device address.
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr;
-    /// Extent in bytes.
-    fn num_bytes(&self) -> usize;
-}
-
-impl<T> DeviceSpan for DeviceBuffer<T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBuffer::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBuffer::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBuffer::num_bytes(self)
-    }
-}
-
-impl<T> DeviceSpan for DeviceBufferView<'_, T> {
-    fn context(&self) -> &Arc<Context> {
-        DeviceBufferView::context(self)
-    }
-
-    fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr {
-        DeviceBufferView::cu_deviceptr(self)
-    }
-
-    fn num_bytes(&self) -> usize {
-        DeviceBufferView::num_bytes(self)
-    }
-}
-
 /// Returns the loaded cuDNN library version number (`MAJOR * 10000 + MINOR * 100 + PATCH`).
 pub fn version() -> Result<usize> {
     sys::load()?;
@@ -404,6 +334,7 @@ pub fn cudart_version() -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuda_core::{DeviceBuffer, DeviceBufferView};
 
     #[test]
     fn t0_status_and_datatype_mapping() {

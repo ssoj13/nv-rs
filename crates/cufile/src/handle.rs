@@ -330,7 +330,9 @@ impl<B: DeviceSpan> RegisteredBuffer<B> {
     }
 }
 
-impl<B: DeviceSpan> DeviceSpan for RegisteredBuffer<B> {
+// SAFETY: `RegisteredBuffer<B>` keeps `self.inner: Option<B>` alive until `deregister` or `Drop`,
+// so `(self.ptr, self.len, self.ctx)` preserves all [`DeviceSpan`] invariants of `B`.
+unsafe impl<B: DeviceSpan> DeviceSpan for RegisteredBuffer<B> {
     fn context(&self) -> &Arc<Context> {
         &self.ctx
     }
@@ -344,7 +346,8 @@ impl<B: DeviceSpan> DeviceSpan for RegisteredBuffer<B> {
     }
 }
 
-impl<B: DeviceSpanMut> DeviceSpanMut for RegisteredBuffer<B> {}
+// SAFETY: `RegisteredBuffer<B>` owns `B` exclusively, preserving [`DeviceSpanMut`] exclusivity.
+unsafe impl<B: DeviceSpanMut> DeviceSpanMut for RegisteredBuffer<B> {}
 
 impl<B: DeviceSpan> Drop for RegisteredBuffer<B> {
     fn drop(&mut self) {

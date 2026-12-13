@@ -374,7 +374,7 @@ pub fn show_viewport_toolbar(
                             _ => "Any-Hit",
                         };
                         let omm_tip = format!(
-                            "OMM Halo: {} (LMB: next, RMB: prev)\nOff | Hardware OMM | Any-Hit",
+                            "NURBS Astral Rain Veil: {} (LMB: next, RMB: prev)\nOff | Hardware OMM | Any-Hit",
                             OMM_LABELS[omm_cur]
                         );
                         let omm_resp = tb_pill_btn(

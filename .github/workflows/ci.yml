@@ -36,7 +36,10 @@ jobs:
       - name: Clippy
         run: cargo clippy -p nv-loader -p nv-bindgen -p nv-bindgen-fixture -p xtask --all-targets -- -D warnings
 
-      - name: Test Rust crates
+      - name: Test Rust crates without an external bindgen formatter
+        env:
+          # Minimal consumer toolchains can lack rustfmt. Keep both binding passes independent of it.
+          RUSTFMT: ${{ runner.temp }}/absent-rustfmt
         run: cargo test -p nv-loader -p nv-bindgen -p nv-bindgen-fixture -p xtask
 
       - name: Check Python stubs

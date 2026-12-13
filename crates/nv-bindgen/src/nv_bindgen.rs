@@ -856,6 +856,16 @@ fn use_prebuilt_bindings(
     Ok(inventory)
 }
 
+// The enum and probe checks consume formatted declarations. With an external
+// rustfmt, bindgen silently falls back to a flat token stream if it is missing.
+// Use the same in-process formatter for host and device on every toolchain.
+fn binding_builder() -> bindgen::Builder {
+    bindgen::Builder::default()
+        .formatter(bindgen::Formatter::Prettyplease)
+        .default_enum_style(bindgen::EnumVariation::Consts)
+        .generate_comments(false)
+}
+
 /// The types and constants of `spec` (its `allow_type` / `allow_var`) as `no_std` Rust (`core::`
 /// paths, no layout tests, `Default` derived), for device crates compiled by cuda-oxide: the
 /// same header-derived definitions the host sys crate uses, so host and device agree on layouts
@@ -879,10 +889,8 @@ pub fn core_types(spec: &LibSpec) -> Result<String, Error> {
         println!("cargo:rerun-if-changed={}", path.display());
         wrapper.push_str(&format!("#include <{name}>\n"));
     }
-    let mut b = bindgen::Builder::default()
+    let mut b = binding_builder()
         .header_contents(&format!("nv_bindgen_{}_core.h", spec.name), &wrapper)
-        .default_enum_style(bindgen::EnumVariation::Consts)
-        .generate_comments(false)
         .use_core()
         .layout_tests(false)
         .derive_default(true)
@@ -952,10 +960,8 @@ pub fn bindings(
     }
 
     let base = || {
-        let mut b = bindgen::Builder::default()
+        let mut b = binding_builder()
             .header_contents(&format!("nv_bindgen_{}.h", spec.name), &wrapper)
-            .default_enum_style(bindgen::EnumVariation::Consts)
-            .generate_comments(false)
             .wrap_unsafe_ops(true);
         for d in include_dirs {
             b = b.clang_arg(format!("-I{}", d.display()));

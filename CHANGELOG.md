@@ -7,6 +7,8 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+- `nv-bindgen` now uses the same in-process formatter for host and device bindings. A missing `rustfmt` could flatten generated declarations into one line, causing valid CUDA enums and header probes to fail validation.
+
 ### 2026-12-13 — cuBLAS arenas, runtime selection and CUDA graph capture
 
 - **`cublas`** added `SgemmArena` for packed column-major `sgemm_nn`. It leases A for reading and a shared B/C buffer for writing on one stream. Bind before capture and keep the arena, handle and workspace alive through the last replay. `finish()` attempts to synchronize even with a pending context error and releases both leases once the stream drains.

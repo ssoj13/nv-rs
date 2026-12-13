@@ -25,6 +25,7 @@ pub mod lt;
 
 pub use cuda_core_ext::Scratch;
 pub use error::{Error, Result, Status};
+pub use gemm::SgemmArena;
 pub use handle::{ComputeType, DataType, GemmAlgo, Handle, MathMode, Operation, PointerMode};
 pub use lt::{
     AlgoCapAttr, AlgoConfigAttr, BatchMode, EmulationDesc, EmulationDescAttr, Epilogue,
@@ -257,20 +258,18 @@ mod tests {
         handle
             .set_workspace(&mut scratch, 1 << 20, 1 << 20)
             .expect("set workspace");
-        let ws_ptr = scratch.shared_buffer().expect("workspace").cu_deviceptr();
+        let workspace = std::sync::Arc::downgrade(&scratch.shared_buffer().expect("workspace"));
         drop(scratch);
-        stream.synchronize().expect("sync");
-        // Without retention the stream-ordered pool hands the freed workspace straight back.
-        // SAFETY: the new buffer is only compared by address, never read.
-        let next = unsafe { cuda_core::DeviceBuffer::<u8>::uninitialized_async(&stream, 1 << 20) }
-            .expect("next allocation");
-        assert_ne!(
-            next.cu_deviceptr(),
-            ws_ptr,
-            "workspace freed while the cuBLAS handle still points at it"
+        assert!(
+            workspace.upgrade().is_some(),
+            "handle must retain the workspace"
         );
         sgemm_2x2(&handle, &stream).expect("sgemm on retained workspace");
         handle.clear_workspace().expect("clear workspace");
+        assert!(
+            workspace.upgrade().is_none(),
+            "clear must release the workspace"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! - [`external`] — memory and semaphores imported from Vulkan, D3D12 or another process
 //!   (`cuImportExternalMemory`, `cuImportExternalSemaphore`): the CUDA side of CUDA <-> wgpu
 //!   interop. Imported buffers become ordinary `cuda_core::RawDeviceBuffer`s.
-//! - [`array`] — CUDA arrays and mipmapped arrays, the storage textures and surfaces read from,
+//! - [`mod@array`] — CUDA arrays and mipmapped arrays, the storage textures and surfaces read from,
 //!   with host <-> array copies.
 //! - [`texture`] — texture objects (filtered reads; arrays, mipmapped arrays, pitched and linear
 //!   buffers) and surface objects (writes).

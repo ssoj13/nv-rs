@@ -7,6 +7,13 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+### 2026-12-13 — cuBLAS arenas, runtime selection and CUDA graph capture
+
+- **`cublas`** added `SgemmArena` for packed column-major `sgemm_nn`. It leases A for reading and a shared B/C buffer for writing on one stream. Bind before capture and keep the arena, handle and workspace alive through the last replay. `finish()` attempts to synchronize even with a pending context error and releases both leases once the stream drains.
+- **`Handle`** checks operand contexts for single and double precision GEMM, including strided batches. Ordinary and packed SGEMM share range and output overlap checks. Reusing a larger `Scratch` buffer exposes only the requested workspace bytes to cuBLAS. `Handle::new` rejects null handles and `Handle::close` reports teardown errors.
+- **`nv-loader` and `cublas-sys`** added Linux `libcublas.so.12` and `.11` candidates. The loader still requires the header major version or newer and skips candidates missing handle creation, destruction, stream binding, workspace, math mode, pointer mode or SGEMM before caching a library.
+- **`cuda-core-ext`** now attempts to end capture even when the context has a pending error. `CaptureGuard::end` returns the first error and dropping an active guard records it on the context.
+
 ### 2026-12-09 — `plan3.md` `/bughunt` Remediation (`BH3-01..25`) & `nv-demo` Window Geometry Persistence
 - **`nv-kit` (`crates/nv-kit/`)**:
   - `profiler.rs`: Bound `self.ctx.bind_to_thread()` on all `GpuPassProfiler` runtime methods, switched `Drop` to `cuda_core_ext::teardown::bind` + `Context::record_err`, tracked 6-stage `recorded_mask` and propagated `cuEventElapsedTime_v2` errors so failed/partial frames never corrupt `latest`; removed 5 dead CSG fields from `FrameTimings`; surfaced CUPTI `flush`/`drain` errors and zeroed idle `last_kernel_us`.

@@ -154,7 +154,12 @@ pub const CUBLAS: CatalogEntry = entry(
     "cublas",
     Group::Toolkit,
     &["cublas64_*"],
-    &["libcublas.so.13", "libcublas.so"],
+    &[
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so.11",
+        "libcublas.so",
+    ],
 );
 /// cuBLASLt (`cublaslt-sys`).
 pub const CUBLASLT: CatalogEntry = entry(

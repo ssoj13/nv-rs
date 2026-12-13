@@ -329,6 +329,9 @@ impl Handle {
         let mut raw = std::ptr::null_mut();
         // SAFETY: `cuda` is bound and alive; `raw` is a valid out-pointer.
         check("cublasCreate_v2", unsafe { sys::cublasCreate_v2(&mut raw) })?;
+        if raw.is_null() {
+            return Err(Error::Invalid("cublasCreate_v2 returned a null handle"));
+        }
         Ok(Self {
             raw,
             cuda: cuda.clone(),
@@ -467,10 +470,11 @@ impl Handle {
                 "scratch stream belongs to a different CUDA context than the cuBLAS handle",
             ));
         }
-        let (ptr, cap) = scratch.reserve(&stream, bytes, Some(budget))?;
+        let (ptr, _) = scratch.reserve(&stream, bytes, Some(budget))?;
         // `reserve(0)` reports the current buffer; `bytes == 0` asks for no workspace at all.
-        let (ptr, cap) = if bytes == 0 { (0, 0) } else { (ptr, cap) };
-        let buf = if cap == 0 {
+        // A reused scratch allocation may exceed the caller’s current budget.
+        let ptr = if bytes == 0 { 0 } else { ptr };
+        let buf = if bytes == 0 {
             None
         } else {
             scratch.shared_buffer()
@@ -486,10 +490,10 @@ impl Handle {
             })?;
             self.last_raw_stream.set(raw_s);
         }
-        // SAFETY: `self.raw` is live; `ptr` is valid for `cap` device bytes on `stream` (or null/0)
+        // SAFETY: `self.raw` is live; `ptr` is valid for `bytes` device bytes on `stream` (or null/0)
         // and `buf` keeps that allocation alive for as long as it stays installed.
         let set = check("cublasSetWorkspace_v2", unsafe {
-            sys::cublasSetWorkspace_v2(self.raw, ptr as usize as *mut std::ffi::c_void, cap)
+            sys::cublasSetWorkspace_v2(self.raw, ptr as usize as *mut std::ffi::c_void, bytes)
         });
         if set.is_ok() {
             *self.workspace.borrow_mut() = Some(BoundWorkspace { _buf: buf, stream });
@@ -531,18 +535,25 @@ impl Handle {
         })?;
         Ok(v)
     }
+    /// Destroys the native handle and reports any bind or cuBLAS error to the caller.
+    /// The workspace remains alive through the destroy call.
+    pub fn close(mut self) -> Result<()> {
+        self.cuda.bind_to_thread()?;
+        check("cublasDestroy_v2", self.destroy_raw())
+    }
+
+    fn destroy_raw(&mut self) -> sys::cublasStatus_t {
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        // SAFETY: both callers bind the owning context. Taking the live handle
+        // before the call prevents retrying destruction on an ambiguous failure.
+        unsafe { sys::cublasDestroy_v2(raw) }
+    }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // A failed bind leaves its driver error on `self.cuda` and skips the native call.
-            if cuda_core_ext::teardown::bind(&self.cuda) {
-                // SAFETY: `self.raw` was created by `cublasCreate_v2` and is destroyed once.
-                let code = unsafe { sys::cublasDestroy_v2(self.raw) };
-                teardown(code, "cublasDestroy_v2");
-            }
-            self.raw = std::ptr::null_mut();
+        if !self.raw.is_null() && cuda_core_ext::teardown::bind(&self.cuda) {
+            teardown(self.destroy_raw(), "cublasDestroy_v2");
         }
     }
 }

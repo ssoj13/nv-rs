@@ -1663,6 +1663,30 @@ mod linux_tests {
     }
 
     #[test]
+    fn cublas_searches_versioned_linux_runtimes_before_the_unversioned_link() {
+        let _gate = read_extra_dirs_gate();
+        let mut fake = Fake::default();
+        fake.env.insert("CUDA_HOME", "/cuda");
+        fake.dirs.insert(
+            PathBuf::from("/cuda/lib64"),
+            vec!["libcublas.so.12.4.5", "libcublas.so.11.9.0"],
+        );
+        let spec = catalog::CUBLAS.spec;
+        assert_eq!(spec.windows, &["cublas64_*"]);
+        let paths = linux_candidates_with(&fake, &spec);
+        let names = [
+            "libcublas.so.13",
+            "libcublas.so.12",
+            "libcublas.so.12.4.5",
+            "libcublas.so.11",
+            "libcublas.so.11.9.0",
+            "libcublas.so",
+        ];
+        assert!(paths.starts_with(&names.map(|name| Path::new("/cuda/lib64").join(name))));
+        assert!(paths.ends_with(&spec.linux.iter().map(PathBuf::from).collect::<Vec<_>>()));
+    }
+
+    #[test]
     fn linux_versioned_files_follow_a_missing_soname_link_newest_first() {
         let _gate = read_extra_dirs_gate();
         let mut fake = Fake::default();
@@ -1743,6 +1767,28 @@ mod linux_tests {
             linux: &["/a/libver.so.1", "/b/libver.so.1"],
         };
         (fake, spec)
+    }
+
+    #[test]
+    fn missing_symbol_does_not_mask_a_later_compatible_runtime() {
+        let _gate = read_extra_dirs_gate();
+        let (fake, spec) = versioned_spec();
+        let mut attempts = 0;
+        let loaded = open_first_with(&fake, &spec, |_| {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(Rejection::Failed("missing entry point".into()));
+            }
+            check_version(12, 12)
+        })
+        .expect("the second candidate is complete");
+        assert_eq!(attempts, 2);
+        let second = if cfg!(windows) {
+            Path::new(r"C:\DS\b").join("libver.dll")
+        } else {
+            PathBuf::from("/b/libver.so.1")
+        };
+        assert_eq!(loaded.path, second);
     }
 
     #[test]

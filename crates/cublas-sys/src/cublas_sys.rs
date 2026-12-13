@@ -2,9 +2,11 @@
 //!
 //! **What.** Generated at build time by `nv-bindgen` from the installed CUDA Toolkit
 //! (cublas_v2.h; headers are never committed). Each shim loads the toolkit's
-//! library on first use through `nv-loader` and returns `cublasStatus_t_CUBLAS_STATUS_NOT_INITIALIZED` when it is absent or
-//! `cublasStatus_t_CUBLAS_STATUS_NOT_SUPPORTED` when a symbol is missing — never a panic.
-//! **Used by** a future safe `cublas` crate; call [`load`] for a diagnosable load error.
+//! library on first use through `nv-loader`. Candidates must meet the header major version
+//! and provide the handle, stream, math, pointer mode, workspace and SGEMM entry points. Shims return
+//! `cublasStatus_t_CUBLAS_STATUS_NOT_INITIALIZED` if no candidate qualifies or
+//! `cublasStatus_t_CUBLAS_STATUS_NOT_SUPPORTED` for a missing optional symbol.
+//! **Used by** the safe `cublas` crate. Call [`load`] for a diagnosable load error.
 
 use nv_loader::Rejection;
 
@@ -16,9 +18,18 @@ nv_loader::exports_sys! {
     version: runtime_version,
 }
 
-/// Rejects a runtime whose major version is older than the `CUBLAS_VER_MAJOR` of the headers these
-/// bindings were generated from: within a major, NVIDIA keeps struct layouts and enum values
-/// stable; across majors they may differ, which would be silent ABI mismatch.
+// Bindgen stores a Result per symbol. Reject an incomplete candidate before the loader
+// caches it, without creating a handle or requiring a current CUDA context.
+macro_rules! require_exports {
+    ($lib:ident, $($symbol:ident),+ $(,)?) => {
+        $(
+            $lib.$symbol.as_ref()
+                .map_err(|e| format!("{} is unavailable: {e}", stringify!($symbol)))?;
+        )+
+    };
+}
+
+/// Check the header major version before requiring the core stream-based SGEMM API.
 fn runtime_version(lib: &api::CublasApi) -> Result<(), Rejection> {
     let get = *lib
         .cublasGetProperty
@@ -33,7 +44,18 @@ fn runtime_version(lib: &api::CublasApi) -> Result<(), Rejection> {
     }
     let found = u32::try_from(major)
         .map_err(|_| format!("cublasGetProperty reported major version {major}"))?;
-    nv_loader::check_version(CUBLAS_VER_MAJOR, found)
+    nv_loader::check_version(CUBLAS_VER_MAJOR, found)?;
+    require_exports!(
+        lib,
+        cublasCreate_v2,
+        cublasDestroy_v2,
+        cublasSetStream_v2,
+        cublasSetWorkspace_v2,
+        cublasSetMathMode,
+        cublasSetPointerMode_v2,
+        cublasSgemm_v2,
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -42,12 +64,41 @@ mod tests {
 
     #[test]
     fn inventory_lists_the_core_entry_points() {
-        for f in ["cublasCreate_v2", "cublasSgemm_v2", "cublasSetStream_v2"] {
+        for f in [
+            "cublasCreate_v2",
+            "cublasDestroy_v2",
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+            "cublasSetMathMode",
+            "cublasSetPointerMode_v2",
+            "cublasSgemm_v2",
+        ] {
             assert!(
                 INVENTORY.contains(&format!("\"{f}\"")),
                 "{f} missing from the inventory"
             );
         }
+    }
+
+    #[test]
+    fn missing_export_names_the_failed_symbol_and_preserves_the_cause() {
+        struct Api {
+            create: Result<(), &'static str>,
+            multiply: Result<(), &'static str>,
+        }
+        fn validate(lib: &Api) -> Result<(), Rejection> {
+            require_exports!(lib, create, multiply);
+            Ok(())
+        }
+
+        let mut lib = Api {
+            create: Ok(()),
+            multiply: Err("unresolved"),
+        };
+        let error = validate(&lib).expect_err("incomplete candidate");
+        assert_eq!(error.to_string(), "multiply is unavailable: unresolved");
+        lib.multiply = Ok(());
+        validate(&lib).expect("complete candidate");
     }
 
     #[test]

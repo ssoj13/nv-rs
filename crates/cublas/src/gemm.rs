@@ -11,8 +11,9 @@
 
 use crate::error::check;
 use crate::{ComputeType, DataType, Error, GemmAlgo, Handle, Operation, Result, sys};
-use cuda_core::{DeviceBuffer, Stream};
+use cuda_core::{AllocationLease, DeviceBuffer, RawDeviceBuffer, Stream};
 use std::ffi::c_void;
+use std::{ops::Range, sync::Arc};
 
 /// Validates column-major GEMM dimensions and leading dimensions, returning the minimum required
 /// element counts `(min_a, min_b, min_c)` for a single matrix of `A`, `B`, and `C`.
@@ -179,6 +180,135 @@ fn checked_bytes(elems: usize, dtype: DataType) -> Result<usize> {
         .ok_or(Error::Invalid("matrix byte size overflow"))
 }
 
+fn check_context(stream: &Stream, buffers: [&RawDeviceBuffer; 3]) -> Result<()> {
+    if buffers
+        .iter()
+        .any(|b| !cuda_core_ext::same_context(b.context(), stream.context()))
+    {
+        return Err(Error::Invalid(
+            "GEMM operand belongs to a different CUDA context",
+        ));
+    }
+    Ok(())
+}
+
+fn matrix_range(base: u64, bytes: usize, offset: usize, count: usize) -> Result<Range<u64>> {
+    let capacity = bytes / size_of::<f32>();
+    if offset > capacity || count > capacity - offset {
+        return Err(Error::Invalid(
+            "device buffer smaller than required GEMM matrix extent",
+        ));
+    }
+    let address = |i: usize| {
+        base.checked_add((i * size_of::<f32>()) as u64)
+            .ok_or(Error::Invalid("GEMM device address overflow"))
+    };
+    Ok(address(offset)?..address(offset + count)?)
+}
+
+fn check_output(a: &Range<u64>, b: &Range<u64>, c: &Range<u64>) -> Result<()> {
+    if !c.is_empty()
+        && [a, b]
+            .iter()
+            .any(|r| !r.is_empty() && r.start < c.end && c.start < r.end)
+    {
+        return Err(Error::Invalid("GEMM output overlaps an input matrix"));
+    }
+    Ok(())
+}
+
+/// Packed SGEMMs with A in one allocation and disjoint B/C regions in a shared arena.
+///
+/// Bind before capture and keep this object, the handle and its workspace alive
+/// through the last replay on the bound stream. Access leases cover the entire
+/// session, so individual submissions need no allocation, event or synchronization.
+/// End capture before releasing the arena.
+pub struct SgemmArena {
+    stream: Arc<Stream>,
+    a: RawDeviceBuffer,
+    bc: RawDeviceBuffer,
+    leases: Option<[AllocationLease; 2]>,
+}
+
+impl SgemmArena {
+    /// Reserves read access to A and write access to the B/C arena on one stream.
+    pub fn new(
+        stream: &Arc<Stream>,
+        a: &DeviceBuffer<f32>,
+        bc: &mut DeviceBuffer<f32>,
+    ) -> Result<Self> {
+        let a = a.storage();
+        let bc = bc.storage();
+        let leases = [
+            a.acquire(stream, false, false)?,
+            bc.acquire(stream, true, false)?,
+        ];
+        Ok(Self {
+            stream: stream.clone(),
+            a: a.clone(),
+            bc: bc.clone(),
+            leases: Some(leases),
+        })
+    }
+
+    /// Computes column-major C(m,n) = alpha A(m,k) B(k,n) + beta C(m,n).
+    /// Offsets count f32 elements from A, B/C and B/C respectively.
+    pub fn sgemm_nn(
+        &mut self,
+        handle: &Handle,
+        [m, n, k]: [i32; 3],
+        offsets: [usize; 3],
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if m <= 0 || n <= 0 || k <= 0 {
+            return Err(Error::Invalid("packed GEMM dimensions must be positive"));
+        }
+        handle.submit_sgemm(
+            &self.stream,
+            Sgemm {
+                ops: [Operation::N; 2],
+                shape: [m, n, k],
+                leading: [m, k, m],
+                scales: [alpha, beta],
+            },
+            [&self.a, &self.bc, &self.bc],
+            offsets,
+        )
+    }
+
+    /// Waits for the last use and releases both leases before returning success.
+    pub fn finish(mut self) -> Result<()> {
+        // A sticky context error would otherwise prevent the wait itself.
+        let pending = self.stream.context().check_err();
+        let drained = self.stream.synchronize();
+        if drained.is_ok() {
+            self.leases = None;
+        }
+        pending.and(drained)?;
+        Ok(())
+    }
+}
+
+impl Drop for SgemmArena {
+    fn drop(&mut self) {
+        if let Some([a, bc]) = self.leases.take() {
+            let ctx = self.stream.context();
+            let pending = ctx.check_err();
+            let first = a.retain_until_complete(&self.stream);
+            let second = bc.retain_until_complete(&self.stream);
+            ctx.record_err(pending.and(first).and(second));
+        }
+    }
+}
+
+struct Sgemm {
+    ops: [Operation; 2],
+    shape: [i32; 3],
+    leading: [i32; 3],
+    scales: [f32; 2],
+}
+
 impl Handle {
     /// Single-precision matrix multiply: `C = alpha * op(A) * op(B) + beta * C` (column-major).
     #[expect(
@@ -202,13 +332,40 @@ impl Handle {
         c: &mut DeviceBuffer<f32>,
         ldc: i32,
     ) -> Result<()> {
+        self.submit_sgemm(
+            stream,
+            Sgemm {
+                ops: [transa, transb],
+                shape: [m, n, k],
+                leading: [lda, ldb, ldc],
+                scales: [alpha, beta],
+            },
+            [a.storage(), b.storage(), c.storage()],
+            [0; 3],
+        )
+    }
+
+    fn submit_sgemm(
+        &self,
+        stream: &Stream,
+        params: Sgemm,
+        buffers: [&RawDeviceBuffer; 3],
+        [oa, ob, oc]: [usize; 3],
+    ) -> Result<()> {
+        let Sgemm {
+            ops: [transa, transb],
+            shape: [m, n, k],
+            leading: [lda, ldb, ldc],
+            scales: [alpha, beta],
+        } = params;
         let (min_a, min_b, min_c) = validate_gemm_dims(m, n, k, transa, transb, lda, ldb, ldc)?;
         self.require_host_pointer_mode()?;
-        if a.len() < min_a || b.len() < min_b || c.len() < min_c {
-            return Err(Error::Invalid(
-                "device buffer smaller than required GEMM matrix extent",
-            ));
-        }
+        check_context(stream, buffers)?;
+        let [a, b, c] = buffers;
+        let a = matrix_range(a.cu_deviceptr(), a.len_bytes(), oa, min_a)?;
+        let b = matrix_range(b.cu_deviceptr(), b.len_bytes(), ob, min_b)?;
+        let c = matrix_range(c.cu_deviceptr(), c.len_bytes(), oc, min_c)?;
+        check_output(&a, &b, &c)?;
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is bound to `stream`, host `alpha`/`beta` are valid for the call,
         // and device pointers are validated against column-major matrix extents.
@@ -221,12 +378,12 @@ impl Handle {
                 n,
                 k,
                 &alpha,
-                a.cu_deviceptr() as usize as *const f32,
+                a.start as usize as *const f32,
                 lda,
-                b.cu_deviceptr() as usize as *const f32,
+                b.start as usize as *const f32,
                 ldb,
                 &beta,
-                c.cu_deviceptr() as usize as *mut f32,
+                c.start as usize as *mut f32,
                 ldc,
             )
         })
@@ -261,6 +418,7 @@ impl Handle {
                 "device buffer smaller than required GEMM matrix extent",
             ));
         }
+        check_context(stream, [a.storage(), b.storage(), c.storage()])?;
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is bound to `stream`, host `alpha`/`beta` are valid for the call,
         // and device pointers are validated against column-major matrix extents.
@@ -327,6 +485,7 @@ impl Handle {
                 "device buffer smaller than required strided-batched GEMM extent",
             ));
         }
+        check_context(stream, [a.storage(), b.storage(), c.storage()])?;
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
         check("cublasSgemmStridedBatched", unsafe {
@@ -396,6 +555,7 @@ impl Handle {
                 "device buffer smaller than required strided-batched GEMM extent",
             ));
         }
+        check_context(stream, [a.storage(), b.storage(), c.storage()])?;
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
         check("cublasDgemmStridedBatched", unsafe {
@@ -852,5 +1012,77 @@ impl Handle {
                 compute_type.raw(),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_ranges_bound_offsets_addresses_and_aliases() {
+        let a = matrix_range(64, 16, 1, 3).unwrap();
+        let b = matrix_range(0, 64, 4, 4).unwrap();
+        assert_eq!(a, 68..80);
+        assert_eq!(b, 16..32);
+        assert!(matrix_range(0, 16, usize::MAX, 1).is_err());
+        assert!(matrix_range(0, 16, 1, usize::MAX).is_err());
+        assert!(matrix_range(u64::MAX - 3, 4, 0, 1).is_err());
+        for c in [16..32, 12..20, 28..36, 12..36, 64..72, 76..84] {
+            assert!(check_output(&a, &b, &c).is_err(), "{c:?}");
+        }
+        for c in [0..16, 32..68, 80..96, 20..20] {
+            check_output(&a, &b, &c).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "GPU: needs CUDA driver and cuBLAS"]
+    fn gpu_packed_arena_keeps_storage_and_orders_shared_outputs() {
+        let ctx = cuda_core::Context::new(0).unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let other = ctx.new_stream().unwrap();
+        let handle = Handle::new(&ctx).unwrap();
+        let a = DeviceBuffer::from_host(&stream, &[-1., 1., 2., 3., 4., 5., 6.]).unwrap();
+        let mut bc =
+            DeviceBuffer::from_host(&stream, &[-2., -3., 2., 3., 4., 1., 1., 1., -4.]).unwrap();
+        let mut arena = SgemmArena::new(&stream, &a, &mut bc).unwrap();
+        drop(a);
+        assert!(bc.storage().acquire(&other, false, false).is_err());
+        for offsets in [
+            [2, 2, 5],
+            [1, 2, 7],
+            [1, 2, 3],
+            [1, 2, 2],
+            [1, usize::MAX, 5],
+        ] {
+            assert!(matches!(
+                arena.sgemm_nn(&handle, [3, 1, 2], offsets, 1., 0.),
+                Err(Error::Invalid(_))
+            ));
+        }
+        // [1 4; 2 5; 3 6] * [2; 3] = [14; 19; 24].
+        for _ in 0..2 {
+            arena
+                .sgemm_nn(&handle, [3, 1, 2], [1, 2, 5], 2., 1.)
+                .unwrap();
+        }
+        arena.finish().unwrap();
+        let mut out = [0.; 9];
+        bc.copy_to_host(&other, &mut out).unwrap();
+        assert_eq!(out, [-2., -3., 2., 3., 4., 57., 77., 97., -4.]);
+        let arena = SgemmArena::new(
+            &stream,
+            &bc,
+            &mut DeviceBuffer::from_host(&stream, &[0.; 4]).unwrap(),
+        )
+        .unwrap();
+        let error = cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+        ctx.record_err::<()>(Err(error));
+        assert!(matches!(arena.finish(), Err(Error::Driver(e)) if e == error));
+        bc.storage()
+            .acquire(&other, true, false)
+            .expect("release after drain");
+        handle.close().unwrap();
     }
 }

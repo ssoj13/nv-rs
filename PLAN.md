@@ -1,10 +1,10 @@
 # nv-rs — Authoritative Plan & Handoff
 
-> Single source of truth for current status, resume pointer, open items, active ADRs, measured baselines, and verification gates (updated `2026-12-12`). Historical closed ledgers (`HANDOFF.md`, `plan1.md`, `plan2_full.md`, `plan3.md`, `wave_final.md`) live in [`CHANGELOG.md`](CHANGELOG.md) and git history. Repository guide: [`AGENTS.md`](AGENTS.md); diagrams: [`DIAGRAMS.md`](DIAGRAMS.md).
+> Single source of truth for current status, resume pointer, open items, active ADRs, measured baselines, and verification gates (updated `2026-12-13`). Historical closed ledgers (`HANDOFF.md`, `plan1.md`, `plan2_full.md`, `plan3.md`, `wave_final.md`) live in [`CHANGELOG.md`](CHANGELOG.md) and git history. Repository guide: [`AGENTS.md`](AGENTS.md); diagrams: [`DIAGRAMS.md`](DIAGRAMS.md).
 
 ## 1. Current State & Resume Pointer
 
-- **HEAD**: `main` @ `6c2c8e3` (pushed to `git@github.com:ssoj13/nv-rs.git`).
+- **Current work** follows `008783a`. See the [unreleased changes](CHANGELOG.md#unreleased) for `SgemmArena`, GEMM validation, handle and workspace lifetime, runtime selection and capture cleanup. The CI and hardware results below describe the earlier `6c2c8e3` baseline.
 - **Open-source invariant**: **zero private git dependencies**. `deny.toml` allows only crates.io + `https://github.com/NVIDIA/cuda-rust.git` (`cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`). Pure-CSG worlds, `csg-render-optix`, `csg-studio`, and `csg-flight-nav` live in companion repo `csg-rs`.
 - **CI/CD & Docs**: GitHub Actions `CI` **5/5 GREEN** (`check` Ubuntu + Windows, `cargo deny`, `device build`, `workspace` Windows) and `Deploy Docs to GitHub Pages` GREEN (`docs/` Starlight 20 pages + 6 SVG/WebP visuals in `docs/slides/`).
 - **Hardware verification (`RTX 3080 Ti`, `sm_86`, CUDA 13.3, OptiX 9.1, Windows 11)**:
@@ -18,12 +18,12 @@
   - `2026-12-09` (`10dd143`): `nv-kit` / `nv-loader::optix_sdk` / `nv-demo` `/bughunt` (`BH3-01..25`) + window geometry persistence.
   - `2026-11-29..30` (`9b9eb94`): open-source split from `csg-rs`, `HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `DPY:P17` (26 PEP 561 `.pyi` stubs).
 
-## 2. Open Items (5 Remaining — All External or Human-Gated)
-
-Every actionable local item in `nv-rs` is closed. Only these 5 external/human-gated items remain:
+## 2. Open Items
 
 | ID | What | Blocker / Owner |
 | --- | --- | --- |
+| `BLAS:LEASE` | Ordinary `Handle` GEMM calls validate contexts but acquire no operand leases. Callers must order external cross-stream access and keep buffers alive through completion. | Extend lease coverage beyond `SgemmArena` and test conflicting access on a second stream. |
+| `LDR:CUBLASLT` | `cublaslt-sys` lacks a runtime ABI major check. An unversioned Linux link or a Windows wildcard may select an older runtime. | Validate the runtime against the generated headers before expanding the cuBLASLt soname list. |
 | `VIS:DEMO` | Interactive visual inspection of `nv-demo` (Hero SDF fractals, NURBS hyperboloid astral rain OMM/Any-Hit veil, SER, DLSS SR/RR, cuFFT bloom, NVRTC hot-reload, MP4/JPEG export). | Human at desktop (`~/.cargo/bin/nv-demo.exe` ready) |
 | `LNX:ALL` | Live Linux execution of `nccl` (needs 2+ GPUs), `cufile` (needs GDS), `python/` Linux wheel build, and Linux `nvcomp` headers. *(Linux compile + clippy already clean in CI.)* | Needs Linux GPU host |
 | `PREBUILT:REGEN` | Run `cargo xtask prebuilt` once newer SDKs (NVAPI ≥ 62115, cuDNN, NGX, OptiX) are installed locally; regenerating on older local NVAPI (61683) would downgrade committed bindings. | Needs newer SDKs |

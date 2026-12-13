@@ -703,30 +703,35 @@ pub struct CaptureGuard<'s, 'g> {
 }
 
 impl CaptureGuard<'_, '_> {
-    /// Ends stream capture (`cuStreamEndCapture`), returning any driver error directly.
+    /// Ends stream capture even if the context has a pending driver error.
+    /// Returns the first error, consuming it just like a regular context operation.
     pub fn end(mut self) -> Result<(), DriverError> {
-        self.active = false;
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), DriverError> {
         let _guard = self.graph.owner.lock_graph();
-        self.graph.owner.ctx.bind_to_thread()?;
+        // bind_to_thread checks the sticky error before binding. Preserve it
+        // separately so it cannot prevent the matching cuStreamEndCapture.
+        let pending = self.graph.owner.ctx.check_err();
+        if let Err(error) = self.graph.owner.ctx.bind_to_thread() {
+            return pending.and(Err(error));
+        }
         let mut out_graph: sys::CUgraph = std::ptr::null_mut();
+        // Once attempted, end must not be repeated, even on capture invalidation.
+        self.active = false;
         // SAFETY: `self.stream` is actively capturing into `self.graph` on this thread.
-        unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut out_graph) }.result()
+        let ended = unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut out_graph) };
+        pending.and(ended.result())
     }
 }
 
 impl Drop for CaptureGuard<'_, '_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if self.active {
+            let result = self.finish();
+            self.graph.owner.ctx.record_err(result);
         }
-        self.active = false;
-        let _guard = self.graph.owner.lock_graph();
-        let raw_stream = self.stream.cu_stream();
-        teardown(&self.graph.owner.ctx, || {
-            let mut out_graph: sys::CUgraph = std::ptr::null_mut();
-            // SAFETY: ending an abandoned capture prevents the stream from staying poisoned.
-            unsafe { sys::cuStreamEndCapture(raw_stream, &mut out_graph) }
-        });
     }
 }
 
@@ -830,6 +835,35 @@ mod tests {
         assert_eq!(ConditionalType::IfElse.raw_and_size().unwrap().1, 2);
         assert_eq!(ConditionalType::While.raw_and_size().unwrap().1, 1);
         assert_eq!(ConditionalType::Switch(4).raw_and_size().unwrap().1, 4);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 12.4+ GPU"]
+    fn gpu_capture_finishes_despite_pending_context_error() {
+        let ctx = Context::new(0).expect("CUDA context");
+        let stream = ctx.new_stream().expect("CUDA stream");
+        let injected = DriverError(sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY);
+        for explicit in [true, false] {
+            let mut graph = Graph::new(&ctx).unwrap();
+            let capture = graph
+                .begin_capture_to_graph(&stream, &[], CaptureMode::Relaxed)
+                .unwrap();
+            ctx.record_err::<()>(Err(injected));
+            if explicit {
+                assert_eq!(capture.end(), Err(injected));
+            } else {
+                drop(capture);
+                assert_eq!(ctx.check_err(), Err(injected));
+            }
+            ctx.check_err().expect("the error must surface only once");
+            // The old guard consumed the error but left this stream capturing.
+            graph
+                .begin_capture_to_graph(&stream, &[], CaptureMode::Relaxed)
+                .expect("stream must accept another capture")
+                .end()
+                .unwrap();
+            stream.synchronize().unwrap();
+        }
     }
 
     #[test]

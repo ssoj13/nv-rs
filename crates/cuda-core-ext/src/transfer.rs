@@ -240,14 +240,45 @@ impl<'a> Batch<'_, 'a> {
         offset: usize,
         src: &[T],
     ) -> Result<(), DriverError> {
-        let Some((address, lease)) = self.prepare(device, offset, src.len(), true)? else {
+        self.upload_rows(device, offset, src.len(), src.len(), src)
+    }
+
+    /// Upload tightly packed rows into a pitched allocation without writing padding.
+    /// Offset, logical width and destination pitch are in elements. A nonempty
+    /// source must contain an integral number of non-overlapping rows.
+    pub fn upload_rows<T: Pod>(
+        &mut self,
+        device: &DeviceBuffer<T>,
+        offset: usize,
+        width: usize,
+        pitch: usize,
+        src: &[T],
+    ) -> Result<(), DriverError> {
+        if src.is_empty() {
+            self.prepare(device, offset, 0, true)?;
+            return Ok(());
+        }
+        if width == 0 || pitch < width || !src.len().is_multiple_of(width) {
+            return Err(crate::invalid_value());
+        }
+        let rows = src.len() / width;
+        let span = (rows - 1)
+            .checked_mul(pitch)
+            .and_then(|last| last.checked_add(width))
+            .ok_or_else(crate::invalid_value)?;
+        let pitch_bytes = pitch
+            .checked_mul(size_of::<T>())
+            .ok_or_else(crate::invalid_value)?;
+        let Some((address, lease)) = self.prepare(device, offset, span, true)? else {
             return Ok(());
         };
         let bytes: &[u8] = bytemuck::cast_slice(src);
         let stream = Arc::clone(&self.pool.stream);
         let host = self.pool.reserve(bytes.len(), lease)?;
         host.copy_from_slice(bytes);
-        upload_bytes(&stream, address, host)
+        Copy2d::new(bytes.len() / rows, rows)
+            .upload(host.as_ptr().cast(), address, pitch_bytes)
+            .submit(&stream)
     }
 
     /// Enqueue a device read. Only a successful wait publishes the staged data.
@@ -295,6 +326,35 @@ impl Drop for Batch<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn pitched_upload_checks_the_last_row_and_keeps_padding() -> Result<(), DriverError> {
+        let ctx = cuda_core::Context::new(0)?;
+        let stream = ctx.new_stream()?;
+        let device = DeviceBuffer::from_host(&stream, &[99_u32; 9])?;
+        let mut pool = TransferPool::new(&stream);
+        let mut batch = pool.begin()?;
+        let packed = [1, 2, 3, 4, 5, 6];
+        for (offset, width, pitch) in [
+            (2, 2, 3),
+            (1, 0, 3),
+            (1, 2, 1),
+            (1, 4, 4),
+            (1, 2, usize::MAX),
+        ] {
+            assert!(
+                batch
+                    .upload_rows(&device, offset, width, pitch, &packed)
+                    .is_err()
+            );
+        }
+        batch.upload_rows(&device, 1, 2, 3, &packed)?;
+        batch.finish()?;
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(device.to_host_vec(&stream)?, [99, 1, 2, 99, 3, 4, 99, 5, 6]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUDA device"]

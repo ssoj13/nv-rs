@@ -7,6 +7,10 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+- `cuda-core-ext` adds [stream-ordered transfers](crates/cuda-core-ext/src/transfer.rs). `TransferPool` batches checked subranges with reusable pinned storage. `UploadSlot` keeps asynchronous snapshots alive through completion. `readback` checks all planes before copying. If the wait fails, it retains the attempted destinations and leaves their vectors empty.
+- [Driver queries](crates/cuda-core-ext/src/driver.rs) expose the CUDA version and the current thread’s free and total device memory. Bind the CUDA context before calling `current_memory_info`.
+- `optix::Accel::instance_sizes` checks the device context, alignment and record span before querying IAS output and scratch sizes. Use the same `BuildOptions` for sizing and building.
+
 - OptiX `InstanceBuffer` now waits before replacing instance records or child handles. A failed wait preserves the previous batch. A failed submission requires a new full upload. If teardown cannot confirm completion, it retains the DMA buffers to prevent premature reuse.
 
 - `nv-bindgen` now uses the same in-process formatter for host and device bindings. A missing `rustfmt` could flatten generated declarations into one line, causing valid CUDA enums and header probes to fail validation.

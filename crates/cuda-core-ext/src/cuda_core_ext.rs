@@ -16,6 +16,7 @@
 //! - [`host`] — page-locking memory the caller already owns (`HostRegistration`), owned mapped
 //!   pinned buffers (`MappedPinnedBuffer`, cached or write-combined `DEVICEMAP`), and managed
 //!   (unified) memory (`ManagedBuffer`).
+//! - [`driver`] — installed driver version and the current context's free and total memory.
 //! - [`device_id`] — device UUID and Windows LUID, to pair a CUDA device with a Vulkan or DXGI
 //!   adapter.
 //! - [`green`] — green contexts: one GPU split into SM partitions with priority-validated streams.
@@ -39,6 +40,7 @@
 
 pub mod array;
 pub mod device_id;
+pub mod driver;
 pub mod external;
 pub mod graph;
 pub mod green;

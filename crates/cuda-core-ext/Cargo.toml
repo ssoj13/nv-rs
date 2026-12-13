@@ -13,6 +13,10 @@ path = "src/cuda_core_ext.rs"
 [dependencies]
 cuda-core.workspace = true
 cuda-bindings.workspace = true
+bytemuck.workspace = true
+smallvec = "1"
+# Same CUDA 13.0 baseline and runtime driver loading as cuda-bindings. No CUDA runtime or NVRTC.
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "cuda-13000", "fallback-dynamic-loading"] }
 
 [lints]
 workspace = true

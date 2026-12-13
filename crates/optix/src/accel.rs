@@ -522,7 +522,8 @@ impl Default for BuildOptions {
 }
 
 impl BuildOptions {
-    fn flags(&self) -> u32 {
+    /// Native build flags shared by sizing and the corresponding OptiX build.
+    pub fn flags(&self) -> u32 {
         let mut flags = if self.prefer_fast_trace {
             sys::OptixBuildFlags_OPTIX_BUILD_FLAG_PREFER_FAST_TRACE
         } else {
@@ -1802,6 +1803,32 @@ pub enum Relink<'a> {
     Micromaps(&'a [Option<Arc<OpacityMicromapArray>>]),
 }
 
+/// Bytes reported for a contiguous array of instances before compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceSizes {
+    /// Output capacity for one instance acceleration structure.
+    pub output: usize,
+    /// Scratch capacity for a full build.
+    pub temp: usize,
+    /// Scratch capacity for an in-place update, zero when updates are disabled.
+    pub temp_update: usize,
+}
+
+fn check_instance_span(address: u64, bytes: usize, n: u32) -> Result<()> {
+    if n == 0 {
+        return Err(Error::Invalid(
+            "an instance structure needs at least one instance",
+        ));
+    }
+    if address == 0 || !address.is_multiple_of(u64::from(sys::OPTIX_INSTANCE_BYTE_ALIGNMENT)) {
+        return Err(Error::Invalid("misaligned or null instance array"));
+    }
+    if n as usize > bytes / size_of::<sys::OptixInstance>() {
+        return Err(Error::Invalid("instance array exceeds its device buffer"));
+    }
+    Ok(())
+}
+
 /// A built acceleration structure.
 ///
 /// **Stream rule.** An instance structure ([`Self::instances`], [`Self::instance_pointers`],
@@ -1895,6 +1922,50 @@ impl Accel {
         let cx = Self::cx(ctx, stream, &opts)?;
         let inputs = pointer_inputs(&cx, instances)?;
         Self::build(ctx, stream, scratch, inputs, &opts)
+    }
+
+    /// Size one IAS over the first `n` tightly packed `OptixInstance` records in `instances`.
+    ///
+    /// The query checks the allocation context, alignment and capacity. It neither builds
+    /// the IAS nor validates the records or child traversables. No device work is enqueued
+    /// and no budget is consumed. Reuse the sizes only with the same count and options.
+    pub fn instance_sizes(
+        ctx: &DeviceContext,
+        instances: &DeviceBuffer<u8>,
+        n: u32,
+        opts: BuildOptions,
+    ) -> Result<InstanceSizes> {
+        if !cuda_core_ext::same_context(instances.context(), ctx.cuda()) {
+            return Err(Error::Invalid(
+                "instance array belongs to another CUDA context",
+            ));
+        }
+        check_instance_span(instances.cu_deviceptr(), instances.len(), n)?;
+        let inputs = [instance_array_input(
+            sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
+            instances.cu_deviceptr(),
+            n,
+        )];
+        let mut options = sys::OptixAccelBuildOptions {
+            buildFlags: opts.flags(),
+            operation: sys::OptixBuildOperation_OPTIX_BUILD_OPERATION_BUILD,
+            motionOptions: opts.motion_sys()?,
+        };
+        let build = Self::sizes(ctx, &options, &inputs)?;
+        let temp_update = if opts.allow_update {
+            options.operation = sys::OptixBuildOperation_OPTIX_BUILD_OPERATION_UPDATE;
+            let update = Self::sizes(ctx, &options, &inputs)?;
+            build
+                .tempUpdateSizeInBytes
+                .max(update.tempUpdateSizeInBytes)
+        } else {
+            0
+        };
+        Ok(InstanceSizes {
+            output: build.outputSizeInBytes,
+            temp: build.tempSizeInBytes,
+            temp_update,
+        })
     }
 
     /// Builds or updates an instance acceleration structure directly into `target`, reading from
@@ -2731,6 +2802,26 @@ impl Accel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_sizing_checks_the_record_span_before_querying_optix() {
+        let address = u64::from(sys::OPTIX_INSTANCE_BYTE_ALIGNMENT);
+        let bytes = 2 * size_of::<sys::OptixInstance>();
+        assert!(check_instance_span(address, bytes, 2).is_ok());
+        assert!(check_instance_span(address, bytes, 1).is_ok());
+        for (ptr, capacity, n) in [
+            (0, bytes, 1),
+            (address + 1, bytes, 1),
+            (address, bytes, 0),
+            (address, bytes - 1, 2),
+            (address, bytes, u32::MAX),
+        ] {
+            assert!(matches!(
+                check_instance_span(ptr, capacity, n),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
 
     const CURVES: [CurveType; 10] = [
         CurveType::RoundLinear,

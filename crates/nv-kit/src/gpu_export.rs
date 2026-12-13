@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use cuda_bindings as cu;
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
 };
@@ -674,14 +673,12 @@ fn cached_cuda_driver_version() -> i32 {
     if cached > 0 {
         return cached;
     }
-    let mut ver: i32 = 0;
-    // SAFETY: `ver` is a valid writable `i32`; `cuDriverGetVersion` is thread-safe.
-    let rc = unsafe { cu::cuDriverGetVersion(&mut ver) };
-    if rc == cu::cudaError_enum_CUDA_SUCCESS && ver > 0 {
-        DRIVER_VER.store(ver, Ordering::Relaxed);
-        ver
-    } else {
-        0
+    match cuda_core_ext::driver::version() {
+        Ok(ver) if ver > 0 => {
+            DRIVER_VER.store(ver, Ordering::Relaxed);
+            ver
+        }
+        _ => 0,
     }
 }
 

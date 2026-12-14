@@ -74,6 +74,7 @@ pub struct Pipeline {
     raw: sys::OptixPipeline,
     params_size: usize,
     ctx: Arc<DeviceContext>,
+    allowed_headers: Vec<[u8; crate::sbt::HEADER]>,
     _groups: Vec<Arc<ProgramGroup>>,
 }
 
@@ -119,13 +120,32 @@ impl Pipeline {
             )
         };
         check_log("optixPipelineCreate", code, &log, log_len)?;
+        let mut allowed_headers = Vec::with_capacity(groups.len());
+        for g in groups {
+            let mut hdr = [0u8; crate::sbt::HEADER];
+            g.pack_header(&mut hdr)?;
+            if !allowed_headers.contains(&hdr) {
+                allowed_headers.push(hdr);
+            }
+        }
         let pipeline = Self {
             raw,
             params_size: options.params_size,
             ctx: ctx.clone(),
+            allowed_headers,
             _groups: groups.to_vec(),
         };
         Ok((pipeline, log_text(&log, log_len)))
+    }
+
+    /// Returns `true` when every record in `sbt` lives on this pipeline's CUDA context and was
+    /// packed from a [`ProgramGroup`] linked into this pipeline.
+    pub fn owns_sbt(&self, sbt: &ShaderBindingTable) -> bool {
+        sbt.on_context(self.ctx.cuda())
+            && sbt
+                .headers()
+                .iter()
+                .all(|h| self.allowed_headers.contains(h))
     }
 
     /// Sets the stack sizes (bytes) and the maximum traversable graph depth (2 for one IAS over

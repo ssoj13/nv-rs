@@ -9,6 +9,9 @@
 //! - [`CaptureGuard`] — RAII `cuStreamBeginCaptureToGraph` / `cuStreamEndCapture` helper for
 //!   populating root or conditional body graphs from existing stream-based kernels.
 //! - [`GraphExec`] — instantiated executable graph with `upload`, `launch`, and `update`.
+//! - [`SlotPredicateKernels`], [`PredicateMode`] — safe, bounds- and lease-checked device kernels
+//!   that feed `cudaGraphSetConditional` from device `u32` slots and execute host-free countdown +
+//!   accumulator loop steps inside conditional graph bodies.
 //!
 //! **Why.** Stream-capture-only wrappers cannot construct conditional nodes (`WHILE` substep loops,
 //! `IF` masked resets, `SWITCH` multi-rate dispatch) or perform in-place parameter updates.
@@ -16,10 +19,19 @@
 
 use crate::{invalid_value, same_context, teardown};
 use cuda_core::sys;
-use cuda_core::{Context, DriverError, Event, IntoResult, Stream};
+use cuda_core::{
+    AllocationLease, Context, DeviceBuffer, DriverError, Event, Function, IntoResult, Module,
+    RawDeviceBuffer, Stream, completion::retain_until_complete,
+};
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+const GRAPH_COND_PTX: &str = include_str!("device/graph_cond.ptx");
+
+/// Minimum CUDA driver version supporting conditional graph nodes (`12.4` = `12040`).
+const MIN_CONDITIONAL_DRIVER_VERSION: i32 = 12040;
 
 /// Owns a root `CUgraph` and synchronizes all driver calls touching the root graph or any of its
 /// CUDA-owned conditional body graphs (CUDA `CUgraph` objects are not thread-safe).
@@ -31,6 +43,14 @@ struct GraphOwner {
     /// Retains `Event` handles referenced by event-record / event-wait nodes so they outlive
     /// `CUgraph` and any instantiated `GraphExec`.
     retained_events: Mutex<Vec<Arc<Event>>>,
+    /// Conditional handles created on this root graph (`cuGraphConditionalHandleCreate`).
+    owned_handles: Mutex<Vec<sys::CUgraphConditionalHandle>>,
+    /// Device allocations (`(buffer, write)`) referenced by safe kernel nodes in this graph tree,
+    /// deduplicated by `allocation_id()` so `GraphExec::launch` acquires one completion lease per
+    /// allocation.
+    retained_buffers: Mutex<Vec<(RawDeviceBuffer, bool)>>,
+    /// CUDA modules backing `CUfunction`s added by safe kernel nodes in this graph tree.
+    retained_modules: Mutex<Vec<Arc<Module>>>,
     /// True once any conditional node has been added to this graph tree (CUDA forbids using a
     /// graph containing conditional nodes as a child graph in `cuGraphAddChildGraphNode`).
     has_conditionals: AtomicBool,
@@ -59,6 +79,59 @@ impl GraphOwner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn record_handle(&self, handle: sys::CUgraphConditionalHandle) {
+        let mut guard = self
+            .owned_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(handle);
+    }
+
+    fn owns_handle(&self, handle: sys::CUgraphConditionalHandle) -> bool {
+        self.owned_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&handle)
+    }
+
+    fn retain_buffer(&self, buf: &RawDeviceBuffer, write: bool) {
+        let mut guard = self
+            .retained_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = buf.allocation_id();
+        if let Some((_, existing_write)) = guard.iter_mut().find(|(b, _)| b.allocation_id() == id) {
+            *existing_write |= write;
+        } else {
+            guard.push((buf.clone(), write));
+        }
+    }
+
+    fn snapshot_buffers(&self) -> Vec<(RawDeviceBuffer, bool)> {
+        self.retained_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn retain_module(&self, module: &Arc<Module>) {
+        let mut guard = self
+            .retained_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|m| Arc::ptr_eq(m, module)) {
+            guard.push(module.clone());
+        }
+    }
+
+    fn snapshot_modules(&self) -> Arc<[Arc<Module>]> {
+        self.retained_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .into()
     }
 }
 
@@ -279,6 +352,9 @@ impl Graph {
             ctx: ctx.clone(),
             lock: Mutex::new(()),
             retained_events: Mutex::new(Vec::new()),
+            owned_handles: Mutex::new(Vec::new()),
+            retained_buffers: Mutex::new(Vec::new()),
+            retained_modules: Mutex::new(Vec::new()),
             has_conditionals: AtomicBool::new(false),
         });
         Ok(Self {
@@ -373,6 +449,12 @@ impl Graph {
         .result()?;
         for ev in child.owner.snapshot_events() {
             self.owner.retain_event(&ev);
+        }
+        for (buf, write) in child.owner.snapshot_buffers() {
+            self.owner.retain_buffer(&buf, write);
+        }
+        for module in child.owner.snapshot_modules().iter() {
+            self.owner.retain_module(module);
         }
         Ok(GraphNode { raw: node })
     }
@@ -484,7 +566,14 @@ impl Graph {
         // SAFETY: `self.raw` and `cu_ctx` are live; `handle` is a valid out-pointer.
         unsafe { sys::cuGraphConditionalHandleCreate(&mut handle, self.raw, cu_ctx, val, flags) }
             .result()?;
+        self.owner.record_handle(handle);
         Ok(ConditionalHandle { raw: handle })
+    }
+
+    /// Returns `true` if `handle` was created on this graph's root [`Graph`].
+    #[inline]
+    pub fn owns_conditional_handle(&self, handle: ConditionalHandle) -> bool {
+        self.owner.owns_handle(handle.raw)
     }
 
     /// Adds a CUDA 12.4/12.8 conditional node (`CU_GRAPH_NODE_TYPE_CONDITIONAL`) via
@@ -495,6 +584,9 @@ impl Graph {
         handle: ConditionalHandle,
         kind: ConditionalType,
     ) -> Result<ConditionalNode, DriverError> {
+        if !self.owner.owns_handle(handle.raw) {
+            return Err(invalid_value());
+        }
         let _guard = self.owner.lock_graph();
         let cu_ctx = self.current_cu_ctx()?;
         let (cond_type, size) = kind.raw_and_size()?;
@@ -689,6 +781,8 @@ impl Graph {
             raw: exec,
             ctx: self.owner.ctx.clone(),
             _retained_events: self.owner.snapshot_events(),
+            retained_buffers: self.owner.snapshot_buffers(),
+            retained_modules: self.owner.snapshot_modules(),
             _not_sync: PhantomData,
         })
     }
@@ -742,6 +836,8 @@ pub struct GraphExec {
     raw: sys::CUgraphExec,
     ctx: Arc<Context>,
     _retained_events: Vec<Arc<Event>>,
+    retained_buffers: Vec<(RawDeviceBuffer, bool)>,
+    retained_modules: Arc<[Arc<Module>]>,
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
@@ -774,14 +870,41 @@ impl GraphExec {
     }
 
     /// Launches the executable graph on `stream` (`cuGraphLaunch`).
+    ///
+    /// When the graph contains safe kernel nodes added through [`SlotPredicateKernels`], acquires
+    /// completion-bound `AllocationLease`s on `stream` for every referenced device buffer and
+    /// retains the backing PTX module(s) until `stream` completes.
     pub fn launch(&self, stream: &Stream) -> Result<(), DriverError> {
         if !same_context(&self.ctx, stream.context()) {
             return Err(invalid_value());
         }
+        if self.retained_buffers.is_empty() && self.retained_modules.is_empty() {
+            self.ctx.bind_to_thread()?;
+            // SAFETY: `self.raw` and `stream` belong to the same bound context; `!Sync` ensures
+            // single-thread access.
+            return unsafe { sys::cuGraphLaunch(self.raw, stream.cu_stream()) }.result();
+        }
+
+        let mut leases = smallvec::SmallVec::<[AllocationLease; 8]>::new();
+        for (buf, write) in &self.retained_buffers {
+            leases.push(buf.acquire(stream, *write, false)?);
+        }
         self.ctx.bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` belong to the same bound context; `!Sync` ensures
-        // single-thread access.
-        unsafe { sys::cuGraphLaunch(self.raw, stream.cu_stream()) }.result()
+        // single-thread access, and all retained device buffers hold active leases on `stream`.
+        let submitted = unsafe { sys::cuGraphLaunch(self.raw, stream.cu_stream()) }.result();
+        let mut retained = Ok(());
+        for lease in leases {
+            if let Err(err) = lease.retain_until_complete(stream) {
+                retained = retained.and(Err(err));
+            }
+        }
+        if !self.retained_modules.is_empty()
+            && let Err(err) = retain_until_complete(self.retained_modules.clone(), stream)
+        {
+            retained = retained.and(Err(err));
+        }
+        submitted.and(retained)
     }
 
     /// Attempts an in-place update from root `graph` (`cuGraphExecUpdate_v2`) without
@@ -803,6 +926,8 @@ impl GraphExec {
         match res {
             Ok(()) => {
                 self._retained_events = graph.owner.snapshot_events();
+                self.retained_buffers = graph.owner.snapshot_buffers();
+                self.retained_modules = graph.owner.snapshot_modules();
                 Ok(GraphUpdateStatus::from_raw(info.result))
             }
             Err(DriverError(sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE))
@@ -819,8 +944,371 @@ impl GraphExec {
 impl Drop for GraphExec {
     fn drop(&mut self) {
         let raw = self.raw;
-        // SAFETY: owned `CUgraphExec` destroyed on drop before `_retained_events` drop.
+        // SAFETY: owned `CUgraphExec` destroyed on drop before `_retained_events`,
+        // `retained_buffers`, and `retained_modules` drop.
         teardown(&self.ctx, || unsafe { sys::cuGraphExecDestroy(raw) });
+    }
+}
+
+/// How [`SlotPredicateKernels`] maps a device `u32` word into `cudaGraphSetConditional`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PredicateMode {
+    /// Forwards the exact `u32` slot value (`0` = false / case 0; non-zero = true for `IF`,
+    /// `IF-ELSE`, and `WHILE`, or 0-based case selector for `SWITCH`).
+    #[default]
+    RawU32,
+    /// Normalizes the `u32` slot value to `1` when non-zero and `0` when zero.
+    NonZeroBool,
+}
+
+/// Preloaded CUDA 12.4+ device kernels for setting conditional graph handles from device `u32`
+/// slots and executing host-free countdown + accumulator loop steps inside conditional bodies.
+///
+/// Every node added through [`SlotPredicateKernels`] validates context identity, root-graph
+/// [`ConditionalHandle`] ownership, 4-byte alignment, byte bounds, and operand non-overlap before
+/// calling `cuGraphAddKernelNode_v2`, and registers completion-bound buffer and module leases on
+/// the owning [`Graph`] / [`GraphExec`].
+#[derive(Clone)]
+pub struct SlotPredicateKernels {
+    ctx: Arc<Context>,
+    module: Arc<Module>,
+    set_raw_u32: Function,
+    set_nonzero_u32: Function,
+    countdown_acc_u32: Function,
+    countdown_acc_f32: Function,
+    add_u32: Function,
+}
+
+impl SlotPredicateKernels {
+    /// Loads the embedded conditional-graph helper PTX module on `ctx`.
+    ///
+    /// Requires an installed CUDA driver supporting CUDA 12.4 or newer (`version >= 12040`),
+    /// returning `CUDA_ERROR_NOT_SUPPORTED` on older drivers.
+    pub fn new(ctx: &Arc<Context>) -> Result<Self, DriverError> {
+        if crate::driver::version()? < MIN_CONDITIONAL_DRIVER_VERSION {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED));
+        }
+        let module = ctx.load_module_from_ptx_src(GRAPH_COND_PTX)?;
+        let set_raw_u32 = module.load_function("nv_graph_set_conditional_u32")?;
+        let set_nonzero_u32 = module.load_function("nv_graph_set_conditional_nonzero_u32")?;
+        let countdown_acc_u32 = module.load_function("nv_graph_countdown_acc_u32")?;
+        let countdown_acc_f32 = module.load_function("nv_graph_countdown_acc_f32")?;
+        let add_u32 = module.load_function("nv_graph_add_u32")?;
+        Ok(Self {
+            ctx: ctx.clone(),
+            module,
+            set_raw_u32,
+            set_nonzero_u32,
+            countdown_acc_u32,
+            countdown_acc_f32,
+            add_u32,
+        })
+    }
+
+    /// Owning CUDA context.
+    #[inline]
+    pub fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
+    /// Embedded PTX source for the conditional-graph helper kernels (`.version 8.4`, `sm_86`).
+    #[inline]
+    pub const fn ptx_source() -> &'static str {
+        GRAPH_COND_PTX
+    }
+
+    fn resolve_word_addr<T>(
+        &self,
+        graph: &Graph,
+        buf: &DeviceBuffer<T>,
+        byte_offset: usize,
+    ) -> Result<u64, DriverError> {
+        if !same_context(&self.ctx, graph.context()) || !same_context(&self.ctx, buf.context()) {
+            return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT));
+        }
+        let end = byte_offset
+            .checked_add(size_of::<u32>())
+            .ok_or_else(invalid_value)?;
+        if end > buf.num_bytes() {
+            return Err(invalid_value());
+        }
+        let addr = buf
+            .cu_deviceptr()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(invalid_value)?;
+        if addr == 0 || !addr.is_multiple_of(align_of::<u32>() as u64) {
+            return Err(invalid_value());
+        }
+        Ok(addr)
+    }
+
+    fn check_disjoint_words(addr_a: u64, addr_b: u64) -> Result<(), DriverError> {
+        let end_a = addr_a
+            .checked_add(size_of::<u32>() as u64)
+            .ok_or_else(invalid_value)?;
+        let end_b = addr_b
+            .checked_add(size_of::<u32>() as u64)
+            .ok_or_else(invalid_value)?;
+        if end_a <= addr_b || end_b <= addr_a {
+            Ok(())
+        } else {
+            Err(invalid_value())
+        }
+    }
+
+    fn word_to_bytes(word_index: usize) -> Result<usize, DriverError> {
+        word_index
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(invalid_value)
+    }
+
+    fn add_1thread_node(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        func: &Function,
+        kernel_params: &mut [*mut c_void],
+        buffers: &[(&RawDeviceBuffer, bool)],
+    ) -> Result<GraphNode, DriverError> {
+        // SAFETY: `self.module` owns `func` and is retained on `graph.owner` immediately below so
+        // `func` outlives both `graph` and any `GraphExec` instantiated from it.
+        let raw_func = unsafe { func.cu_function() };
+        let params = sys::CUDA_KERNEL_NODE_PARAMS {
+            func: raw_func,
+            gridDimX: 1,
+            gridDimY: 1,
+            gridDimZ: 1,
+            blockDimX: 1,
+            blockDimY: 1,
+            blockDimZ: 1,
+            sharedMemBytes: 0,
+            kernelParams: kernel_params.as_mut_ptr(),
+            extra: std::ptr::null_mut(),
+            kern: std::ptr::null_mut(),
+            ctx: std::ptr::null_mut(),
+        };
+        // SAFETY: `raw_func` belongs to `self.ctx == graph.context()`, `kernel_params` matches the
+        // exact PTX entry signature and is copied by `cuGraphAddKernelNode_v2` before return, and
+        // every referenced allocation is retained on `graph.owner` and leased during `launch`.
+        let node = unsafe { graph.add_kernel_node(deps, &params) }?;
+        graph.owner.retain_module(&self.module);
+        for &(buf, write) in buffers {
+            graph.owner.retain_buffer(buf, write);
+        }
+        Ok(node)
+    }
+
+    /// Adds a 1-thread kernel node to `graph` (root or conditional body) that reads the 4-byte
+    /// aligned `u32` word at `byte_offset` inside `slot_buf` and invokes
+    /// `cudaGraphSetConditional(handle, value)` according to `mode`.
+    pub fn add_set_conditional_bytes_node<T>(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        handle: ConditionalHandle,
+        slot_buf: &DeviceBuffer<T>,
+        byte_offset: usize,
+        mode: PredicateMode,
+    ) -> Result<GraphNode, DriverError> {
+        if !graph.owns_conditional_handle(handle) {
+            return Err(invalid_value());
+        }
+        let mut raw_handle = handle.raw();
+        let mut slot_ptr = self.resolve_word_addr(graph, slot_buf, byte_offset)?;
+        let func = match mode {
+            PredicateMode::RawU32 => &self.set_raw_u32,
+            PredicateMode::NonZeroBool => &self.set_nonzero_u32,
+        };
+        let mut args: [*mut c_void; 2] = [
+            (&raw mut raw_handle).cast::<c_void>(),
+            (&raw mut slot_ptr).cast::<c_void>(),
+        ];
+        self.add_1thread_node(graph, deps, func, &mut args, &[(slot_buf.storage(), false)])
+    }
+
+    /// Convenience wrapper around [`Self::add_set_conditional_bytes_node`] indexing `words` by
+    /// `u32` element index (`word_index`).
+    pub fn add_set_conditional_u32_node(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        handle: ConditionalHandle,
+        words: &DeviceBuffer<u32>,
+        word_index: usize,
+        mode: PredicateMode,
+    ) -> Result<GraphNode, DriverError> {
+        let byte_offset = Self::word_to_bytes(word_index)?;
+        self.add_set_conditional_bytes_node(graph, deps, handle, words, byte_offset, mode)
+    }
+
+    /// Adds a 1-thread kernel node that decrements the `u32` loop counter at `counter_byte_offset`
+    /// when `> 0` and adds `step` to the `u32` accumulator at `acc_byte_offset` (`*acc += step`).
+    ///
+    /// Rejects overlapping 4-byte `counter` and `acc` ranges (even within the same arena buffer).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two byte-addressed device buffers (counter + accumulator), dependencies, and step"
+    )]
+    pub fn add_countdown_acc_u32_bytes_node<C, A>(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        counter_buf: &DeviceBuffer<C>,
+        counter_byte_offset: usize,
+        acc_buf: &DeviceBuffer<A>,
+        acc_byte_offset: usize,
+        mut step: u32,
+    ) -> Result<GraphNode, DriverError> {
+        let mut counter_ptr = self.resolve_word_addr(graph, counter_buf, counter_byte_offset)?;
+        let mut acc_ptr = self.resolve_word_addr(graph, acc_buf, acc_byte_offset)?;
+        Self::check_disjoint_words(counter_ptr, acc_ptr)?;
+        let mut args: [*mut c_void; 3] = [
+            (&raw mut counter_ptr).cast::<c_void>(),
+            (&raw mut acc_ptr).cast::<c_void>(),
+            (&raw mut step).cast::<c_void>(),
+        ];
+        self.add_1thread_node(
+            graph,
+            deps,
+            &self.countdown_acc_u32,
+            &mut args,
+            &[(counter_buf.storage(), true), (acc_buf.storage(), true)],
+        )
+    }
+
+    /// Convenience wrapper around [`Self::add_countdown_acc_u32_bytes_node`] indexing `u32`
+    /// buffers by element index.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two word-indexed device buffers (counter + accumulator), dependencies, and step"
+    )]
+    pub fn add_countdown_acc_u32_node(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        counter: &DeviceBuffer<u32>,
+        counter_word: usize,
+        acc: &DeviceBuffer<u32>,
+        acc_word: usize,
+        step: u32,
+    ) -> Result<GraphNode, DriverError> {
+        self.add_countdown_acc_u32_bytes_node(
+            graph,
+            deps,
+            counter,
+            Self::word_to_bytes(counter_word)?,
+            acc,
+            Self::word_to_bytes(acc_word)?,
+            step,
+        )
+    }
+
+    /// Adds a 1-thread kernel node that decrements the `u32` loop counter at `counter_byte_offset`
+    /// when `> 0` and adds finite `step` to the `f32` accumulator at `acc_byte_offset`.
+    ///
+    /// Rejects non-finite `step` (`NaN` / `Inf`) and overlapping 4-byte `counter` and `acc` ranges.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two byte-addressed device buffers (counter + f32 accumulator), dependencies, and step"
+    )]
+    pub fn add_countdown_acc_f32_bytes_node<C, A>(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        counter_buf: &DeviceBuffer<C>,
+        counter_byte_offset: usize,
+        acc_buf: &DeviceBuffer<A>,
+        acc_byte_offset: usize,
+        mut step: f32,
+    ) -> Result<GraphNode, DriverError> {
+        if !step.is_finite() {
+            return Err(invalid_value());
+        }
+        let mut counter_ptr = self.resolve_word_addr(graph, counter_buf, counter_byte_offset)?;
+        let mut acc_ptr = self.resolve_word_addr(graph, acc_buf, acc_byte_offset)?;
+        Self::check_disjoint_words(counter_ptr, acc_ptr)?;
+        let mut args: [*mut c_void; 3] = [
+            (&raw mut counter_ptr).cast::<c_void>(),
+            (&raw mut acc_ptr).cast::<c_void>(),
+            (&raw mut step).cast::<c_void>(),
+        ];
+        self.add_1thread_node(
+            graph,
+            deps,
+            &self.countdown_acc_f32,
+            &mut args,
+            &[(counter_buf.storage(), true), (acc_buf.storage(), true)],
+        )
+    }
+
+    /// Convenience wrapper around [`Self::add_countdown_acc_f32_bytes_node`] indexing `counter`
+    /// and `acc` by `u32` / `f32` element index.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two word-indexed device buffers (counter + f32 accumulator), dependencies, and step"
+    )]
+    pub fn add_countdown_acc_f32_node(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        counter: &DeviceBuffer<u32>,
+        counter_word: usize,
+        acc: &DeviceBuffer<f32>,
+        acc_word: usize,
+        step: f32,
+    ) -> Result<GraphNode, DriverError> {
+        self.add_countdown_acc_f32_bytes_node(
+            graph,
+            deps,
+            counter,
+            Self::word_to_bytes(counter_word)?,
+            acc,
+            Self::word_to_bytes(acc_word)?,
+            step,
+        )
+    }
+
+    /// Adds a 1-thread kernel node that adds `delta` to the 4-byte aligned `u32` word at
+    /// `byte_offset` inside `dst_buf` (`*dst += delta`).
+    pub fn add_accumulate_u32_bytes_node<T>(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        dst_buf: &DeviceBuffer<T>,
+        byte_offset: usize,
+        mut delta: u32,
+    ) -> Result<GraphNode, DriverError> {
+        let mut dst_ptr = self.resolve_word_addr(graph, dst_buf, byte_offset)?;
+        let mut args: [*mut c_void; 2] = [
+            (&raw mut dst_ptr).cast::<c_void>(),
+            (&raw mut delta).cast::<c_void>(),
+        ];
+        self.add_1thread_node(
+            graph,
+            deps,
+            &self.add_u32,
+            &mut args,
+            &[(dst_buf.storage(), true)],
+        )
+    }
+
+    /// Convenience wrapper around [`Self::add_accumulate_u32_bytes_node`] indexing `dst` by `u32`
+    /// element index.
+    pub fn add_accumulate_u32_node(
+        &self,
+        graph: &Graph,
+        deps: &[GraphNode],
+        dst: &DeviceBuffer<u32>,
+        word_index: usize,
+        delta: u32,
+    ) -> Result<GraphNode, DriverError> {
+        self.add_accumulate_u32_bytes_node(
+            graph,
+            deps,
+            dst,
+            Self::word_to_bytes(word_index)?,
+            delta,
+        )
     }
 }
 
@@ -829,12 +1317,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switch_zero_rejected() {
+    fn switch_zero_rejected_and_ptx_declares_8_4() {
         assert!(ConditionalType::Switch(0).raw_and_size().is_err());
         assert_eq!(ConditionalType::If.raw_and_size().unwrap().1, 1);
         assert_eq!(ConditionalType::IfElse.raw_and_size().unwrap().1, 2);
         assert_eq!(ConditionalType::While.raw_and_size().unwrap().1, 1);
         assert_eq!(ConditionalType::Switch(4).raw_and_size().unwrap().1, 4);
+        assert!(SlotPredicateKernels::ptx_source().contains(".version 8.4"));
+        assert!(SlotPredicateKernels::ptx_source().contains(".target sm_86"));
+    }
+
+    #[test]
+    fn disjoint_word_validator_rejects_overlap_and_overflow() {
+        assert!(SlotPredicateKernels::check_disjoint_words(0x1000, 0x1004).is_ok());
+        assert!(SlotPredicateKernels::check_disjoint_words(0x1004, 0x1000).is_ok());
+        assert!(SlotPredicateKernels::check_disjoint_words(0x1000, 0x1000).is_err());
+        assert!(SlotPredicateKernels::check_disjoint_words(0x1000, 0x1002).is_err());
+        assert!(SlotPredicateKernels::check_disjoint_words(u64::MAX - 2, 0x1000).is_err());
     }
 
     #[test]
@@ -890,5 +1389,241 @@ mod tests {
         exec.upload(&stream).expect("upload");
         exec.launch(&stream).expect("launch");
         stream.synchronize().expect("sync");
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 12.4+ GPU"]
+    fn gpu_slot_predicate_rejects_bad_offsets_overlap_nan_and_foreign_handle() {
+        let ctx = Context::new(0).expect("CUDA context 0");
+        let stream = ctx.new_stream().expect("CUDA stream");
+        let kernels = SlotPredicateKernels::new(&ctx).expect("load conditional PTX");
+
+        let g1 = Graph::new(&ctx).expect("graph 1");
+        let g2 = Graph::new(&ctx).expect("graph 2");
+        let h1 = g1.create_conditional_handle(Some(0)).expect("handle 1");
+        assert!(g1.owns_conditional_handle(h1));
+        assert!(!g2.owns_conditional_handle(h1));
+        assert!(g2.add_conditional_node(&[], h1, ConditionalType::If).is_err());
+
+        let bytes = DeviceBuffer::<u8>::zeroed(&stream, 16).expect("16 B buffer");
+        let fbuf = DeviceBuffer::<f32>::zeroed(&stream, 2).expect("f32 buffer");
+        // Foreign graph handle rejected.
+        assert!(
+            kernels
+                .add_set_conditional_bytes_node(&g2, &[], h1, &bytes, 0, PredicateMode::RawU32)
+                .is_err()
+        );
+        // Misaligned byte offset rejected.
+        assert!(
+            kernels
+                .add_set_conditional_bytes_node(&g1, &[], h1, &bytes, 2, PredicateMode::RawU32)
+                .is_err()
+        );
+        // Out-of-bounds byte offset rejected.
+        assert!(
+            kernels
+                .add_set_conditional_bytes_node(&g1, &[], h1, &bytes, 16, PredicateMode::RawU32)
+                .is_err()
+        );
+        // Overlapping counter and accumulator in same buffer rejected.
+        assert!(
+            kernels
+                .add_countdown_acc_u32_bytes_node(&g1, &[], &bytes, 4, &bytes, 4, 1)
+                .is_err()
+        );
+        // Non-finite f32 step rejected.
+        assert!(
+            kernels
+                .add_countdown_acc_f32_bytes_node(&g1, &[], &bytes, 0, &fbuf, 0, f32::NAN)
+                .is_err()
+        );
+        assert!(
+            kernels
+                .add_countdown_acc_f32_bytes_node(&g1, &[], &bytes, 0, &fbuf, 0, f32::INFINITY)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 12.4+ GPU"]
+    fn gpu_dynamic_while_terminates_in_five_iterations_without_host_intervention() {
+        let ctx = Context::new(0).expect("CUDA context 0");
+        let stream = ctx.new_stream().expect("CUDA stream");
+        let kernels = SlotPredicateKernels::new(&ctx).expect("load conditional PTX");
+
+        // `[counter, u32_acc, post_loop_marker]` in one persistent buffer plus an f32 accumulator.
+        let mut state = DeviceBuffer::<u32>::from_host(&stream, &[5, 0, 0]).expect("state u32");
+        let acc_f32 = DeviceBuffer::<f32>::from_host(&stream, &[0.0]).expect("acc f32");
+
+        let g = Graph::new(&ctx).expect("create root graph");
+        let handle = g.create_conditional_handle(Some(0)).expect("while handle");
+        let entry = kernels
+            .add_set_conditional_u32_node(&g, &[], handle, &state, 0, PredicateMode::RawU32)
+            .expect("entry predicate");
+        let cond = g
+            .add_conditional_node(&[entry], handle, ConditionalType::While)
+            .expect("while node");
+        let body = &cond.bodies[0];
+        let step_u32 = kernels
+            .add_countdown_acc_u32_node(body, &[], &state, 0, &state, 1, 7)
+            .expect("u32 countdown +7");
+        // Secondary f32 accumulator updated in the same iteration without touching counter again:
+        // use a separate dummy zero counter word? Even cleaner: test a second WHILE or test
+        // `add_accumulate_u32_node` inside the body so each iteration increments u32_acc by 7 + 3 = 10.
+        let step_extra = kernels
+            .add_accumulate_u32_node(body, &[step_u32], &state, 1, 3)
+            .expect("body +3");
+        let _back_edge = kernels
+            .add_set_conditional_u32_node(
+                body,
+                &[step_extra],
+                handle,
+                &state,
+                0,
+                PredicateMode::RawU32,
+            )
+            .expect("back-edge predicate");
+        let _tail = kernels
+            .add_accumulate_u32_node(&g, &[cond.node], &state, 2, 1)
+            .expect("post-while tail");
+
+        let exec = g.instantiate().expect("instantiate WHILE graph");
+        exec.upload(&stream).expect("upload WHILE graph");
+
+        // Launch 1: counter starts at 5 -> executes 5 iterations on GPU -> counter=0, acc=50, tail=1.
+        exec.launch(&stream).expect("launch 5-iter WHILE");
+        assert_eq!(state.to_host_vec(&stream).expect("readback 1"), [0, 50, 1]);
+
+        // Launch 2: counter is now 0 -> 0 iterations on GPU (zero graph recompile!) -> counter=0, acc=50, tail=2.
+        exec.launch(&stream).expect("launch 0-iter WHILE");
+        assert_eq!(state.to_host_vec(&stream).expect("readback 2"), [0, 50, 2]);
+
+        // Launch 3: write counter = 3 on stream without recompiling -> 3 more iterations -> counter=0, acc=80, tail=3.
+        state
+            .copy_from_host(&stream, &[3, 50, 2])
+            .expect("reload counter=3 on stream");
+        exec.launch(&stream).expect("launch 3-iter WHILE");
+        assert_eq!(state.to_host_vec(&stream).expect("readback 3"), [0, 80, 3]);
+
+        // Also verify f32 countdown + caller buffer drop before launch (`GraphExec` retains leases).
+        let g_f32 = Graph::new(&ctx).expect("f32 while graph");
+        let h_f32 = g_f32
+            .create_conditional_handle(Some(0))
+            .expect("f32 while handle");
+        let exec_f32 = {
+            let temp_counter =
+                DeviceBuffer::<u32>::from_host(&stream, &[4]).expect("ephemeral counter");
+            let e = kernels
+                .add_set_conditional_u32_node(
+                    &g_f32,
+                    &[],
+                    h_f32,
+                    &temp_counter,
+                    0,
+                    PredicateMode::NonZeroBool,
+                )
+                .expect("f32 entry");
+            let c = g_f32
+                .add_conditional_node(&[e], h_f32, ConditionalType::While)
+                .expect("f32 while");
+            let s = kernels
+                .add_countdown_acc_f32_node(&c.bodies[0], &[], &temp_counter, 0, &acc_f32, 0, 1.5)
+                .expect("f32 step");
+            let _b = kernels
+                .add_set_conditional_u32_node(
+                    &c.bodies[0],
+                    &[s],
+                    h_f32,
+                    &temp_counter,
+                    0,
+                    PredicateMode::NonZeroBool,
+                )
+                .expect("f32 back-edge");
+            g_f32.instantiate().expect("instantiate f32 while")
+        }; // `temp_counter` dropped here; `exec_f32` retains its `RawDeviceBuffer` allocation!
+        exec_f32.launch(&stream).expect("launch after caller drop");
+        assert_eq!(acc_f32.to_host_vec(&stream).expect("f32 readback"), [6.0]);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 12.8+ GPU"]
+    fn gpu_dynamic_if_else_and_switch_change_branches_without_recompile() {
+        let ctx = Context::new(0).expect("CUDA context 0");
+        let stream = ctx.new_stream().expect("CUDA stream");
+        let kernels = SlotPredicateKernels::new(&ctx).expect("load conditional PTX");
+
+        // Dynamic IF-ELSE: words = [selector, then_hits, else_hits, tail_hits].
+        let mut words =
+            DeviceBuffer::<u32>::from_host(&stream, &[0, 0, 0, 0]).expect("if-else words");
+        let g_ie = Graph::new(&ctx).expect("if-else graph");
+        let h_ie = g_ie.create_conditional_handle(Some(0)).expect("ie handle");
+        let pred_ie = kernels
+            .add_set_conditional_u32_node(&g_ie, &[], h_ie, &words, 0, PredicateMode::RawU32)
+            .expect("ie pred");
+        let cond_ie = g_ie
+            .add_conditional_node(&[pred_ie], h_ie, ConditionalType::IfElse)
+            .expect("ie node");
+        kernels
+            .add_accumulate_u32_node(&cond_ie.bodies[0], &[], &words, 1, 10)
+            .expect("then +10");
+        kernels
+            .add_accumulate_u32_node(&cond_ie.bodies[1], &[], &words, 2, 100)
+            .expect("else +100");
+        kernels
+            .add_accumulate_u32_node(&g_ie, &[cond_ie.node], &words, 3, 1)
+            .expect("ie tail +1");
+
+        let exec_ie = g_ie.instantiate().expect("instantiate if-else");
+        exec_ie.upload(&stream).expect("upload if-else");
+
+        // Selector = 0 -> else branch runs.
+        exec_ie.launch(&stream).expect("ie launch 0");
+        assert_eq!(words.to_host_vec(&stream).unwrap(), [0, 0, 100, 1]);
+
+        // Update selector = 42 (non-zero -> then branch runs) without recompiling!
+        words.copy_from_host(&stream, &[42, 0, 100, 1]).unwrap();
+        exec_ie.launch(&stream).expect("ie launch 42");
+        assert_eq!(words.to_host_vec(&stream).unwrap(), [42, 10, 100, 2]);
+
+        // Update selector = 0 -> else branch runs again!
+        words.copy_from_host(&stream, &[0, 10, 100, 2]).unwrap();
+        exec_ie.launch(&stream).expect("ie launch 0 again");
+        assert_eq!(words.to_host_vec(&stream).unwrap(), [0, 10, 200, 3]);
+
+        // Dynamic SWITCH(3): sw_words = [selector, case0, case1, case2, tail].
+        let mut sw =
+            DeviceBuffer::<u32>::from_host(&stream, &[0, 0, 0, 0, 0]).expect("switch words");
+        let g_sw = Graph::new(&ctx).expect("switch graph");
+        let h_sw = g_sw.create_conditional_handle(Some(0)).expect("sw handle");
+        let pred_sw = kernels
+            .add_set_conditional_u32_node(&g_sw, &[], h_sw, &sw, 0, PredicateMode::RawU32)
+            .expect("sw pred");
+        let cond_sw = g_sw
+            .add_conditional_node(&[pred_sw], h_sw, ConditionalType::Switch(3))
+            .expect("sw node");
+        for case_idx in 0..3 {
+            kernels
+                .add_accumulate_u32_node(&cond_sw.bodies[case_idx], &[], &sw, case_idx + 1, 1)
+                .expect("case +1");
+        }
+        kernels
+            .add_accumulate_u32_node(&g_sw, &[cond_sw.node], &sw, 4, 1)
+            .expect("sw tail +1");
+
+        let exec_sw = g_sw.instantiate().expect("instantiate switch");
+        exec_sw.upload(&stream).expect("upload switch");
+
+        for (sel, expected) in [
+            (2_u32, [2, 0, 0, 1, 1]),
+            (0_u32, [0, 1, 0, 1, 2]),
+            (1_u32, [1, 1, 1, 1, 3]),
+            (7_u32, [7, 1, 1, 1, 4]), // Out-of-range skips all cases, still runs tail.
+        ] {
+            let mut cur = sw.to_host_vec(&stream).unwrap();
+            cur[0] = sel;
+            sw.copy_from_host(&stream, &cur).unwrap();
+            exec_sw.launch(&stream).expect("launch switch");
+            assert_eq!(sw.to_host_vec(&stream).unwrap(), expected);
+        }
     }
 }

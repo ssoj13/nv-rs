@@ -48,16 +48,21 @@ impl<T: Pod> SbtRecord<T> {
     }
 }
 
-/// Uploads `records` as one array; returns the buffer, stride and count.
+/// Uploads `records` as one array; returns the buffer, stride and count, and records distinct
+/// 32-byte program-group headers into `headers`.
 fn upload<T: Pod>(
     stream: &Stream,
     records: &[SbtRecord<T>],
+    headers: &mut Vec<[u8; HEADER]>,
 ) -> Result<(DeviceBuffer<u8>, u32, u32)> {
     if records.is_empty() {
         return Err(Error::Invalid("an SBT section needs at least one record"));
     }
     let mut bytes = Vec::with_capacity(size_of_val(records));
     for r in records {
+        if !headers.contains(&r.header) {
+            headers.push(r.header);
+        }
         r.write_into(&mut bytes);
     }
     let stride = u32::try_from(size_of::<SbtRecord<T>>())
@@ -70,6 +75,7 @@ fn upload<T: Pod>(
 pub struct ShaderBindingTable {
     raw: sys::OptixShaderBindingTable,
     buffers: Vec<DeviceBuffer<u8>>,
+    headers: Vec<[u8; HEADER]>,
 }
 
 impl ShaderBindingTable {
@@ -81,9 +87,10 @@ impl ShaderBindingTable {
         miss: &[SbtRecord<M>],
         hit_groups: &[SbtRecord<H>],
     ) -> Result<Self> {
-        let (rg, _, _) = upload(stream, std::slice::from_ref(raygen))?;
-        let (ms, ms_stride, ms_count) = upload(stream, miss)?;
-        let (hg, hg_stride, hg_count) = upload(stream, hit_groups)?;
+        let mut headers = Vec::new();
+        let (rg, _, _) = upload(stream, std::slice::from_ref(raygen), &mut headers)?;
+        let (ms, ms_stride, ms_count) = upload(stream, miss, &mut headers)?;
+        let (hg, hg_stride, hg_count) = upload(stream, hit_groups, &mut headers)?;
         let raw = sys::OptixShaderBindingTable {
             raygenRecord: rg.cu_deviceptr(),
             missRecordBase: ms.cu_deviceptr(),
@@ -97,6 +104,7 @@ impl ShaderBindingTable {
         Ok(Self {
             raw,
             buffers: vec![rg, ms, hg],
+            headers,
         })
     }
 
@@ -106,7 +114,7 @@ impl ShaderBindingTable {
         stream: &Stream,
         callables: &[SbtRecord<C>],
     ) -> Result<Self> {
-        let (buf, stride, count) = upload(stream, callables)?;
+        let (buf, stride, count) = upload(stream, callables, &mut self.headers)?;
         self.raw.callablesRecordBase = buf.cu_deviceptr();
         self.raw.callablesRecordStrideInBytes = stride;
         self.raw.callablesRecordCount = count;
@@ -120,7 +128,7 @@ impl ShaderBindingTable {
         stream: &Stream,
         exception: &SbtRecord<E>,
     ) -> Result<Self> {
-        let (buf, _, _) = upload(stream, std::slice::from_ref(exception))?;
+        let (buf, _, _) = upload(stream, std::slice::from_ref(exception), &mut self.headers)?;
         self.raw.exceptionRecord = buf.cu_deviceptr();
         self.buffers.push(buf);
         Ok(self)
@@ -129,6 +137,29 @@ impl ShaderBindingTable {
     /// The raw table.
     pub fn raw(&self) -> &sys::OptixShaderBindingTable {
         &self.raw
+    }
+
+    /// Number of uploaded miss records.
+    #[inline]
+    pub const fn miss_count(&self) -> u32 {
+        self.raw.missRecordCount
+    }
+
+    /// Number of uploaded hit-group records.
+    #[inline]
+    pub const fn hitgroup_count(&self) -> u32 {
+        self.raw.hitgroupRecordCount
+    }
+
+    /// Number of uploaded callable records.
+    #[inline]
+    pub const fn callable_count(&self) -> u32 {
+        self.raw.callablesRecordCount
+    }
+
+    /// Distinct 32-byte program-group headers packed into this SBT.
+    pub(crate) fn headers(&self) -> &[[u8; HEADER]] {
+        &self.headers
     }
 
     /// Every record buffer lives in `cuda`, so a launch on it reads valid addresses.

@@ -1608,7 +1608,7 @@ fn gas_inputs<G: Gas>(items: &[G], cx: &Cx<'_>) -> Result<Inputs> {
 
 /// The `OptixBuildInput` of `n` instances (or instance pointers) of `kind` at device address
 /// `instances`: the single packing of `OptixBuildInputInstanceArray`.
-fn instance_array_input(
+pub(crate) fn instance_array_input(
     kind: sys::OptixBuildInputType,
     instances: sys::CUdeviceptr,
     n: u32,
@@ -1626,19 +1626,19 @@ fn instance_array_input(
 }
 
 /// The arguments of one `optixAccelBuild` call (see [`accel_build`]).
-struct BuildCall<'a> {
+pub(crate) struct BuildCall<'a> {
     /// The call name in errors.
-    call: &'static str,
-    opts: &'a sys::OptixAccelBuildOptions,
-    inputs: &'a [sys::OptixBuildInput],
+    pub(crate) call: &'static str,
+    pub(crate) opts: &'a sys::OptixAccelBuildOptions,
+    pub(crate) inputs: &'a [sys::OptixBuildInput],
     /// Temp memory: device address and byte length.
-    temp: (sys::CUdeviceptr, usize),
+    pub(crate) temp: (sys::CUdeviceptr, usize),
     /// Output range: device address and byte length.
-    out: (sys::CUdeviceptr, usize),
+    pub(crate) out: (sys::CUdeviceptr, usize),
     /// Post-build property to write, if any.
-    emit: Option<&'a sys::OptixAccelEmitDesc>,
+    pub(crate) emit: Option<&'a sys::OptixAccelEmitDesc>,
     /// The traversable an update rebuilds in place; `0` for a fresh build.
-    handle: sys::OptixTraversableHandle,
+    pub(crate) handle: sys::OptixTraversableHandle,
 }
 
 /// One `optixAccelBuild` call: the single FFI site of every build, update and refit. Returns the
@@ -1650,7 +1650,7 @@ struct BuildCall<'a> {
 /// `stream` of at least the sizes `optixAccelComputeMemoryUsage` reported for `opts` and
 /// `inputs`, aligned for OptiX; `emit`, when given, points at a writable property result; the
 /// caller orders every reader of `out` on `stream`.
-unsafe fn accel_build(
+pub(crate) unsafe fn accel_build(
     ctx: &DeviceContext,
     stream: &Stream,
     call: BuildCall<'_>,
@@ -2796,6 +2796,11 @@ impl Accel {
     /// The device context the structure was built on.
     pub fn context(&self) -> &Arc<DeviceContext> {
         &self.ctx
+    }
+
+    /// Stream the structure was built (or last rebuilt in place) on.
+    pub(crate) fn build_stream(&self) -> &Arc<Stream> {
+        &self.stream
     }
 }
 

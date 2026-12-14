@@ -45,6 +45,7 @@
 #![cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 
 pub mod accel;
+pub mod batched;
 pub mod cluster;
 pub mod context;
 pub mod coop_vec;
@@ -62,6 +63,11 @@ pub use accel::{
     GeometryFlags, INSTANCE_FLAG_DISABLE_ANYHIT, INSTANCE_STAGING_BYTES,
     INSTANCE_STAGING_MAX_BYTES, Indices, Instance, InstanceBuffer, InstanceSizes, Keys, Radii,
     Relink, RelocationInfo, SbtOffsets, Scratch, Spheres, TriangleMesh, VertexFormat, Vertices,
+};
+pub use batched::{
+    BatchedGeomDesc, BatchedPoseInput, BatchedSensorPipeline, CameraLaunchDesc, CameraPlaneOffsets,
+    IasArena, InstancePackKernel, LidarLaunchDesc, LidarPlaneOffsets, PackedGeomTable,
+    SceneLightDrDesc,
 };
 pub use cluster::{
     ClusterAccel, ClusterArg, ClusterArgs, ClusterFlags, ClusterInput, ClusterKind, ClusterLimits,

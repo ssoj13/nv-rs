@@ -60,7 +60,7 @@ pub use device_id::{DeviceRef, Luid, device_luid, device_uuid};
 pub use external::{ExternalMemory, ExternalSemaphore, MemoryHandle, SemaphoreHandle};
 pub use graph::{
     CaptureGuard, CaptureMode, ConditionalHandle, ConditionalNode, ConditionalType, Graph,
-    GraphExec, GraphNode, GraphUpdateStatus,
+    GraphExec, GraphNode, GraphUpdateStatus, PredicateMode, SlotPredicateKernels,
 };
 pub use green::{GreenContext, split_sms};
 pub use host::{HostRegistration, ManagedBuffer, MappedPinnedBuffer};

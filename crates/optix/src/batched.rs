@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cuda_core::bytemuck::{self, Pod, Zeroable};
+use cuda_core::completion::retain_until_complete;
 use cuda_core::{
     AllocationLease, DeviceBuffer, DriverError, Function as CudaFunction, Module as CudaModule,
     RawDeviceBuffer, Stream, launch_kernel_on_stream,
@@ -121,6 +122,9 @@ pub const RENDER_FLAG_RGBD_FP16: u32 = 1 << 4;
 
 /// Threads per 1D block for `pack_optix_instances`.
 const PACK_BLOCK_THREADS: u32 = 128;
+
+/// Hardware/OptiX 28-bit `OptixInstance::sbtOffset` limit (`OPTIX_DEVICE_PROPERTY_LIMIT_MAX_INSTANCE_SBT_OFFSET`).
+const MAX_OPTIX_INSTANCE_SBT_OFFSET: u32 = (1 << 28) - 1;
 
 /// Monotonic identifier source for [`PackedGeomTable`] pairing checks.
 static NEXT_GEOM_TABLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -306,10 +310,12 @@ fn check_local_pose(pos: [f32; 3], quat_wxyz: [f32; 4]) -> Result<()> {
 }
 
 /// Runs `enqueue` on `stream` while holding stack-allocated `AllocationLease`s for every `Some`
-/// buffer entry (zero heap allocations).
-fn enqueue_leased_stack<const N: usize>(
+/// buffer entry and executing `retain_extra(stream)` before returning (zero heap allocations on
+/// the lease array).
+fn enqueue_leased_stack_with_retention<const N: usize>(
     stream: &Stream,
     buffers: [Option<(&RawDeviceBuffer, Access)>; N],
+    retain_extra: impl FnOnce(&Stream) -> std::result::Result<(), DriverError>,
     enqueue: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut leases: [Option<AllocationLease>; N] = std::array::from_fn(|_| None);
@@ -325,6 +331,9 @@ fn enqueue_leased_stack<const N: usize>(
         if let Err(err) = lease.retain_until_complete(stream) {
             retained = retained.and(Err(err));
         }
+    }
+    if let Err(err) = retain_extra(stream) {
+        retained = retained.and(Err(err));
     }
     submitted.and(retained.map_err(Error::from))
 }
@@ -523,12 +532,28 @@ impl PackedGeomTable {
             }
             check_local_pose(g.local_pos, g.local_quat_wxyz)?;
 
+            // Reject nested IASes (`Item::Instances` / `Item::InstancePointers`) and motion GASes
+            // (`keys != 1`) unconditionally so `IasArena` never violates single-level instancing
+            // or static motion options.
+            let gas_sbt = g.gas.validate_leaf_static_gas()?;
+            if custom_sbt.is_none() {
+                g.gas.validate_sensor_pipeline_gas(g.geom_kind)?;
+            }
+
             if !children.iter().any(|c| Arc::ptr_eq(c, g.gas)) {
                 children.push(Arc::clone(g.gas));
             }
 
             let sbt_offset = custom_sbt.map_or(geom_idx, |s| s[idx]);
-            max_sbt_offset = max_sbt_offset.max(sbt_offset);
+            if sbt_offset > MAX_OPTIX_INSTANCE_SBT_OFFSET {
+                return Err(Error::Invalid(
+                    "geometry sbt_offset exceeds OptiX 28-bit instance sbtOffset limit",
+                ));
+            }
+            let last_sbt = sbt_offset
+                .checked_add(gas_sbt - 1)
+                .ok_or(Error::Invalid("geometry sbt_offset + GAS SBT records overflows u32"))?;
+            max_sbt_offset = max_sbt_offset.max(last_sbt);
 
             raw_records.push(RawGeomStatic {
                 gas_handle: g.gas.handle(),
@@ -828,7 +853,7 @@ fn check_pose_region(
 /// Safe, contract-checked CUDA launcher for the embedded `pack_optix_instances` PTX module.
 pub struct InstancePackKernel {
     ctx: Arc<DeviceContext>,
-    _module: Arc<CudaModule>,
+    module: Arc<CudaModule>,
     func: CudaFunction,
 }
 
@@ -839,7 +864,7 @@ impl InstancePackKernel {
         let func = module.load_function("pack_optix_instances")?;
         Ok(Self {
             ctx: Arc::clone(ctx),
-            _module: module,
+            module,
             func,
         })
     }
@@ -942,37 +967,45 @@ impl InstancePackKernel {
             Some((env_status.storage(), Access::Write)),
         ];
 
-        enqueue_leased_stack(stream, leases, || {
-            let mut kernel_params: [*mut c_void; 11] = [
-                (&raw mut instances_out_ptr).cast::<c_void>(),
-                (&raw mut geoms_ptr).cast::<c_void>(),
-                (&raw mut pose_ptr_a).cast::<c_void>(),
-                (&raw mut pose_ptr_b).cast::<c_void>(),
-                (&raw mut pose_layout).cast::<c_void>(),
-                (&raw mut pose_stride_a).cast::<c_void>(),
-                (&raw mut pose_stride_b).cast::<c_void>(),
-                (&raw mut n_envs_arg).cast::<c_void>(),
-                (&raw mut n_bodies_arg).cast::<c_void>(),
-                (&raw mut n_geoms_arg).cast::<c_void>(),
-                (&raw mut env_status_ptr).cast::<c_void>(),
-            ];
-            // SAFETY: `pack_optix_instances` takes exact `(u64, u64, u64, u64, u32, u32, u32, u32,
-            // u32, u32, u64)` arguments matching `kernel_params`; every buffer's context, alignment,
-            // non-aliasing, and byte capacity were verified above, every `g.body_id < n_bodies` was
-            // verified at `PackedGeomTable::upload`, and all 4-5 allocations hold active completion
-            // leases on `stream`.
-            unsafe {
-                launch_kernel_on_stream(
-                    &self.func,
-                    (grid_x, 1, 1),
-                    (PACK_BLOCK_THREADS, 1, 1),
-                    0,
-                    stream,
-                    &mut kernel_params,
-                )
-            }?;
-            Ok(())
-        })
+        let module = &self.module;
+        enqueue_leased_stack_with_retention(
+            stream,
+            leases,
+            |s| retain_until_complete(Arc::clone(module), s),
+            || {
+                let mut kernel_params: [*mut c_void; 11] = [
+                    (&raw mut instances_out_ptr).cast::<c_void>(),
+                    (&raw mut geoms_ptr).cast::<c_void>(),
+                    (&raw mut pose_ptr_a).cast::<c_void>(),
+                    (&raw mut pose_ptr_b).cast::<c_void>(),
+                    (&raw mut pose_layout).cast::<c_void>(),
+                    (&raw mut pose_stride_a).cast::<c_void>(),
+                    (&raw mut pose_stride_b).cast::<c_void>(),
+                    (&raw mut n_envs_arg).cast::<c_void>(),
+                    (&raw mut n_bodies_arg).cast::<c_void>(),
+                    (&raw mut n_geoms_arg).cast::<c_void>(),
+                    (&raw mut env_status_ptr).cast::<c_void>(),
+                ];
+                // SAFETY: `pack_optix_instances` takes exact `(u64, u64, u64, u64, u32, u32, u32,
+                // u32, u32, u32, u64)` arguments matching `kernel_params`; every buffer's context,
+                // alignment, non-aliasing, and byte capacity were verified above, every
+                // `g.body_id < n_bodies` was verified at `PackedGeomTable::upload`, all 4-5
+                // allocations hold active completion leases on `stream`, and `self.module` is
+                // retained until `stream` completes so dropping `InstancePackKernel` never unloads
+                // the PTX module in flight.
+                unsafe {
+                    launch_kernel_on_stream(
+                        &self.func,
+                        (grid_x, 1, 1),
+                        (PACK_BLOCK_THREADS, 1, 1),
+                        0,
+                        stream,
+                        &mut kernel_params,
+                    )
+                }?;
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1220,12 +1253,17 @@ impl IasArena {
         let ctx = &self.ctx;
         let handles = &mut self.handles;
 
+        let children = &self._children;
         let leases = [
             Some((self.d_instances.storage(), Access::Read)),
             Some((self.d_ias_arena.storage(), Access::Write)),
         ];
 
-        enqueue_leased_stack(stream, leases, || {
+        enqueue_leased_stack_with_retention(
+            stream,
+            leases,
+            |s| retain_until_complete(Arc::clone(children), s),
+            || {
             for (env_id, previous) in handles.iter_mut().enumerate() {
                 let inst_off = env_id
                     .checked_mul(inst_env_bytes)
@@ -1848,6 +1886,8 @@ impl BatchedSensorPipeline {
             ));
         }
         if !desc.fov_y_rad.is_finite()
+            || desc.fov_y_rad <= 0.0
+            || desc.fov_y_rad >= core::f32::consts::PI
             || !desc.near.is_finite()
             || !desc.far.is_finite()
             || !desc.aspect.is_finite()
@@ -2013,16 +2053,24 @@ impl BatchedSensorPipeline {
         let pipeline = &self.pipeline;
         let d_params = &self.d_launch_params;
         let sbt = &self.sbt_camera;
-        enqueue_leased_stack(stream, leases, || {
-            // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
-            // `SENSOR_PROGRAMS_PTX`; `sbt_camera` was built from `self.pipeline`'s program groups;
-            // every IAS handle in `d_ias_handles` points into `d_ias_arena` with retained child
-            // GASes; every input/output span was checked for context, 16-B alignment, capacity, and
-            // non-overlap, and all referenced allocations hold completion leases on `stream`;
-            // `&mut self` prevents concurrent launches and `Self::drop` drains `self.stream` before
-            // `optixPipelineDestroy`.
-            unsafe { pipeline.launch(stream, d_params, sbt, [grid_w, grid_h, 1]) }
-        })
+        enqueue_leased_stack_with_retention(
+            stream,
+            leases,
+            |s| match ias {
+                Some(a) => retain_until_complete(Arc::clone(&a._children), s),
+                None => Ok(()),
+            },
+            || {
+                // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
+                // `SENSOR_PROGRAMS_PTX`; `sbt_camera` was built from `self.pipeline`'s program
+                // groups; every IAS handle in `d_ias_handles` points into `d_ias_arena` with
+                // retained child GASes; every input/output span was checked for context, 16-B
+                // alignment, capacity, and non-overlap, and all referenced allocations hold
+                // completion leases on `stream`; `&mut self` prevents concurrent launches and
+                // `Self::drop` drains `self.stream` before `optixPipelineDestroy`.
+                unsafe { pipeline.launch(stream, d_params, sbt, [grid_w, grid_h, 1]) }
+            },
+        )
     }
 
     /// Validates all buffer spans, alignments, and non-overlap invariants, uploads the 368-byte
@@ -2049,8 +2097,12 @@ impl BatchedSensorPipeline {
         }
         if !desc.min_elevation_rad.is_finite()
             || !desc.max_elevation_rad.is_finite()
+            || desc.min_elevation_rad < -core::f32::consts::FRAC_PI_2
+            || desc.max_elevation_rad > core::f32::consts::FRAC_PI_2
+            || desc.max_elevation_rad < desc.min_elevation_rad
             || !desc.min_azimuth_rad.is_finite()
             || !desc.max_azimuth_rad.is_finite()
+            || desc.max_azimuth_rad <= desc.min_azimuth_rad
             || !desc.min_range.is_finite()
             || !desc.max_range.is_finite()
             || desc.min_range < 0.0
@@ -2166,13 +2218,22 @@ impl BatchedSensorPipeline {
         let d_params = &self.d_launch_params;
         let sbt = &self.sbt_lidar;
         let dims = [desc.azimuth_bins, desc.channels, n_envs];
-        enqueue_leased_stack(stream, leases, || {
-            // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
-            // `SENSOR_PROGRAMS_PTX`; `sbt_lidar` was built from `self.pipeline`'s program groups;
-            // all output/status/pose/IAS spans were checked and hold active completion leases on
-            // `stream`; `&mut self` excludes concurrent launches and `Self::drop` drains `stream`.
-            unsafe { pipeline.launch(stream, d_params, sbt, dims) }
-        })
+        enqueue_leased_stack_with_retention(
+            stream,
+            leases,
+            |s| match ias {
+                Some(a) => retain_until_complete(Arc::clone(&a._children), s),
+                None => Ok(()),
+            },
+            || {
+                // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
+                // `SENSOR_PROGRAMS_PTX`; `sbt_lidar` was built from `self.pipeline`'s program
+                // groups; all output/status/pose/IAS spans were checked and hold active completion
+                // leases on `stream`; `&mut self` excludes concurrent launches and `Self::drop`
+                // drains `stream`.
+                unsafe { pipeline.launch(stream, d_params, sbt, dims) }
+            },
+        )
     }
 }
 
@@ -2187,7 +2248,10 @@ impl Drop for BatchedSensorPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aabb, CustomPrimitives, GeometryFlags, Scratch as OptixScratch};
+    use crate::{
+        Aabb, CustomPrimitives, GeometryFlags, Indices, Instance, Keys, Radii, SbtOffsets,
+        Scratch as OptixScratch, Spheres, TriangleMesh,
+    };
     use cuda_core::Context as CudaContext;
 
     #[test]
@@ -2459,5 +2523,474 @@ mod tests {
             d_status.to_host_vec(&stream).unwrap(),
             [0, ENV_POSE_STATUS_INVALID_POSE]
         );
+
+        // Frustum & LiDAR angular guards (Finding 3):
+        let valid_view =
+            BatchedPoseInput::split_buffers(&d_xpos, 0, 4, &d_xquat, 0, 4, 2, 2).unwrap();
+        for bad_fov in [0.0f32, -0.5, core::f32::consts::PI, 3.5, f32::NAN, f32::INFINITY] {
+            let mut bad_cam = cam_desc;
+            bad_cam.fov_y_rad = bad_fov;
+            assert!(
+                matches!(
+                    pipeline.launch_camera(
+                        &stream,
+                        Some(&ias_arena),
+                        Some(&geoms),
+                        valid_view,
+                        None,
+                        &bad_cam,
+                        &cam_planes,
+                        &mut d_cam_out,
+                        &mut d_status,
+                    ),
+                    Err(Error::Invalid(_))
+                ),
+                "must reject fov_y_rad={bad_fov}"
+            );
+        }
+        for (min_el, max_el, min_az, max_az) in [
+            (-1.7f32, 0.0, 0.0, core::f32::consts::TAU),
+            (0.0, 1.7, 0.0, core::f32::consts::TAU),
+            (0.3, -0.3, 0.0, core::f32::consts::TAU),
+            (0.0, 0.0, 1.0, 1.0),
+            (0.0, 0.0, 2.0, 1.0),
+        ] {
+            let mut bad_lidar = lidar_desc;
+            bad_lidar.min_elevation_rad = min_el;
+            bad_lidar.max_elevation_rad = max_el;
+            bad_lidar.min_azimuth_rad = min_az;
+            bad_lidar.max_azimuth_rad = max_az;
+            assert!(
+                matches!(
+                    pipeline.launch_lidar(
+                        &stream,
+                        Some(&ias_arena),
+                        Some(&geoms),
+                        valid_view,
+                        &bad_lidar,
+                        &LidarPlaneOffsets {
+                            ranges_offset: 0,
+                            instance_id_offset: 32,
+                        },
+                        &mut d_lidar_out,
+                        &mut d_status,
+                    ),
+                    Err(Error::Invalid(_))
+                ),
+                "must reject lidar angles ({min_el}, {max_el}, {min_az}, {max_az})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and OptiX 9 GPU"]
+    fn gpu_batched_validates_gas_shapes_motion_keys_and_random_vertex_access() {
+        let cuda_ctx = CudaContext::new(0).expect("CUDA context");
+        let stream = cuda_ctx.new_stream().expect("CUDA stream");
+        let optix_ctx = DeviceContext::new(&cuda_ctx, None, 0, false).expect("OptiX context");
+        let mut scratch = OptixScratch::new(&stream);
+
+        // Front-facing triangle centered on -Z (`z = 0` in mesh frame, placed at `z = -2.0` on body 1).
+        let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices: [[u32; 3]; 1] = [[0, 1, 2]];
+        let d_verts = DeviceBuffer::from_host(&stream, &verts).expect("verts");
+        let d_indices = DeviceBuffer::from_host(&stream, &indices).expect("indices");
+        let tri_input = TriangleMesh {
+            indices: Some(Indices::U32(&d_indices)),
+            flags: &[GeometryFlags::DISABLE_ANYHIT],
+            ..TriangleMesh::new(&d_verts)
+        };
+
+        // 1. Triangle GAS WITHOUT `random_vertex_access` must be rejected for `GEOM_KIND_MESH`.
+        let tri_no_rva = Accel::triangles(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[tri_input],
+            BuildOptions {
+                random_vertex_access: false,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("build tri_no_rva");
+
+        fn make_desc(gas: &Arc<Accel>, geom_kind: u32) -> BatchedGeomDesc<'_> {
+            BatchedGeomDesc {
+                gas,
+                body_id: 1,
+                local_pos: [0.0, 0.0, 0.0],
+                local_quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                prim_params: [1.0, 1.0, 1.0, 0.0],
+                base_color_roughness: [0.7, 0.7, 0.7, 0.5],
+                instance_id: 9,
+                semantic_id: 3,
+                geom_kind,
+                metallic: 0.0,
+            }
+        }
+
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&tri_no_rva, GEOM_KIND_MESH)]),
+            Err(Error::Invalid(_))
+        ));
+
+        // 2. Triangle GAS WITH `random_vertex_access: true` is accepted for `GEOM_KIND_MESH`,
+        //    but rejected when paired with `GEOM_KIND_SPHERE`.
+        let tri_valid = Accel::triangles(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[tri_input],
+            BuildOptions {
+                random_vertex_access: true,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("build tri_valid");
+
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&tri_valid, GEOM_KIND_SPHERE)]),
+            Err(Error::Invalid(_))
+        ));
+
+        // 3. Multi-input triangle GAS (`shape.len() == 2`) must be rejected.
+        let tri_multi_input = Accel::triangles(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[tri_input, tri_input],
+            BuildOptions {
+                random_vertex_access: true,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("build tri_multi_input");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&tri_multi_input, GEOM_KIND_MESH)]),
+            Err(Error::Invalid(_))
+        ));
+
+        // 4. Custom AABB GAS paired with `GEOM_KIND_MESH` must be rejected.
+        let aabb = Aabb {
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+        };
+        let d_aabb = DeviceBuffer::from_host(&stream, &[aabb]).expect("aabb");
+        let custom_single = Accel::custom(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[CustomPrimitives {
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                ..CustomPrimitives::new(&d_aabb)
+            }],
+            BuildOptions::default(),
+        )
+        .expect("custom_single");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&custom_single, GEOM_KIND_MESH)]),
+            Err(Error::Invalid(_))
+        ));
+
+        // 5. Multi-SBT custom GAS (`sbt == 2`) must be rejected by canonical `upload`, and when
+        //    uploaded via `upload_with_sbt_offsets(&[5])` must report `max_sbt_offset == 6`.
+        let d_two_aabbs = DeviceBuffer::from_host(&stream, &[aabb, aabb]).expect("two aabbs");
+        let d_sbt_ix = DeviceBuffer::from_host(&stream, &[0u32, 1u32]).expect("sbt offsets");
+        let custom_multi_sbt = Accel::custom(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[CustomPrimitives {
+                flags: &[GeometryFlags::DISABLE_ANYHIT, GeometryFlags::DISABLE_ANYHIT],
+                sbt_offsets: Some(SbtOffsets::U32(&d_sbt_ix)),
+                ..CustomPrimitives::new(&d_two_aabbs)
+            }],
+            BuildOptions::default(),
+        )
+        .expect("custom_multi_sbt");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&custom_multi_sbt, GEOM_KIND_SPHERE)]),
+            Err(Error::Invalid(_))
+        ));
+        let custom_tbl = PackedGeomTable::upload_with_sbt_offsets(
+            &optix_ctx,
+            &stream,
+            2,
+            &[make_desc(&custom_multi_sbt, GEOM_KIND_SPHERE)],
+            &[5],
+        )
+        .expect("custom sbt table");
+        assert_eq!(custom_tbl.max_sbt_offset(), 6);
+
+        // 6. Built-in `Spheres` GAS (`Item::Sphere`) must be rejected.
+        let d_center = DeviceBuffer::from_host(&stream, &[[0.0f32, 0.0, 0.0]]).expect("center");
+        let d_radius = DeviceBuffer::from_host(&stream, &[0.5f32]).expect("radius");
+        let builtin_spheres = Accel::spheres(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[Spheres::new(&d_center, Radii::Single(Keys::One(&d_radius)))],
+            BuildOptions::default(),
+        )
+        .expect("builtin_spheres");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&builtin_spheres, GEOM_KIND_SPHERE)]),
+            Err(Error::Invalid(_))
+        ));
+
+        // 7. Motion GAS (`motion_keys == 2`) must be rejected by BOTH `upload` and `upload_with_sbt_offsets`.
+        let motion_keys = [&d_aabb, &d_aabb];
+        let motion_gas = Accel::custom(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[CustomPrimitives {
+                aabbs: Keys::Motion(&motion_keys),
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                sbt_offsets: None,
+                primitive_offset: 0,
+            }],
+            BuildOptions {
+                motion_keys: 2,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("motion_gas");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&motion_gas, GEOM_KIND_SPHERE)]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            PackedGeomTable::upload_with_sbt_offsets(
+                &optix_ctx,
+                &stream,
+                2,
+                &[make_desc(&motion_gas, GEOM_KIND_SPHERE)],
+                &[0],
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // 8. Nested IAS (`Item::Instances`) must be rejected by BOTH `upload` and `upload_with_sbt_offsets`.
+        let nested_ias = Accel::instances(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[Instance::new(Arc::clone(&custom_single))],
+            BuildOptions::default(),
+        )
+        .expect("nested_ias");
+        assert!(matches!(
+            PackedGeomTable::upload(&optix_ctx, &stream, 2, &[make_desc(&nested_ias, GEOM_KIND_SPHERE)]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            PackedGeomTable::upload_with_sbt_offsets(
+                &optix_ctx,
+                &stream,
+                2,
+                &[make_desc(&nested_ias, GEOM_KIND_SPHERE)],
+                &[0],
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        // 9. Valid `tri_valid` + `GEOM_KIND_MESH` traces end-to-end through `BatchedSensorPipeline`.
+        let mesh_geoms = PackedGeomTable::upload(
+            &optix_ctx,
+            &stream,
+            2,
+            &[make_desc(&tri_valid, GEOM_KIND_MESH)],
+        )
+        .expect("upload valid mesh table");
+        let packer = InstancePackKernel::new(&optix_ctx).expect("packer");
+        let mut ias = IasArena::new(
+            &optix_ctx,
+            &stream,
+            1,
+            &mesh_geoms,
+            BuildOptions {
+                compact: false,
+                allow_update: false,
+                ..BuildOptions::default()
+            },
+        )
+        .expect("ias");
+        let mut pipe =
+            BatchedSensorPipeline::new(&optix_ctx, &stream, Some(&mesh_geoms)).expect("pipe");
+        let xpos = [[0.0f32, 0.0, 0.0, 0.0], [0.0, 0.0, -2.0, 0.0]];
+        let xquat = [[1.0f32, 0.0, 0.0, 0.0]; 2];
+        let d_xpos = DeviceBuffer::from_host(&stream, &xpos).unwrap();
+        let d_xquat = DeviceBuffer::from_host(&stream, &xquat).unwrap();
+        let mut d_status = DeviceBuffer::<u32>::zeroed(&stream, 1).unwrap();
+        let poses = BatchedPoseInput::split_buffers(&d_xpos, 0, 4, &d_xquat, 0, 4, 1, 2).unwrap();
+        ias.pack_and_build(&packer, &stream, &mesh_geoms, poses, &mut d_status, false)
+            .expect("pack_and_build mesh");
+        let mut d_out = DeviceBuffer::<u8>::zeroed(&stream, 64).unwrap();
+        pipe.launch_camera(
+            &stream,
+            Some(&ias),
+            Some(&mesh_geoms),
+            poses,
+            None,
+            &CameraLaunchDesc {
+                mount_body: 0,
+                width: 1,
+                height: 1,
+                tile_cols: 1,
+                episode_id: 0,
+                sensor_local_pos: [0.0, 0.0, 0.0],
+                sensor_local_quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                fov_y_rad: 1.0,
+                near: 0.1,
+                far: 10.0,
+                aspect: 1.0,
+                pbr_mode: false,
+                enable_ser: false,
+                light_dr: SceneLightDrDesc::default(),
+            },
+            &CameraPlaneOffsets {
+                depth: Some(0),
+                instance_id: Some(16),
+                ..CameraPlaneOffsets::default()
+            },
+            &mut d_out,
+            &mut d_status,
+        )
+        .expect("launch_camera mesh");
+        let raw = d_out.to_host_vec(&stream).unwrap();
+        let depth = f32::from_ne_bytes(raw[0..4].try_into().unwrap());
+        let inst_id = u32::from_ne_bytes(raw[16..20].try_into().unwrap());
+        assert!((depth - 2.0).abs() < 1e-3, "mesh hit depth={depth}");
+        assert_eq!(inst_id, 9);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and OptiX 9 GPU"]
+    fn gpu_packer_drop_while_stream_in_flight_retains_module_and_buffers_until_completion() {
+        const DELAY_PTX: &str = "\
+.version 8.3
+.target sm_75
+.address_size 64
+.visible .entry delay_ns(.param .u64 p_ns) {
+    .reg .pred %p;
+    .reg .u64 %start, %now, %elapsed, %limit;
+    ld.param.u64 %limit, [p_ns];
+    mov.u64 %start, %globaltimer;
+$L_spin:
+    mov.u64 %now, %globaltimer;
+    sub.u64 %elapsed, %now, %start;
+    setp.lt.u64 %p, %elapsed, %limit;
+    @%p bra $L_spin;
+    ret;
+}
+";
+        let cuda_ctx = CudaContext::new(0).expect("CUDA context");
+        let stream = cuda_ctx.new_stream().expect("CUDA stream");
+        let optix_ctx = DeviceContext::new(&cuda_ctx, None, 0, false).expect("OptiX context");
+
+        let delay_mod = cuda_ctx.load_module_from_ptx_src(DELAY_PTX).expect("delay PTX");
+        let delay_fn = delay_mod.load_function("delay_ns").expect("delay_ns");
+
+        let mut scratch = OptixScratch::new(&stream);
+        let aabb = Aabb {
+            min: [-0.5, -0.5, -0.5],
+            max: [0.5, 0.5, 0.5],
+        };
+        let d_aabb = DeviceBuffer::from_host(&stream, &[aabb]).expect("aabb");
+        let sphere_gas = Accel::custom(
+            &optix_ctx,
+            &stream,
+            &mut scratch,
+            &[CustomPrimitives {
+                flags: &[GeometryFlags::DISABLE_ANYHIT],
+                ..CustomPrimitives::new(&d_aabb)
+            }],
+            BuildOptions::default(),
+        )
+        .expect("sphere GAS");
+        let expected_handle = sphere_gas.handle();
+
+        let geoms = PackedGeomTable::upload(
+            &optix_ctx,
+            &stream,
+            2,
+            &[BatchedGeomDesc {
+                gas: &sphere_gas,
+                body_id: 1,
+                local_pos: [0.0, 0.0, 0.0],
+                local_quat_wxyz: [1.0, 0.0, 0.0, 0.0],
+                prim_params: [0.5, 0.0, 0.0, 0.0],
+                base_color_roughness: [0.5, 0.5, 0.5, 0.5],
+                instance_id: 7,
+                semantic_id: 1,
+                geom_kind: GEOM_KIND_SPHERE,
+                metallic: 0.0,
+            }],
+        )
+        .expect("geoms");
+
+        let packer = InstancePackKernel::new(&optix_ctx).expect("packer");
+        let d_xpos =
+            DeviceBuffer::from_host(&stream, &[[0.0f32, 0.0, 0.0, 0.0], [1.25, -0.5, -2.0, 0.0]])
+                .expect("xpos");
+        let d_xquat = DeviceBuffer::from_host(&stream, &[[1.0f32, 0.0, 0.0, 0.0]; 2]).expect("xquat");
+        let mut d_instances =
+            DeviceBuffer::<u8>::zeroed(&stream, OPTIX_INSTANCE_BYTES).expect("instances");
+        let mut d_status = DeviceBuffer::<u32>::zeroed(&stream, 1).expect("status");
+
+        // Ensure all prior setup transfers are complete before queueing the 250 ms GPU hold.
+        stream.synchronize().expect("sync setup");
+
+        let mut hold_ns: u64 = 250_000_000; // 250 ms on GPU `%globaltimer`
+        let mut delay_params: [*mut c_void; 1] = [(&raw mut hold_ns).cast::<c_void>()];
+        // SAFETY: `delay_ns` takes one `u64` parameter and touches no memory; `delay_mod` stays
+        // alive across `stream.synchronize()` below.
+        unsafe {
+            launch_kernel_on_stream(&delay_fn, (1, 1, 1), (1, 1, 1), 0, &stream, &mut delay_params)
+        }
+        .expect("launch delay_ns");
+
+        assert!(
+            !stream.query().expect("query before pack"),
+            "stream must be busy inside delay_ns"
+        );
+
+        {
+            let pose_view =
+                BatchedPoseInput::split_buffers(&d_xpos, 0, 4, &d_xquat, 0, 4, 1, 2).unwrap();
+            packer
+                .pack_instances(&stream, &geoms, pose_view, &mut d_instances, &mut d_status)
+                .expect("enqueue pack_instances behind delay_ns");
+        }
+        // Drop `packer` AND all input buffers while `pack_optix_instances` is still queued behind
+        // `delay_ns` on `stream` (Finding 2 regression proof).
+        drop(packer);
+        drop(geoms);
+        drop(d_xpos);
+        drop(d_xquat);
+
+        assert!(
+            !stream.query().expect("query after drop"),
+            "stream must still be in flight after InstancePackKernel and input buffers dropped"
+        );
+
+        stream
+            .synchronize()
+            .expect("pack_optix_instances must complete cleanly after InstancePackKernel drop");
+
+        let raw_inst = d_instances.to_host_vec(&stream).expect("read packed OptixInstance");
+        assert_eq!(raw_inst.len(), OPTIX_INSTANCE_BYTES);
+        let tx = f32::from_ne_bytes(raw_inst[12..16].try_into().unwrap());
+        let ty = f32::from_ne_bytes(raw_inst[28..32].try_into().unwrap());
+        let tz = f32::from_ne_bytes(raw_inst[44..48].try_into().unwrap());
+        let vis_mask = u32::from_ne_bytes(raw_inst[56..60].try_into().unwrap());
+        let handle = u64::from_ne_bytes(raw_inst[64..72].try_into().unwrap());
+        assert!((tx - 1.25).abs() < 1e-6);
+        assert!((ty - (-0.5)).abs() < 1e-6);
+        assert!((tz - (-2.0)).abs() < 1e-6);
+        assert_eq!(vis_mask, 0xFF);
+        assert_eq!(handle, expected_handle);
+        assert_eq!(d_status.to_host_vec(&stream).unwrap(), [0]);
     }
 }

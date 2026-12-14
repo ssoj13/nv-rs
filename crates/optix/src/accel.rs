@@ -2802,6 +2802,98 @@ impl Accel {
     pub(crate) fn build_stream(&self) -> &Arc<Stream> {
         &self.stream
     }
+
+    /// Validates that `self` is a static (`motion_keys == 1`) leaf geometry acceleration structure
+    /// (never an `Instances` or `InstancePointers` IAS) and returns the total number of hit-group
+    /// SBT records spanned by its build inputs.
+    pub(crate) fn validate_leaf_static_gas(&self) -> Result<u32> {
+        if self.keys != 1 {
+            return Err(Error::Invalid(
+                "geometry GAS must be static (motion_keys == 1)",
+            ));
+        }
+        if self.shape.is_empty() {
+            return Err(Error::Invalid("geometry GAS has no build inputs"));
+        }
+        let mut total_sbt = 0u32;
+        for item in &self.shape {
+            let item_sbt = match item {
+                Item::Instances(_) | Item::InstancePointers(_) => {
+                    return Err(Error::Invalid(
+                        "PackedGeomTable requires leaf geometry GASes, not nested IASes",
+                    ));
+                }
+                Item::Tri { sbt, .. } | Item::Sphere { sbt, .. } | Item::Custom { sbt, .. } => *sbt,
+                Item::Curve { .. } => 1,
+            };
+            total_sbt = total_sbt
+                .checked_add(item_sbt)
+                .ok_or(Error::Invalid("geometry GAS SBT record count overflow"))?;
+        }
+        if total_sbt == 0 {
+            return Err(Error::Invalid(
+                "geometry GAS must declare at least 1 SBT record",
+            ));
+        }
+        Ok(total_sbt)
+    }
+
+    /// Validates that `self` satisfies [`crate::batched::BatchedSensorPipeline`]'s traversal and
+    /// hit-group contract for `geom_kind`:
+    /// - static (`motion_keys == 1`), single build input (`shape.len() == 1`), `1` SBT record,
+    /// - `GEOM_KIND_MESH` requires `Item::Tri { sbt: 1, omm: None, .. }` built with
+    ///   [`BuildOptions::random_vertex_access`] (`__closesthit__tri` calls
+    ///   `optixGetTriangleVertexData`),
+    /// - `GEOM_KIND_SPHERE..=GEOM_KIND_PLANE` requires `Item::Custom { sbt: 1, .. }`.
+    pub(crate) fn validate_sensor_pipeline_gas(&self, geom_kind: u32) -> Result<()> {
+        self.validate_leaf_static_gas()?;
+        let [item] = self.shape.as_slice() else {
+            return Err(Error::Invalid(
+                "BatchedSensorPipeline requires single-input geometry GASes",
+            ));
+        };
+        match (geom_kind, item) {
+            (
+                crate::batched::GEOM_KIND_MESH,
+                Item::Tri {
+                    sbt: 1, omm: None, ..
+                },
+            ) => {
+                let rva = sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS as u32;
+                if self.flags & rva == 0 {
+                    return Err(Error::Invalid(
+                        "triangle mesh GAS for BatchedSensorPipeline requires BuildOptions::random_vertex_access",
+                    ));
+                }
+                Ok(())
+            }
+            (crate::batched::GEOM_KIND_MESH, Item::Tri { omm: Some(_), .. }) => Err(Error::Invalid(
+                "BatchedSensorPipeline does not enable opacity micromaps",
+            )),
+            (crate::batched::GEOM_KIND_MESH, Item::Tri { .. }) => Err(Error::Invalid(
+                "triangle mesh GAS for BatchedSensorPipeline must have exactly 1 SBT record",
+            )),
+            (crate::batched::GEOM_KIND_MESH, _) => Err(Error::Invalid(
+                "GEOM_KIND_MESH requires a triangle mesh GAS (Accel::triangles)",
+            )),
+            (
+                crate::batched::GEOM_KIND_SPHERE..=crate::batched::GEOM_KIND_PLANE,
+                Item::Custom { sbt: 1, .. },
+            ) => Ok(()),
+            (
+                crate::batched::GEOM_KIND_SPHERE..=crate::batched::GEOM_KIND_PLANE,
+                Item::Custom { .. },
+            ) => Err(Error::Invalid(
+                "analytical primitive GAS for BatchedSensorPipeline must have exactly 1 SBT record",
+            )),
+            (crate::batched::GEOM_KIND_SPHERE..=crate::batched::GEOM_KIND_PLANE, _) => {
+                Err(Error::Invalid(
+                    "analytical primitive kind requires a custom-primitive AABB GAS (Accel::custom)",
+                ))
+            }
+            _ => Err(Error::Invalid("unrecognized geometry kind discriminant")),
+        }
+    }
 }
 
 #[cfg(test)]

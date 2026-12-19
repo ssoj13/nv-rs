@@ -17,11 +17,15 @@ pub fn version() -> Result<i32, DriverError> {
 /// Call [`cuda_core::Context::bind_to_thread`] first. The driver-level query does not create
 /// a second context or select a device. An unbound thread receives a driver error.
 pub fn current_memory_info() -> Result<(usize, usize), DriverError> {
-    // Check the primary loader before invoking cudarc, whose loader panics on a missing driver.
     if !sys::is_cuda_driver_available() {
         return Err(DriverError(sys::cudaError_enum_CUDA_ERROR_NOT_INITIALIZED));
     }
-    cudarc::driver::result::mem_get_info().map_err(|e| DriverError(e.0 as sys::CUresult))
+    let mut free: usize = 0;
+    let mut total: usize = 0;
+    // SAFETY: `free` and `total` are valid writable `usize` outputs; `cuMemGetInfo_v2`
+    // queries the calling thread's current CUDA context and returns an error if unbound.
+    unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }.result()?;
+    Ok((free, total))
 }
 
 #[cfg(test)]

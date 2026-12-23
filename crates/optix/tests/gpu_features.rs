@@ -3824,6 +3824,15 @@ fn instance_structures_reject_children_of_another_stream() {
         other_buf.upload_all(&other, &instances),
         Err(Error::Invalid(_))
     ));
+    invalid(
+        other_buf.upload_indexed(
+            &other,
+            &[],
+            std::slice::from_ref(&gas),
+            std::iter::once(indexed_row(1, 0.0)),
+        ),
+        "prototype on another stream",
+    );
 
     let s = rig.stream.clone();
     Accel::instances(
@@ -3948,6 +3957,132 @@ fn range_into(
             target,
         )
     }
+}
+
+fn indexed_row(id: u32, dx: f32) -> optix::IndexedInstance {
+    optix::IndexedInstance {
+        child_index: 0,
+        transform: shift(dx),
+        id,
+        sbt_offset: 0,
+        mask: 0xff,
+        flags: 0,
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn indexed_instances_pin_the_complete_prototype_table_across_range_builds() {
+    let mut rig = rig(Cfg::default());
+    let s = rig.stream.clone();
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let unused = default_gas(&mut rig, DX, BuildOptions::default());
+    let weak = Arc::downgrade(&unused);
+    let mut buf = InstanceBuffer::new(&rig.ctx, &s);
+    buf.upload_indexed(
+        &s,
+        &[Instance::new(&gas)],
+        &[gas.clone(), unused],
+        (1..1025).map(|id| indexed_row(id, DX)),
+    )
+    .expect("upload");
+    assert_eq!(buf.len(), 1025);
+    assert_eq!(buf.retained_child_count(), 3);
+    assert_eq!(Arc::strong_count(&gas), 3);
+    let (mut moving, mut fixed) = (None, None);
+    assert!(!range_into(&mut rig, &buf, 1..2, &mut moving).expect("moving"));
+    assert!(!range_into(&mut rig, &buf, 2..3, &mut fixed).expect("fixed"));
+    let moving_handle = moving.as_ref().expect("moving").handle();
+    assert_eq!(rig.trace(moving_handle), mask(DX));
+    buf.update_indexed(&s, 1, std::iter::once(indexed_row(42, 2.0 * DX)))
+        .expect("move");
+    assert!(range_into(&mut rig, &buf, 1..2, &mut moving).expect("refit"));
+    assert_eq!(Arc::strong_count(&gas), 3);
+    assert_eq!(&resident_ids(&s, &buf)[..3], &[0, 42, 2]);
+    buf.clear().expect("clear");
+    assert_eq!(buf.retained_child_count(), 0);
+    drop(gas);
+    assert_eq!(rig.trace(moving_handle), mask(2.0 * DX));
+    assert_eq!(rig.trace(fixed.as_ref().expect("fixed").handle()), mask(DX));
+    drop(moving);
+    assert_eq!(weak.strong_count(), 1);
+    drop(fixed);
+    assert_eq!(weak.strong_count(), 0);
+}
+
+#[test]
+#[ignore = "GPU"]
+fn indexed_instances_validate_ranges_owners_and_exact_lengths_before_copy() {
+    struct BadLength(Option<optix::IndexedInstance>, usize);
+    impl Iterator for BadLength {
+        type Item = optix::IndexedInstance;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.0.take()
+        }
+    }
+    impl ExactSizeIterator for BadLength {
+        fn len(&self) -> usize {
+            self.1
+        }
+    }
+
+    let mut rig = rig(Cfg::default());
+    let s = rig.stream.clone();
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let prototypes = [
+        gas.clone(),
+        default_gas(&mut rig, DX, BuildOptions::default()),
+    ];
+    let mut buf = InstanceBuffer::new(&rig.ctx, &s);
+    let row = indexed_row(7, 0.0);
+    let bad = optix::IndexedInstance {
+        child_index: 2,
+        ..row
+    };
+    let prefix = [Instance::new(&gas)];
+    buf.upload_indexed(&s, &prefix, &prototypes, [row; 2].into_iter())
+        .expect("upload");
+    for offset in [0, 3, usize::MAX] {
+        invalid(
+            buf.update_indexed(&s, offset, std::iter::once(row)),
+            "offset",
+        );
+    }
+    invalid(buf.update_prefix(&s, 0, &prefix), "mixed owners");
+    invalid(buf.update_indexed(&s, 1, std::iter::once(bad)), "index");
+    invalid(
+        buf.upload_indexed(&s, &[], &prototypes, std::iter::once(bad)),
+        "index",
+    );
+    for n in [0, 2] {
+        invalid(buf.update_indexed(&s, 1, BadLength(Some(row), n)), "length");
+        invalid(
+            buf.upload_indexed(&s, &prefix, &prototypes, BadLength(Some(row), n)),
+            "length",
+        );
+    }
+    assert_eq!(resident_ids(&s, &buf), [0, 7, 7]);
+    buf.upload_indexed(&s, &[], &prototypes, std::iter::once(row))
+        .expect("no prefix");
+    let second = optix::IndexedInstance {
+        child_index: 1,
+        ..row
+    };
+    buf.update_indexed(&s, 0, std::iter::once(second))
+        .expect("change prototype");
+    let mut target = None;
+    assert!(!range_into(&mut rig, &buf, 0..1, &mut target).expect("build"));
+    assert_eq!(
+        rig.trace(target.as_ref().expect("second").handle()),
+        mask(DX)
+    );
+    buf.upload_all(&s, &prefix).expect("flat");
+    assert_eq!(buf.retained_child_count(), 1);
+    invalid(
+        buf.update_indexed(&s, 0, std::iter::once(row)),
+        "flat batch",
+    );
+    buf.update_prefix(&s, 0, &prefix).expect("flat update");
 }
 
 #[test]

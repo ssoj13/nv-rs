@@ -61,8 +61,9 @@ pub mod xform;
 pub use accel::{
     Aabb, Accel, BuildOptions, CurveType, Curves, CustomPrimitives, DeviceInstances, Emit,
     GeometryFlags, INSTANCE_FLAG_DISABLE_ANYHIT, INSTANCE_STAGING_BYTES,
-    INSTANCE_STAGING_MAX_BYTES, Indices, Instance, InstanceBuffer, InstanceSizes, Keys, Radii,
-    Relink, RelocationInfo, SbtOffsets, Scratch, Spheres, TriangleMesh, VertexFormat, Vertices,
+    INSTANCE_STAGING_MAX_BYTES, IndexedInstance, Indices, Instance, InstanceBuffer, InstanceSizes,
+    Keys, Radii, Relink, RelocationInfo, SbtOffsets, Scratch, Spheres, TriangleMesh, VertexFormat,
+    Vertices,
 };
 pub use batched::{
     BatchedGeomDesc, BatchedPoseInput, BatchedSensorPipeline, CameraLaunchDesc, CameraPlaneOffsets,

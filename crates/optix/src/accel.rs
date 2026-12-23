@@ -796,16 +796,81 @@ impl Instance {
     }
 
     fn raw(&self) -> sys::OptixInstance {
-        sys::OptixInstance {
-            transform: self.transform,
-            instanceId: self.id,
-            sbtOffset: self.sbt_offset,
-            visibilityMask: u32::from(self.mask),
-            flags: self.flags,
-            traversableHandle: self.child.handle(),
-            pad: [0; 2],
-        }
+        raw_instance(
+            self.transform,
+            self.id,
+            self.sbt_offset,
+            self.mask,
+            self.flags,
+            self.child.handle(),
+        )
     }
+}
+
+/// An instance referencing the prototype table of [`InstanceBuffer::upload_indexed`].
+/// The index is resolved during upload. The device record has the same ABI as [`Instance`].
+#[derive(Clone, Copy, Debug)]
+pub struct IndexedInstance {
+    /// Zero-based index into the prototype table, independent of any prefix.
+    pub child_index: usize,
+    /// Row-major 3x4 object-to-world transform.
+    pub transform: [f32; 12],
+    /// Value returned by `optixGetInstanceId`.
+    pub id: u32,
+    /// Offset of this instance's hit groups in the SBT.
+    pub sbt_offset: u32,
+    /// Visibility bits intersected with the ray mask.
+    pub mask: u8,
+    /// `OptixInstanceFlags` bits.
+    pub flags: u32,
+}
+
+fn raw_instance(
+    transform: [f32; 12],
+    id: u32,
+    sbt_offset: u32,
+    mask: u8,
+    flags: u32,
+    handle: sys::OptixTraversableHandle,
+) -> sys::OptixInstance {
+    sys::OptixInstance {
+        transform,
+        instanceId: id,
+        sbtOffset: sbt_offset,
+        visibilityMask: u32::from(mask),
+        flags,
+        traversableHandle: handle,
+        pad: [0; 2],
+    }
+}
+
+// ExactSizeIterator is safe to implement. Verify even a dishonest length before DMA.
+fn append_indexed(
+    raw: &mut Vec<sys::OptixInstance>,
+    prototypes: &[Child],
+    mut rows: impl Iterator<Item = IndexedInstance>,
+    n: usize,
+) -> Result<()> {
+    for _ in 0..n {
+        let row = rows
+            .next()
+            .ok_or(Error::Invalid("too few indexed instances"))?;
+        let child = prototypes
+            .get(row.child_index)
+            .ok_or(Error::Invalid("invalid instance prototype index"))?;
+        raw.push(raw_instance(
+            row.transform,
+            row.id,
+            row.sbt_offset,
+            row.mask,
+            row.flags,
+            child.handle(),
+        ));
+    }
+    if rows.next().is_some() {
+        return Err(Error::Invalid("too many indexed instances"));
+    }
+    Ok(())
 }
 
 // 12 f32 + 4 u32 + u64 + 2 u32 = 80 bytes: no padding, so instance arrays upload byte-exact.
@@ -819,19 +884,23 @@ const _: () = assert!(
 /// structures built on another stream than `stream`, the stream the instance structure is built
 /// on: the build reads its children, so they must be ordered before it on that stream.
 fn check_children(ctx: &Arc<DeviceContext>, stream: &Stream, instances: &[Instance]) -> Result<()> {
-    for i in instances {
-        if !Arc::ptr_eq(i.child.context(), ctx) {
-            return Err(Error::Invalid(
-                "instance of a structure from another device context",
-            ));
-        }
-        if let Child::Accel(a) = &i.child
-            && !same_stream(&a.stream, stream)
-        {
-            return Err(Error::Invalid(
-                "instance of an acceleration structure built on another stream than the instance structure",
-            ));
-        }
+    instances
+        .iter()
+        .try_for_each(|i| check_child(ctx, stream, &i.child))
+}
+
+fn check_child(ctx: &Arc<DeviceContext>, stream: &Stream, child: &Child) -> Result<()> {
+    if !Arc::ptr_eq(child.context(), ctx) {
+        return Err(Error::Invalid(
+            "instance of a structure from another device context",
+        ));
+    }
+    if let Child::Accel(a) = child
+        && !same_stream(&a.stream, stream)
+    {
+        return Err(Error::Invalid(
+            "instance of an acceleration structure built on another stream than the instance structure",
+        ));
     }
     Ok(())
 }
@@ -957,6 +1026,8 @@ pub struct InstanceBuffer {
     len_instances: usize,
     raw_scratch: Vec<sys::OptixInstance>,
     children: Arc<Vec<Child>>,
+    // Indexed batches retain prefix owners followed by one owner per prototype.
+    indexed_start: Option<usize>,
     pinned: Option<PinnedHostStaging>,
     fence: UploadFence,
     // Why `pinned` is `None` or could not grow; growth is not retried after a failure.
@@ -982,6 +1053,7 @@ impl InstanceBuffer {
             len_instances: 0,
             raw_scratch: Vec::new(),
             children: Arc::default(),
+            indexed_start: None,
             pinned,
             fence: UploadFence::Idle,
             staging_error,
@@ -1044,26 +1116,102 @@ impl InstanceBuffer {
         self.device.as_ref().map_or(0, DeviceBuffer::len)
     }
 
-    /// Uploads a full slice of `instances`, growing the persistent device buffer only when
-    /// `instances.len()` exceeds capacity (**zero** VRAM allocations/frees in steady state).
-    pub fn upload_all(&mut self, stream: &Arc<Stream>, instances: &[Instance]) -> Result<()> {
+    /// Number of retained child slots. Flat batches hold one per instance.
+    /// Indexed batches hold one per prefix instance and one per prototype,
+    /// including prototypes currently unused by any row.
+    pub fn retained_child_count(&self) -> usize {
+        self.children.len()
+    }
+
+    fn check_stream(&self, stream: &Arc<Stream>) -> Result<()> {
         same_ctx(stream, &self.ctx)?;
         if !same_stream(stream, &self.stream) {
             return Err(Error::Invalid(
                 "instance buffer used on a different stream than it was created for",
             ));
         }
-        if instances.is_empty() {
+        Ok(())
+    }
+
+    /// Uploads a full slice of `instances`, growing the persistent device buffer only when
+    /// `instances.len()` exceeds capacity (**zero** VRAM allocations/frees in steady state).
+    pub fn upload_all(&mut self, stream: &Arc<Stream>, instances: &[Instance]) -> Result<()> {
+        self.begin_upload(stream, instances, instances.len())?;
+        self.raw_scratch.extend(instances.iter().map(Instance::raw));
+        self.reserve_device(stream, instances.len())?;
+        // Keep the old IAS snapshot alive without copying it just to overwrite it.
+        if Arc::get_mut(&mut self.children).is_none() {
+            self.children = Arc::default();
+        }
+        let children = Arc::make_mut(&mut self.children);
+        children.clear();
+        children.reserve(instances.len());
+        children.extend(instances.iter().map(|inst| inst.child.clone()));
+        self.publish_upload(0, instances.len(), None)
+    }
+
+    /// Uploads `prefix` followed by indexed rows in iterator order. Each row
+    /// addresses `prototypes` directly, regardless of the prefix length.
+    ///
+    /// The buffer and every IAS built from it share a table pinning all prototypes
+    /// on this stream, even those only selected by subsequent device writes.
+    /// Neither per-row owners nor row indices are stored. Invalid indices and
+    /// incorrect iterator lengths fail before changing the active device records.
+    /// Use [`Self::update_indexed`] for subsequent partial uploads.
+    pub fn upload_indexed(
+        &mut self,
+        stream: &Arc<Stream>,
+        prefix: &[Instance],
+        prototypes: &[Arc<Accel>],
+        rows: impl ExactSizeIterator<Item = IndexedInstance>,
+    ) -> Result<()> {
+        let n = rows.len();
+        let len = prefix
+            .len()
+            .checked_add(n)
+            .ok_or(Error::Invalid("too many instances"))?;
+        self.begin_upload(stream, prefix, len)?;
+        let mut children = Vec::with_capacity(prefix.len() + prototypes.len());
+        children.extend(prefix.iter().map(|inst| inst.child.clone()));
+        for prototype in prototypes {
+            let child = Child::Accel(prototype.clone());
+            check_child(&self.ctx, stream, &child)?;
+            children.push(child);
+        }
+        self.raw_scratch.extend(prefix.iter().map(Instance::raw));
+        append_indexed(&mut self.raw_scratch, &children[prefix.len()..], rows, n)?;
+        self.reserve_device(stream, len)?;
+        self.children = Arc::new(children);
+        self.publish_upload(0, len, Some(prefix.len()))
+    }
+
+    fn begin_upload(
+        &mut self,
+        stream: &Arc<Stream>,
+        prefix: &[Instance],
+        len: usize,
+    ) -> Result<()> {
+        self.check_stream(stream)?;
+        if len == 0 {
             return Err(Error::Invalid(
                 "an instance structure needs at least one instance",
             ));
         }
-        check_children(&self.ctx, &self.stream, instances)?;
-        let _ = count(instances.len(), "too many instances")?;
+        check_children(&self.ctx, stream, prefix)?;
+        count(len, "too many instances")?;
         self.wait_upload()?;
+        self.raw_scratch.clear();
+        self.raw_scratch
+            .try_reserve(len)
+            .map_err(|_| Error::Invalid("instance scratch allocation failed"))?;
+        Ok(())
+    }
 
-        if instances.len() > self.cap_instances {
-            let new_cap = grown_capacity(self.cap_instances, instances.len(), 65_536).max(64);
+    fn reserve_device(&mut self, stream: &Arc<Stream>, len: usize) -> Result<()> {
+        self.len_instances = 0;
+        self.indexed_start = None;
+        if len > self.cap_instances {
+            let new_cap = grown_capacity(self.cap_instances, len, 65_536).max(64);
             let new_bytes = new_cap
                 .checked_mul(size_of::<sys::OptixInstance>())
                 .ok_or(Error::Invalid("instance buffer byte size overflow"))?;
@@ -1072,30 +1220,26 @@ impl InstanceBuffer {
             // capacity or count pointing at freed memory.
             self.device = None;
             self.cap_instances = 0;
-            self.len_instances = 0;
             self.children = Arc::default();
             // SAFETY: overwritten by the H2D copy below before OptiX reads it.
             let buf = unsafe { alloc(stream, new_bytes, sys::OPTIX_INSTANCE_BYTE_ALIGNMENT) }?;
             self.device = Some(buf);
             self.cap_instances = new_cap;
         }
+        Ok(())
+    }
 
+    fn publish_upload(
+        &mut self,
+        offset: usize,
+        len: usize,
+        indexed_start: Option<usize>,
+    ) -> Result<()> {
         self.len_instances = 0;
-        self.raw_scratch.clear();
-        self.raw_scratch.reserve(instances.len());
-        // Keep the old IAS snapshot alive without copying it just to overwrite it.
-        if Arc::get_mut(&mut self.children).is_none() {
-            self.children = Arc::default();
-        }
-        let children = Arc::make_mut(&mut self.children);
-        children.clear();
-        children.reserve(instances.len());
-        for inst in instances {
-            self.raw_scratch.push(inst.raw());
-            children.push(inst.child.clone());
-        }
-        self.copy_raw_range_to_device(0)?;
-        self.len_instances = instances.len();
+        self.indexed_start = None;
+        self.copy_raw_range_to_device(offset)?;
+        self.len_instances = len;
+        self.indexed_start = indexed_start;
         Ok(())
     }
 
@@ -1104,10 +1248,11 @@ impl InstanceBuffer {
     ///
     /// Published acceleration structures keep their child references. Drop the old
     /// parent IAS before clearing its upload buffer to make its children uniquely
-    /// owned again for a rebuild. Use [`Self::upload_all`] to repopulate the buffer.
+    /// owned again for a rebuild. Repopulate with [`Self::upload_all`] or [`Self::upload_indexed`].
     pub fn clear(&mut self) -> Result<()> {
         self.wait_upload()?;
         self.len_instances = 0;
+        self.indexed_start = None;
         self.raw_scratch.clear();
         if let Some(children) = Arc::get_mut(&mut self.children) {
             children.clear();
@@ -1117,6 +1262,8 @@ impl InstanceBuffer {
         Ok(())
     }
 
+    /// Updates flat batches only. For indexed batches use [`Self::update_indexed`].
+    ///
     /// Updates a contiguous subrange `[offset .. offset + instances.len()]` in place via the
     /// reusable pinned host staging buffer (**zero** VRAM allocations, **zero** frees, and
     /// **zero** host `Vec` or pinned allocations once warm).
@@ -1126,23 +1273,16 @@ impl InstanceBuffer {
         offset: usize,
         instances: &[Instance],
     ) -> Result<()> {
-        same_ctx(stream, &self.ctx)?;
-        if !same_stream(stream, &self.stream) {
+        self.check_stream(stream)?;
+        if self.indexed_start.is_some() {
             return Err(Error::Invalid(
-                "instance buffer used on a different stream than it was created for",
+                "update_prefix requires a flat instance batch",
             ));
         }
         if instances.is_empty() {
             return Ok(());
         }
-        let end = offset
-            .checked_add(instances.len())
-            .ok_or(Error::Invalid("instance update range overflow"))?;
-        if end > self.len_instances {
-            return Err(Error::Invalid(
-                "instance prefix update exceeds uploaded instance count",
-            ));
-        }
+        self.check_update_range(offset, instances.len())?;
         check_children(&self.ctx, &self.stream, instances)?;
         self.wait_upload()?;
 
@@ -1157,8 +1297,48 @@ impl InstanceBuffer {
             }
         }
 
-        self.copy_raw_range_to_device(offset)?;
-        self.len_instances = len;
+        self.publish_upload(offset, len, None)
+    }
+
+    /// Replaces indexed rows starting at the absolute device slot `offset`.
+    /// The entire range must lie in the indexed suffix of the active batch.
+    /// Indices use the prototypes from [`Self::upload_indexed`]. The prefix and
+    /// retained owners are unchanged. Force an IAS rebuild if a handle changes.
+    pub fn update_indexed(
+        &mut self,
+        stream: &Arc<Stream>,
+        offset: usize,
+        rows: impl ExactSizeIterator<Item = IndexedInstance>,
+    ) -> Result<()> {
+        self.check_stream(stream)?;
+        let start = self
+            .indexed_start
+            .ok_or(Error::Invalid("expected an indexed batch"))?;
+        if offset < start {
+            return Err(Error::Invalid(
+                "indexed update overlaps the instance prefix",
+            ));
+        }
+        let n = rows.len();
+        self.check_update_range(offset, n)?;
+        self.wait_upload()?;
+        self.raw_scratch.clear();
+        append_indexed(&mut self.raw_scratch, &self.children[start..], rows, n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.publish_upload(offset, self.len_instances, Some(start))
+    }
+
+    fn check_update_range(&self, offset: usize, n: usize) -> Result<()> {
+        let end = offset
+            .checked_add(n)
+            .ok_or(Error::Invalid("instance update range overflow"))?;
+        if end > self.len_instances {
+            return Err(Error::Invalid(
+                "instance update exceeds uploaded instance count",
+            ));
+        }
         Ok(())
     }
 

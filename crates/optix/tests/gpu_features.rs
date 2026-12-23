@@ -3930,6 +3930,107 @@ fn instance_buffer_growth_failure_leaves_it_empty() {
     assert_eq!(resident_ids(&s, &buf), [7, 8]);
 }
 
+fn range_into(
+    rig: &mut Rig,
+    buf: &InstanceBuffer,
+    range: std::ops::Range<usize>,
+    target: &mut Option<Arc<Accel>>,
+) -> optix::Result<bool> {
+    // SAFETY: the rig orders all launches on one stream. Only transforms change.
+    unsafe {
+        Accel::instances_range_into(
+            &rig.stream,
+            &mut rig.scratch,
+            buf,
+            range,
+            persistent(),
+            false,
+            target,
+        )
+    }
+}
+
+#[test]
+#[ignore = "GPU"]
+fn instance_ranges_validate_active_records_and_rebuild_shifted_windows() {
+    let mut rig = rig(Cfg::default());
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let s = rig.stream.clone();
+    let mut buf = InstanceBuffer::new(&rig.ctx, &s);
+    buf.upload_all(&s, &[Instance::new(&gas), translated(&gas, DX)])
+        .expect("upload");
+    let mut target = None;
+    assert!(!range_into(&mut rig, &buf, 0..1, &mut target).expect("first"));
+    for range in [0..0, 0..3, 1..usize::MAX, buf.len()..1] {
+        invalid(range_into(&mut rig, &buf, range, &mut target), "range");
+    }
+    assert_eq!(
+        rig.trace(target.as_ref().expect("first").handle()),
+        mask(0.0)
+    );
+    assert!(!range_into(&mut rig, &buf, 1..2, &mut target).expect("shift"));
+    assert!(range_into(&mut rig, &buf, 1..2, &mut target).expect("refit"));
+    buf.clear().expect("clear");
+    invalid(range_into(&mut rig, &buf, 0..1, &mut target), "cleared");
+    drop(gas);
+    assert_eq!(
+        rig.trace(target.as_ref().expect("second").handle()),
+        mask(DX)
+    );
+}
+
+#[test]
+#[ignore = "GPU"]
+fn instance_ranges_refit_one_child_and_parent_without_copying_owners() {
+    let mut rig = rig(Cfg {
+        link: LinkOptions {
+            max_graph_depth: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let s = rig.stream.clone();
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let mut leaves = InstanceBuffer::new(&rig.ctx, &s);
+    leaves
+        .upload_all(&s, &[Instance::new(&gas), translated(&gas, DX)])
+        .expect("leaves");
+    let owners = Arc::strong_count(&gas);
+    let (mut moving, mut fixed, mut top) = (None, None, None);
+    assert!(!range_into(&mut rig, &leaves, 0..1, &mut moving).expect("moving"));
+    assert!(!range_into(&mut rig, &leaves, 1..2, &mut fixed).expect("fixed"));
+    let mut root = InstanceBuffer::new(&rig.ctx, &s);
+    root.upload_all(
+        &s,
+        &[
+            Instance::new(moving.as_ref().expect("moving")),
+            Instance::new(fixed.as_ref().expect("fixed")),
+        ],
+    )
+    .expect("root");
+    let ptr = root.device_ptr();
+    let pinned = root.staging_capacity_bytes();
+    assert!(!ias_into(&mut rig, &root, persistent(), &mut top));
+    let handle = top.as_ref().expect("root").handle();
+    assert_eq!(rig.trace(handle), union(&mask(0.0), &mask(DX)));
+
+    leaves
+        .update_prefix(&s, 0, &[translated(&gas, 2.0 * DX)])
+        .expect("pose");
+    assert!(range_into(&mut rig, &leaves, 0..1, &mut moving).expect("refit"));
+    assert!(ias_into(&mut rig, &root, persistent(), &mut top));
+    assert_eq!(rig.trace(handle), union(&mask(2.0 * DX), &mask(DX)));
+    assert_eq!(Arc::strong_count(&gas), owners);
+
+    drop(top);
+    root.clear().expect("release root owners");
+    assert!(root.is_empty());
+    assert_eq!(root.device_ptr(), ptr);
+    assert_eq!(root.staging_capacity_bytes(), pinned);
+    assert_eq!(Arc::strong_count(moving.as_ref().expect("moving")), 1);
+    assert_eq!(Arc::strong_count(fixed.as_ref().expect("fixed")), 1);
+}
+
 #[test]
 #[ignore = "GPU"]
 fn instances_into_checks_the_budget_before_allocating() {

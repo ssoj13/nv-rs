@@ -1099,6 +1099,24 @@ impl InstanceBuffer {
         Ok(())
     }
 
+    /// Retires any pending upload and forgets all records without freeing the device
+    /// allocation or staging buffers. A failed wait leaves the buffer unchanged.
+    ///
+    /// Published acceleration structures keep their child references. Drop the old
+    /// parent IAS before clearing its upload buffer to make its children uniquely
+    /// owned again for a rebuild. Use [`Self::upload_all`] to repopulate the buffer.
+    pub fn clear(&mut self) -> Result<()> {
+        self.wait_upload()?;
+        self.len_instances = 0;
+        self.raw_scratch.clear();
+        if let Some(children) = Arc::get_mut(&mut self.children) {
+            children.clear();
+        } else {
+            self.children = Arc::default();
+        }
+        Ok(())
+    }
+
     /// Updates a contiguous subrange `[offset .. offset + instances.len()]` in place via the
     /// reusable pinned host staging buffer (**zero** VRAM allocations, **zero** frees, and
     /// **zero** host `Vec` or pinned allocations once warm).
@@ -1255,6 +1273,8 @@ enum Item {
         sbt: u32,
     },
     Instances(u32),
+    /// Nonzero first record and count. A shifted window requires a new build.
+    InstanceRange(u32, u32),
     InstancePointers(u32),
 }
 
@@ -2019,38 +2039,92 @@ impl Accel {
         force_rebuild: bool,
         target: &mut Option<Arc<Self>>,
     ) -> Result<bool> {
-        same_ctx(stream, ctx)?;
         if !Arc::ptr_eq(&d_instances.ctx, ctx) {
             return Err(Error::Invalid(
                 "instance buffer belongs to another OptiX device context",
             ));
         }
+        // SAFETY: the caller orders readers of this target on the build stream.
+        unsafe {
+            Self::instances_range_into(
+                stream,
+                scratch,
+                d_instances,
+                0..d_instances.len(),
+                opts,
+                force_rebuild,
+                target,
+            )
+        }
+    }
+
+    /// Builds or refits a persistent IAS over a nonempty range of uploaded records.
+    /// The buffer supplies the context. Offsets count records, preserving their
+    /// transforms, IDs and SBT offsets. Each IAS shares the entire child owner table
+    /// without copying records or retaining a second device array.
+    ///
+    /// Returns `true` for an update. A changed start or count forces a build. Other
+    /// options and capacity rules match [`Self::instances_into`]. For a nested graph,
+    /// refresh every ancestor after updating a child, rebuilding on handle changes.
+    ///
+    /// # Safety
+    ///
+    /// Order all readers of `target` on `stream` or synchronize before calling.
+    /// Set `force_rebuild` when child traversable handles change. Device writes must
+    /// preserve valid instance records and the lifetime of referenced children.
+    pub unsafe fn instances_range_into(
+        stream: &Arc<Stream>,
+        scratch: &mut Scratch,
+        d_instances: &InstanceBuffer,
+        range: std::ops::Range<usize>,
+        opts: BuildOptions,
+        force_rebuild: bool,
+        target: &mut Option<Arc<Self>>,
+    ) -> Result<bool> {
+        let ctx = &d_instances.ctx;
+        same_ctx(stream, ctx)?;
         if !same_stream(&d_instances.stream, stream) {
             return Err(Error::Invalid(
                 "instance buffer was uploaded on a different stream than the build",
             ));
         }
-        if d_instances.is_empty() {
-            return Err(Error::Invalid(
-                "an instance structure needs at least one instance",
-            ));
+        if range.is_empty() || range.end > d_instances.len() {
+            return Err(Error::Invalid("invalid uploaded instance range"));
         }
         if opts.compact {
             return Err(Error::Invalid(
                 "Accel::instances_into does not support compaction (use persistent uncompacted IAS)",
             ));
         }
-        let n = count(d_instances.len(), "too many instances")?;
+        let n = count(range.len(), "too many instances")?;
+        let first = count(range.start, "instance offset overflow")?;
+        let offset = range
+            .start
+            .checked_mul(size_of::<sys::OptixInstance>())
+            .ok_or(Error::Invalid("instance offset overflow"))?;
+        let address = d_instances
+            .device_ptr()
+            .checked_add(offset as u64)
+            .ok_or(Error::Invalid("instance address overflow"))?;
+        check_instance_span(
+            address,
+            d_instances.capacity_bytes().saturating_sub(offset),
+            n,
+        )?;
         let flags = opts.flags();
         let motion = opts.motion_sys()?;
         let keys = usize::from(opts.motion_keys);
 
         let inputs_slice = [instance_array_input(
             sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
-            d_instances.device_ptr(),
+            address,
             n,
         )];
-        let want_shape = Item::Instances(n);
+        let want_shape = if first == 0 {
+            Item::Instances(n)
+        } else {
+            Item::InstanceRange(first, n)
+        };
         // A structure of another device context is never updated or reused: its handle and
         // buffer belong to that context.
         let own = target.as_ref().is_some_and(|a| Arc::ptr_eq(&a.ctx, ctx));
@@ -2663,7 +2737,7 @@ impl Accel {
             }
             Relink::Children(children) => {
                 let (kind, n) = match self.shape.as_slice() {
-                    [Item::Instances(n)] => (
+                    [Item::Instances(n) | Item::InstanceRange(_, n)] => (
                         sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
                         *n,
                     ),
@@ -2838,7 +2912,7 @@ impl Accel {
         let mut total_sbt = 0u32;
         for item in &self.shape {
             let item_sbt = match item {
-                Item::Instances(_) | Item::InstancePointers(_) => {
+                Item::Instances(_) | Item::InstanceRange(..) | Item::InstancePointers(_) => {
                     return Err(Error::Invalid(
                         "PackedGeomTable requires leaf geometry GASes, not nested IASes",
                     ));

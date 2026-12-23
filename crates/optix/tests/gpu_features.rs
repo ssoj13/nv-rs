@@ -3971,6 +3971,41 @@ fn instances_into_checks_the_budget_before_allocating() {
 
 #[test]
 #[ignore = "GPU"]
+fn instances_into_shares_pose_only_refs_and_isolates_replacements() {
+    let mut rig = rig(Cfg::default());
+    let gas = default_gas(&mut rig, 0.0, BuildOptions::default());
+    let replacement = default_gas(&mut rig, 1.0, BuildOptions::default());
+    let s = rig.stream.clone();
+    let mut buf = InstanceBuffer::new(&rig.ctx, &s);
+    buf.upload_all(&s, &numbered(&gas, 0, 4)).expect("upload");
+    let owners = Arc::strong_count(&gas);
+    let mut target = None;
+    assert!(!ias_into(&mut rig, &buf, persistent(), &mut target));
+    buf.update_prefix(&s, 1, &numbered(&gas, 9, 1)).expect("id");
+    assert_eq!(Arc::strong_count(&gas), owners);
+    assert!(ias_into(&mut rig, &buf, persistent(), &mut target));
+    assert_eq!(Arc::strong_count(&gas), owners);
+
+    // A distinct child must leave the previously published IAS alive.
+    buf.update_prefix(&s, 1, &numbered(&replacement, 0, 1))
+        .expect("replace");
+    assert_eq!(Arc::strong_count(&gas), owners + 3);
+    assert!(ias_into(&mut rig, &buf, persistent(), &mut target));
+    assert_eq!(Arc::strong_count(&gas), owners - 1);
+    let old = Arc::downgrade(&gas);
+    drop(gas);
+    buf.upload_all(&s, &numbered(&replacement, 0, 4))
+        .expect("full replacement");
+    assert!(old.upgrade().is_some());
+    assert!(ias_into(&mut rig, &buf, persistent(), &mut target));
+    s.synchronize().expect("sync");
+    assert!(old.upgrade().is_none());
+    drop(buf);
+    assert_eq!(rig.trace(target.as_ref().expect("IAS").handle()), mask(1.0));
+}
+
+#[test]
+#[ignore = "GPU"]
 fn instances_into_replaces_a_shared_target_at_its_size() {
     let mut rig = rig(Cfg::default());
     let gas = default_gas(&mut rig, 0.0, BuildOptions::default());

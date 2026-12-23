@@ -4,6 +4,7 @@
 
 ## 1. Current State & Resume Pointer
 
+- **OptiX IAS (2026-12-23)**. [Instance buffers](crates/optix/src/accel.rs) now share child ownership across pose updates and bound spare capacity on growth. Check `instance_growth_bounds_spare_capacity` and run the ignored GPU test `instances_into_shares_pose_only_refs_and_isolates_replacements` for partial and full replacements.
 - **Current work** follows `008783a`. See the [unreleased changes](CHANGELOG.md#unreleased) for `SgemmArena`, GEMM validation, handle and workspace lifetime, runtime selection and capture cleanup. The CI and hardware results below describe the earlier `6c2c8e3` baseline.
 - **Open-source invariant**: **zero private git dependencies**. `deny.toml` allows only crates.io + `https://github.com/NVIDIA/cuda-rust.git` (`cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`). Pure-CSG worlds, `csg-render-optix`, `csg-studio`, and `csg-flight-nav` live in companion repo `csg-rs`.
 - **CI/CD & Docs**: GitHub Actions `CI` **5/5 GREEN** (`check` Ubuntu + Windows, `cargo deny`, `device build`, `workspace` Windows) and `Deploy Docs to GitHub Pages` GREEN (`docs/` Starlight 20 pages + 6 SVG/WebP visuals in `docs/slides/`).

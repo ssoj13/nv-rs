@@ -33,6 +33,10 @@ wgpu adapter + device -> backend support + UUID/LUID checks
 
 OptiX objects retain dependencies through owned handles and `Arc` references. Preserve these relationships on error paths and destruction. Buffer validity includes allocation size, element layout, alignment, context identity, and completion of asynchronous use.
 
+In [OptiX](optix/src/accel.rs), keep the `Arc<Vec<Child>>` shared between `InstanceBuffer` and each published IAS. A partial upload uses copy-on-write only if a child owner or cluster index changes. A full upload replaces a shared table without cloning its contents. Keep upload fences independent of owner identity.
+
+When capacity runs out, `grown_capacity` adds the larger of one eighth of current capacity and one batch, capped at the current capacity, then honors any larger request. Use 65,536 records per batch for device instances (64 minimum capacity) and 4 MiB for IAS output. Replacing a shared IAS that already fits reserves only the required bytes.
+
 ## Review checklist
 
 - A finding from review or audit is a claim until re-read against the source and the native header, and, where reading cannot decide it, measured on hardware. In the 2026-11-23 audit a substantial number of re-verified findings were refuted or much narrower than reported; they are summarized in [`PLAN.md`](../PLAN.md) section 5 (full original ledgers preserved in git history at `f516347`).

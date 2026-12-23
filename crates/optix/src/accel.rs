@@ -920,6 +920,23 @@ enum UploadFence {
     Stream,
 }
 
+// Reserve at least one small batch, then grow large allocations by one eighth.
+// The required size always wins, including a first upload and large jumps.
+fn grown_capacity(current: usize, required: usize, batch: usize) -> usize {
+    let extra = (current / 8).max(batch).min(current);
+    required.max(current.saturating_add(extra))
+}
+
+// An unchanged owner needs no copy-on-write even when its transform or mask changes.
+fn same_child(a: &Child, b: &Child) -> bool {
+    match (a, b) {
+        (Child::Accel(x), Child::Accel(y)) => Arc::ptr_eq(x, y),
+        (Child::Transform(x), Child::Transform(y)) => Arc::ptr_eq(x, y),
+        (Child::Cluster(x, i), Child::Cluster(y, j)) => i == j && Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 /// Persistent, grow-only device `OptixInstance` array paired with a reusable pinned host staging
 /// buffer (initially [`INSTANCE_STAGING_BYTES`], grown on demand) for zero-churn per-frame IAS
 /// builds and partial dynamic updates.
@@ -939,7 +956,7 @@ pub struct InstanceBuffer {
     cap_instances: usize,
     len_instances: usize,
     raw_scratch: Vec<sys::OptixInstance>,
-    children: Vec<Child>,
+    children: Arc<Vec<Child>>,
     pinned: Option<PinnedHostStaging>,
     fence: UploadFence,
     // Why `pinned` is `None` or could not grow; growth is not retried after a failure.
@@ -964,7 +981,7 @@ impl InstanceBuffer {
             cap_instances: 0,
             len_instances: 0,
             raw_scratch: Vec::new(),
-            children: Vec::new(),
+            children: Arc::default(),
             pinned,
             fence: UploadFence::Idle,
             staging_error,
@@ -1046,10 +1063,7 @@ impl InstanceBuffer {
         self.wait_upload()?;
 
         if instances.len() > self.cap_instances {
-            let new_cap = instances
-                .len()
-                .max(self.cap_instances.saturating_mul(2))
-                .max(64);
+            let new_cap = grown_capacity(self.cap_instances, instances.len(), 65_536).max(64);
             let new_bytes = new_cap
                 .checked_mul(size_of::<sys::OptixInstance>())
                 .ok_or(Error::Invalid("instance buffer byte size overflow"))?;
@@ -1059,7 +1073,7 @@ impl InstanceBuffer {
             self.device = None;
             self.cap_instances = 0;
             self.len_instances = 0;
-            self.children.clear();
+            self.children = Arc::default();
             // SAFETY: overwritten by the H2D copy below before OptiX reads it.
             let buf = unsafe { alloc(stream, new_bytes, sys::OPTIX_INSTANCE_BYTE_ALIGNMENT) }?;
             self.device = Some(buf);
@@ -1069,11 +1083,16 @@ impl InstanceBuffer {
         self.len_instances = 0;
         self.raw_scratch.clear();
         self.raw_scratch.reserve(instances.len());
-        self.children.clear();
-        self.children.reserve(instances.len());
+        // Keep the old IAS snapshot alive without copying it just to overwrite it.
+        if Arc::get_mut(&mut self.children).is_none() {
+            self.children = Arc::default();
+        }
+        let children = Arc::make_mut(&mut self.children);
+        children.clear();
+        children.reserve(instances.len());
         for inst in instances {
             self.raw_scratch.push(inst.raw());
-            self.children.push(inst.child.clone());
+            children.push(inst.child.clone());
         }
         self.copy_raw_range_to_device(0)?;
         self.len_instances = instances.len();
@@ -1115,8 +1134,8 @@ impl InstanceBuffer {
         self.raw_scratch.reserve(instances.len());
         for (i, inst) in instances.iter().enumerate() {
             self.raw_scratch.push(inst.raw());
-            if let Some(slot) = self.children.get_mut(offset + i) {
-                *slot = inst.child.clone();
+            if !same_child(&self.children[offset + i], &inst.child) {
+                Arc::make_mut(&mut self.children)[offset + i] = inst.child.clone();
             }
         }
 
@@ -1242,7 +1261,9 @@ enum Item {
 /// What a structure keeps alive: instanced structures and micromap arrays it reads.
 #[derive(Clone, Default)]
 struct Refs {
-    children: Vec<Child>,
+    // The buffer and each published IAS share one immutable owner table. GPU-only
+    // pose updates retain the table in O(1), even when a city has millions of slots.
+    children: Arc<Vec<Child>>,
     micromaps: Vec<Arc<OpacityMicromapArray>>,
 }
 
@@ -1691,7 +1712,7 @@ fn instance_input(
         shape: vec![item],
         _device: vec![device],
         refs: Refs {
-            children,
+            children: Arc::new(children),
             micromaps: Vec::new(),
         },
         ..Default::default()
@@ -1975,6 +1996,7 @@ impl Accel {
     ///   with [`BuildOptions::allow_update`] and the same build flags and motion as `opts`, and
     ///   `d_instances.len()` matches the built instance count, executes
     ///   `OPTIX_BUILD_OPERATION_UPDATE` in place and returns `Ok(true)`.
+    ///   Pose-only updates share the buffer’s child references in constant time.
     /// - Otherwise executes `OPTIX_BUILD_OPERATION_BUILD` with `opts` and returns `Ok(false)`.
     ///   When `target` was built on `ctx`, is uniquely owned (`Arc::strong_count == 1`) and its
     ///   device buffer already has capacity `>= sizes.outputSizeInBytes`, the build reuses
@@ -2074,8 +2096,7 @@ impl Accel {
                 .refs
                 .lock()
                 .map_err(|_| Error::Invalid("reference list poisoned by a panic"))?;
-            refs.children.clear();
-            refs.children.extend_from_slice(&d_instances.children);
+            refs.children.clone_from(&d_instances.children);
             return Ok(true);
         }
 
@@ -2096,10 +2117,10 @@ impl Accel {
             && target.as_mut().is_some_and(|arc| {
                 Arc::get_mut(arc).is_some() && arc.buffer.len() >= sizes.outputSizeInBytes
             });
-        // Grow geometrically (2x) only when the old buffer was too small: one that was big enough
-        // but shared must not double on every call.
+        // Bound spare space on large builds. Replacing a shared target that
+        // already fits never reserves extra space.
         let alloc_bytes = if reused_cap < sizes.outputSizeInBytes {
-            sizes.outputSizeInBytes.max(reused_cap.saturating_mul(2))
+            grown_capacity(reused_cap, sizes.outputSizeInBytes, 4 << 20)
         } else {
             sizes.outputSizeInBytes
         };
@@ -2145,8 +2166,7 @@ impl Accel {
                 .refs
                 .lock()
                 .map_err(|_| Error::Invalid("reference list poisoned by a panic"))?;
-            refs.children.clear();
-            refs.children.extend_from_slice(&d_instances.children);
+            refs.children.clone_from(&d_instances.children);
             refs.micromaps.clear();
             return Ok(false);
         }
@@ -2682,7 +2702,7 @@ impl Accel {
                 inputs.push(input);
                 handles = Some(device);
                 Refs {
-                    children: children.to_vec(),
+                    children: Arc::new(children.to_vec()),
                     micromaps: Vec::new(),
                 }
             }
@@ -2733,7 +2753,7 @@ impl Accel {
                     inputs.push(input);
                 }
                 Refs {
-                    children: Vec::new(),
+                    children: Arc::default(),
                     micromaps,
                 }
             }
@@ -2899,6 +2919,16 @@ impl Accel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_growth_bounds_spare_capacity() {
+        assert_eq!(grown_capacity(0, 200, 64), 200);
+        assert_eq!(grown_capacity(32, 33, 64), 64);
+        assert_eq!(grown_capacity(128, 129, 64), 192);
+        assert_eq!(grown_capacity(1024, 1025, 64), 1152);
+        assert_eq!(grown_capacity(1024, 4096, 64), 4096);
+        assert_eq!(grown_capacity(usize::MAX - 1, usize::MAX, 64), usize::MAX);
+    }
 
     #[test]
     fn instance_sizing_checks_the_record_span_before_querying_optix() {

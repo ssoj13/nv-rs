@@ -258,7 +258,9 @@ extern "C" __global__ void pack_optix_instances(
 
     inst.instanceId = geom_idx;
     inst.sbtOffset = g.sbt_offset;
-    inst.visibilityMask = 0xFFu;
+    // Isolate up to 8 environments inside one shared IAS using hardware visibility bits.
+    // Invalid poses keep visibilityMask = 0 so their geoms are skipped by every ray.
+    inst.visibilityMask = 1u << (env_id & 7u);
     inst.flags = OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT_BIT;
     inst.traversableHandle = g.gas_handle;
     inst.pad[0] = 0u;

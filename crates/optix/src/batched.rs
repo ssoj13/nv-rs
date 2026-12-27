@@ -49,11 +49,14 @@ use crate::{
     StackSizes, sys,
 };
 
-/// Embedded CUDA PTX source for `pack_optix_instances` (`.version 8.3`, `.target sm_75`).
+/// Embedded CUDA PTX source for `pack_optix_instances` (`.version <= 9.3`, `.target sm_75`).
 pub const PACK_INSTANCES_PTX: &str = include_str!("device/pack_instances.ptx");
 
+/// Maximum environments packed into one visibility-masked IAS slot (`1u << (env_id & 7)`).
+pub const ENVS_PER_IAS: u32 = 8;
+
 /// Embedded `OptiX` 9.1 PTX bytes for batched camera and `LiDAR` raygen/hit/intersection programs
-/// (`.version 8.3`, `.target sm_75`).
+/// (`.version <= 9.3`, `.target sm_75`).
 pub const SENSOR_PROGRAMS_PTX: &[u8] = include_bytes!("device/optix_programs.ptx");
 
 /// Embedded `OptiX` 9.1 PTX text for ISA inspection tests.
@@ -1094,13 +1097,19 @@ impl IasArena {
             ));
         }
 
-        let sizes = Accel::instance_sizes(ctx, &d_instances, n_geoms, opts)?;
+        let n_groups = n_envs.div_ceil(ENVS_PER_IAS);
+        let max_group_envs = n_envs.min(ENVS_PER_IAS);
+        let max_group_insts = max_group_envs
+            .checked_mul(n_geoms)
+            .ok_or(Error::Invalid("ENVS_PER_IAS * n_geoms overflows u32"))?;
+
+        let sizes = Accel::instance_sizes(ctx, &d_instances, max_group_insts, opts)?;
         let accel_align = sys::OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT as usize;
         let slot_bytes = align_up_usize(sizes.output.max(1), accel_align)
-            .ok_or(Error::Invalid("per-env IAS slot_bytes overflow"))?;
-        let arena_bytes = (n_envs as usize)
+            .ok_or(Error::Invalid("per-group IAS slot_bytes overflow"))?;
+        let arena_bytes = (n_groups as usize)
             .checked_mul(slot_bytes)
-            .ok_or(Error::Invalid("per-env IAS arena_bytes overflow"))?;
+            .ok_or(Error::Invalid("per-group IAS arena_bytes overflow"))?;
 
         let d_ias_arena = DeviceBuffer::<u8>::zeroed(stream, arena_bytes)?;
         if !d_ias_arena
@@ -1118,7 +1127,7 @@ impl IasArena {
             .reserve_aligned(stream, peak_temp, accel_align, opts.budget)
             .map_err(map_scratch_err)?;
 
-        let d_ias_handles = DeviceBuffer::<u64>::zeroed(stream, n_envs as usize)?;
+        let d_ias_handles = DeviceBuffer::<u64>::zeroed(stream, n_groups as usize)?;
         let uploads = UploadQueue::new(stream, &[d_ias_handles.num_bytes()])?;
 
         Ok(Self {
@@ -1140,7 +1149,7 @@ impl IasArena {
             d_ias_arena,
             d_ias_handles,
             ias_temp,
-            handles: vec![0; n_envs as usize],
+            handles: vec![0; n_groups as usize],
             instances_packed: false,
             ready: false,
             build_count: 0,
@@ -1249,6 +1258,7 @@ impl IasArena {
         let arena_base = self.d_ias_arena.cu_deviceptr();
         let arena_total = self.d_ias_arena.len();
         let slot_bytes = self.slot_bytes;
+        let n_envs = self.n_envs as usize;
         let n_geoms = self.n_geoms;
         let ctx = &self.ctx;
         let handles = &mut self.handles;
@@ -1264,24 +1274,38 @@ impl IasArena {
             leases,
             |s| retain_until_complete(Arc::clone(children), s),
             || {
-            for (env_id, previous) in handles.iter_mut().enumerate() {
-                let inst_off = env_id
+            for (group_idx, previous) in handles.iter_mut().enumerate() {
+                let env_start = group_idx
+                    .checked_mul(ENVS_PER_IAS as usize)
+                    .ok_or(Error::Invalid("group env_start overflow"))?;
+                let group_envs = n_envs
+                    .checked_sub(env_start)
+                    .ok_or(Error::Invalid("group env_start exceeds n_envs"))?
+                    .min(ENVS_PER_IAS as usize);
+                let group_insts = u32::try_from(group_envs)
+                    .ok()
+                    .and_then(|e| e.checked_mul(n_geoms))
+                    .ok_or(Error::Invalid("group instance count overflows u32"))?;
+                let group_inst_bytes = group_envs
                     .checked_mul(inst_env_bytes)
-                    .ok_or(Error::Invalid("env instance offset overflow"))?;
+                    .ok_or(Error::Invalid("group instance byte size overflow"))?;
+                let inst_off = env_start
+                    .checked_mul(inst_env_bytes)
+                    .ok_or(Error::Invalid("group instance offset overflow"))?;
                 if inst_off
-                    .checked_add(inst_env_bytes)
+                    .checked_add(group_inst_bytes)
                     .is_none_or(|end| end > inst_total)
                 {
-                    return Err(Error::Invalid("env instance slice exceeds d_instances"));
+                    return Err(Error::Invalid("group instance slice exceeds d_instances"));
                 }
-                let out_off = env_id
+                let out_off = group_idx
                     .checked_mul(slot_bytes)
-                    .ok_or(Error::Invalid("env IAS slot offset overflow"))?;
+                    .ok_or(Error::Invalid("group IAS slot offset overflow"))?;
                 if out_off
                     .checked_add(slot_bytes)
                     .is_none_or(|end| end > arena_total)
                 {
-                    return Err(Error::Invalid("env IAS slot exceeds d_ias_arena"));
+                    return Err(Error::Invalid("group IAS slot exceeds d_ias_arena"));
                 }
 
                 let env_inst_ptr = inst_base + inst_off as u64;
@@ -1291,21 +1315,22 @@ impl IasArena {
                         .is_multiple_of(u64::from(sys::OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT))
                 {
                     return Err(Error::Invalid(
-                        "env instance or IAS slot pointer violated alignment",
+                        "group instance or IAS slot pointer violated alignment",
                     ));
                 }
 
                 let inputs = [instance_array_input(
                     sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
                     env_inst_ptr,
-                    n_geoms,
+                    group_insts,
                 )];
                 let prev_handle = if do_update { *previous } else { 0 };
-                // SAFETY: `env_inst_ptr` addresses `n_geoms` 16-byte-aligned `OptixInstance`
+                // SAFETY: `env_inst_ptr` addresses `group_insts` 16-byte-aligned `OptixInstance`
                 // records populated on `stream` from validated child GAS handles kept alive in
-                // `self._children`; `temp_ptr` and `env_out_ptr` are 128-byte-aligned ranges
-                // meeting `optixAccelComputeMemoryUsage` sizes, and both device buffers hold
-                // active completion leases on `stream`.
+                // `self._children`, isolated per environment via `visibilityMask = 1 << (env_id & 7)`;
+                // `temp_ptr` and `env_out_ptr` are 128-byte-aligned ranges meeting
+                // `optixAccelComputeMemoryUsage` sizes, and both device buffers hold active
+                // completion leases on `stream`.
                 let handle = unsafe {
                     accel_build(
                         ctx,
@@ -1399,7 +1424,13 @@ impl IasArena {
         self.update_count
     }
 
-    /// Device table of `n_envs` `OptixTraversableHandle`s.
+    /// Number of visibility-masked IAS slots (`ceil(n_envs / ENVS_PER_IAS)`).
+    #[inline]
+    pub const fn n_groups(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Device table of `ceil(n_envs / ENVS_PER_IAS)` `OptixTraversableHandle`s.
     #[inline]
     pub fn handles_buffer(&self) -> &DeviceBuffer<u64> {
         &self.d_ias_handles
@@ -2255,7 +2286,7 @@ mod tests {
     use cuda_core::Context as CudaContext;
 
     #[test]
-    fn embedded_ptx_isa_stays_at_or_below_8_3_and_plane_validator_catches_overlap() {
+    fn embedded_ptx_isa_stays_at_or_below_9_3_and_plane_validator_catches_overlap() {
         for (name, ptx) in [
             ("optix_programs.ptx", SENSOR_PROGRAMS_PTX_STR),
             ("pack_instances.ptx", PACK_INSTANCES_PTX),
@@ -2272,7 +2303,7 @@ mod tests {
                 .unwrap();
             let major: u32 = maj.parse().unwrap();
             let minor: u32 = min.parse().unwrap();
-            assert!((major, minor) <= (8, 3), "{name} version {major}.{minor} > 8.3");
+            assert!((major, minor) <= (9, 3), "{name} version {major}.{minor} > 9.3");
         }
 
         // Valid non-overlapping 16-B aligned planes.
@@ -2989,7 +3020,7 @@ $L_spin:
         assert!((tx - 1.25).abs() < 1e-6);
         assert!((ty - (-0.5)).abs() < 1e-6);
         assert!((tz - (-2.0)).abs() < 1e-6);
-        assert_eq!(vis_mask, 0xFF);
+        assert_eq!(vis_mask, 1); // 1u << (env_id & 7) for env_id = 0
         assert_eq!(handle, expected_handle);
         assert_eq!(d_status.to_host_vec(&stream).unwrap(), [0]);
     }

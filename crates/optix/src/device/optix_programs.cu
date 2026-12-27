@@ -636,7 +636,7 @@ static __forceinline__ __device__ float3 shade_fast_pbr(
             1e-4f,
             1.0e5f,
             0.0f,
-            static_cast<OptixVisibilityMask>(0xFFu),
+            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
             OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT
                 | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT
                 | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
@@ -925,7 +925,7 @@ extern "C" __global__ void __raygen__camera() {
     }
 
     const OptixTraversableHandle handle =
-        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id];
+        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id >> 3u];
     if (handle == 0ull) {
         write_camera_miss(out_idx, far_plane, ray_dir_w);
         return;
@@ -952,7 +952,7 @@ extern "C" __global__ void __raygen__camera() {
             t_min,
             t_max,
             0.0f,
-            static_cast<OptixVisibilityMask>(0xFFu),
+            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
             OPTIX_RAY_FLAG_DISABLE_ANYHIT,
             0u,
             1u,
@@ -986,7 +986,7 @@ extern "C" __global__ void __raygen__camera() {
             t_min,
             t_max,
             0.0f,
-            static_cast<OptixVisibilityMask>(0xFFu),
+            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
             OPTIX_RAY_FLAG_DISABLE_ANYHIT,
             0u,
             1u,
@@ -1159,7 +1159,7 @@ extern "C" __global__ void __raygen__lidar() {
     }
 
     const OptixTraversableHandle handle =
-        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id];
+        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id >> 3u];
     if (handle == 0ull) {
         if (ranges_out != nullptr) ranges_out[out_idx] = max_range;
         if (inst_out != nullptr) inst_out[out_idx] = 0u;
@@ -1182,7 +1182,7 @@ extern "C" __global__ void __raygen__lidar() {
         t_min,
         t_max,
         0.0f,
-        static_cast<OptixVisibilityMask>(0xFFu),
+        static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
         OPTIX_RAY_FLAG_DISABLE_ANYHIT,
         0u,
         1u,

@@ -6,7 +6,7 @@
 // Based on NVVM 7.0.1
 //
 
-.version 8.3
+.version 9.3
 .target sm_75
 .address_size 64
 
@@ -28,7 +28,7 @@
 {
 	.reg .pred 	%p<19>;
 	.reg .f32 	%f<135>;
-	.reg .b32 	%r<26>;
+	.reg .b32 	%r<29>;
 	.reg .b64 	%rd<64>;
 
 
@@ -169,7 +169,7 @@ $L__BB0_16:
 	cvta.to.global.u64 	%rd52, %rd29;
 	shl.b64 	%rd53, %rd10, 2;
 	add.s64 	%rd54, %rd52, %rd53;
-	atom.global.or.b32 	%r23, [%rd54], 1;
+	atom.global.or.b32 	%r26, [%rd54], 1;
 
 $L__BB0_18:
 	cvta.to.global.u64 	%rd55, %rd25;
@@ -179,16 +179,17 @@ $L__BB0_18:
 	st.global.v4.f32 	[%rd57], {%f134, %f134, %f134, %f134};
 	st.global.v4.f32 	[%rd57+16], {%f134, %f134, %f134, %f134};
 	st.global.v4.f32 	[%rd57+32], {%f134, %f134, %f134, %f134};
-	mov.u32 	%r24, 4;
-	mov.u32 	%r25, 0;
-	st.global.v4.u32 	[%rd57+48], {%r1, %r18, %r25, %r24};
+	mov.u32 	%r27, 4;
+	mov.u32 	%r28, 0;
+	st.global.v4.u32 	[%rd57+48], {%r1, %r18, %r28, %r27};
 	st.global.u64 	[%rd57+64], %rd9;
-	st.global.v2.u32 	[%rd57+72], {%r25, %r25};
+	st.global.v2.u32 	[%rd57+72], {%r28, %r28};
 
 $L__BB0_19:
 	ret;
 
 $L__BB0_15:
+	mov.u32 	%r20, 1;
 	rcp.rn.f32 	%f37, %f16;
 	mov.f32 	%f38, 0f3F800000;
 	mul.f32 	%f39, %f12, %f37;
@@ -274,6 +275,8 @@ $L__BB0_15:
 	add.f32 	%f119, %f106, %f107;
 	fma.rn.f32 	%f120, %f99, %f99, %f102;
 	add.f32 	%f121, %f120, %f120;
+	cvt.u32.u64 	%r21, %rd58;
+	and.b32  	%r22, %r21, 7;
 	cvta.to.global.u64 	%rd49, %rd25;
 	mul.lo.s64 	%rd50, %rd2, 80;
 	add.s64 	%rd51, %rd49, %rd50;
@@ -292,12 +295,12 @@ $L__BB0_15:
 	sub.f32 	%f132, %f38, %f121;
 	add.f32 	%f133, %f13, %f69;
 	st.global.v4.f32 	[%rd51+32], {%f131, %f130, %f132, %f133};
-	mov.u32 	%r20, 4;
-	mov.u32 	%r21, 255;
-	st.global.v4.u32 	[%rd51+48], {%r1, %r18, %r21, %r20};
+	shl.b32 	%r23, %r20, %r22;
+	mov.u32 	%r24, 4;
+	st.global.v4.u32 	[%rd51+48], {%r1, %r18, %r23, %r24};
 	st.global.u64 	[%rd51+64], %rd9;
-	mov.u32 	%r22, 0;
-	st.global.v2.u32 	[%rd51+72], {%r22, %r22};
+	mov.u32 	%r25, 0;
+	st.global.v2.u32 	[%rd51+72], {%r25, %r25};
 	bra.uni 	$L__BB0_19;
 
 }

@@ -42,18 +42,22 @@ use cuda_core::{
 use cuda_core_ext::transfer::UploadSlot;
 use cuda_core_ext::{Access, Scratch as CudaScratch, same_context, same_stream};
 
-use crate::accel::{BuildCall, accel_build, instance_array_input, same_ctx};
+use crate::accel::{BuildCall, Emit, accel_build, instance_array_input, same_ctx};
 use crate::{
-    Accel, BuildOptions, DeviceContext, Error, HitGroup, LinkOptions, Module as OptixModule,
+    Aabb, Accel, BuildOptions, DeviceContext, Error, HitGroup, LinkOptions, Module as OptixModule,
     ModuleOptions, Pipeline, PipelineOptions, ProgramGroup, Result, SbtRecord, ShaderBindingTable,
     StackSizes, sys,
 };
 
-/// Embedded CUDA PTX source for `pack_optix_instances` (`.version <= 9.3`, `.target sm_75`).
+/// Embedded CUDA PTX source for `pack_optix_instances` and `accum_env_cell_bounds`
+/// (`.version <= 9.3`, `.target sm_75`).
 pub const PACK_INSTANCES_PTX: &str = include_str!("device/pack_instances.ptx");
 
-/// Maximum environments packed into one visibility-masked IAS slot (`1u << (env_id & 7)`).
-pub const ENVS_PER_IAS: u32 = 8;
+/// Maximum CUDA `gridDim.y` supported across compute capabilities for 2D instance packing.
+const MAX_CUDA_GRID_Y: u32 = 65_535;
+
+/// Hardware OptiX 9 maximum launch element count (`width * height * depth <= 2^30`).
+const MAX_OPTIX_LAUNCH_ELEMENTS: u64 = 1 << 30;
 
 /// Embedded `OptiX` 9.1 PTX bytes for batched camera and `LiDAR` raygen/hit/intersection programs
 /// (`.version <= 9.3`, `.target sm_75`).
@@ -217,10 +221,20 @@ struct RawOptixLaunchParams {
     episode_id_hi: u32,
     pad_r2_1: u32,
     out_env_status_ptr: u64,
-    pad_r3_0: u64,
+    env_cell_params_ptr: u64,
+    plane_indices_ptr: u64,
+    n_planes: u32,
+    n_tlas_geoms: u32,
+    envs_per_tlas: u32,
+    layers_per_cell: u32,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    pad_r4_0: u32,
+    pad_r4_1: u64,
 }
 
-// SAFETY: `RawOptixLaunchParams` is `#[repr(C, align(16))]` with 368 bytes of explicit numeric and
+// SAFETY: `RawOptixLaunchParams` is `#[repr(C, align(16))]` with 416 bytes of explicit numeric and
 // explicit padding fields and zero implicit padding.
 unsafe impl Zeroable for RawOptixLaunchParams {}
 // SAFETY: every bit pattern is valid and padding-free.
@@ -251,7 +265,7 @@ const _: () = {
     assert!(offset_of!(RawHitGroupSbtData, semantic_id) == 12);
     assert!(offset_of!(RawHitGroupSbtData, prim_params) == 16);
 
-    assert!(size_of::<RawOptixLaunchParams>() == 368);
+    assert!(size_of::<RawOptixLaunchParams>() == 416);
     assert!(align_of::<RawOptixLaunchParams>() == 16);
     assert!(offset_of!(RawOptixLaunchParams, env_ias_handles_ptr) == 0);
     assert!(offset_of!(RawOptixLaunchParams, geoms_ptr) == 8);
@@ -275,6 +289,15 @@ const _: () = {
     assert!(offset_of!(RawOptixLaunchParams, render_flags) == 340);
     assert!(offset_of!(RawOptixLaunchParams, episode_id_hi) == 344);
     assert!(offset_of!(RawOptixLaunchParams, out_env_status_ptr) == 352);
+    assert!(offset_of!(RawOptixLaunchParams, env_cell_params_ptr) == 360);
+    assert!(offset_of!(RawOptixLaunchParams, plane_indices_ptr) == 368);
+    assert!(offset_of!(RawOptixLaunchParams, n_planes) == 376);
+    assert!(offset_of!(RawOptixLaunchParams, n_tlas_geoms) == 380);
+    assert!(offset_of!(RawOptixLaunchParams, envs_per_tlas) == 384);
+    assert!(offset_of!(RawOptixLaunchParams, layers_per_cell) == 388);
+    assert!(offset_of!(RawOptixLaunchParams, grid_x) == 392);
+    assert!(offset_of!(RawOptixLaunchParams, grid_y) == 396);
+    assert!(offset_of!(RawOptixLaunchParams, grid_z) == 400);
 
     assert!(size_of::<sys::OptixInstance>() == OPTIX_INSTANCE_BYTES);
     assert!(offset_of!(sys::OptixInstance, transform) == 0);
@@ -285,6 +308,52 @@ const _: () = {
     assert!(offset_of!(sys::OptixInstance, traversableHandle) == 64);
     assert!(offset_of!(sys::OptixInstance, pad) == 72);
 };
+
+/// Computes a near-cubic 3D spatial grid `(gx, gy, gz)` with `gx * gy * gz >= n_cells`.
+fn compute_cell_grid_3d(n_cells: u32) -> (u32, u32, u32) {
+    let n = n_cells.max(1);
+    if n == 1 {
+        return (1, 1, 1);
+    }
+    let mut gx = f64::from(n).cbrt().ceil().max(1.0) as u32;
+    while u64::from(gx) * u64::from(gx) * u64::from(gx) < u64::from(n) {
+        gx += 1;
+    }
+    while gx > 1 && u64::from(gx - 1) * u64::from(gx - 1) * u64::from(gx - 1) >= u64::from(n) {
+        gx -= 1;
+    }
+    let rem_yz = n.div_ceil(gx);
+    let mut gy = f64::from(rem_yz).sqrt().ceil().max(1.0) as u32;
+    while u64::from(gy) * u64::from(gy) < u64::from(rem_yz) {
+        gy += 1;
+    }
+    let gz = n.div_ceil(gx * gy);
+    debug_assert!(u64::from(gx) * u64::from(gy) * u64::from(gz) >= u64::from(n));
+    (gx, gy, gz)
+}
+
+/// Computes the conservative object-space bounding-sphere radius of `aabb` around `(0, 0, 0)`.
+fn aabb_bounding_radius(aabb: Aabb) -> Result<f32> {
+    let coords = [
+        aabb.min[0],
+        aabb.min[1],
+        aabb.min[2],
+        aabb.max[0],
+        aabb.max[1],
+        aabb.max[2],
+    ];
+    if !coords.iter().all(|v| v.is_finite()) {
+        return Err(Error::Invalid("finite GAS reported non-finite AABB bounds"));
+    }
+    let mx = aabb.min[0].abs().max(aabb.max[0].abs());
+    let my = aabb.min[1].abs().max(aabb.max[1].abs());
+    let mz = aabb.min[2].abs().max(aabb.max[2].abs());
+    let r2 = mx * mx + my * my + mz * mz;
+    if !r2.is_finite() {
+        return Err(Error::Invalid("finite GAS bounding radius overflowed f32"));
+    }
+    Ok(r2.sqrt())
+}
 
 const fn align_up_usize(value: usize, align: usize) -> Option<usize> {
     if align <= 1 {
@@ -459,9 +528,14 @@ pub struct PackedGeomTable {
     stream: Arc<Stream>,
     n_bodies: u32,
     n_geoms: u32,
+    n_tlas_geoms: u32,
+    n_planes: u32,
     canonical_sbt_offsets: bool,
     max_sbt_offset: u32,
     d_geoms: DeviceBuffer<u8>,
+    d_tlas_geom_indices: Option<DeviceBuffer<u32>>,
+    d_tlas_geom_radii: Option<DeviceBuffer<f32>>,
+    d_plane_indices: Option<DeviceBuffer<u32>>,
     sbt_entries: Vec<(u32, RawHitGroupSbtData)>,
     children: Arc<[Arc<Accel>]>,
 }
@@ -513,6 +587,11 @@ impl PackedGeomTable {
         let mut raw_records = Vec::with_capacity(geoms.len());
         let mut sbt_entries = Vec::with_capacity(geoms.len());
         let mut children: Vec<Arc<Accel>> = Vec::new();
+        let mut gas_radii: Vec<f32> = Vec::new();
+        let mut tlas_geom_indices: Vec<u32> = Vec::new();
+        let mut tlas_geom_radii: Vec<f32> = Vec::new();
+        let mut plane_indices: Vec<u32> = Vec::new();
+        let mut d_aabb = DeviceBuffer::<Aabb>::zeroed(stream, 1)?;
         let mut max_sbt_offset = 0u32;
 
         for (idx, g) in geoms.iter().enumerate() {
@@ -543,8 +622,38 @@ impl PackedGeomTable {
                 g.gas.validate_sensor_pipeline_gas(g.geom_kind)?;
             }
 
-            if !children.iter().any(|c| Arc::ptr_eq(c, g.gas)) {
+            let child_slot = if let Some(pos) = children.iter().position(|c| Arc::ptr_eq(c, g.gas)) {
+                pos
+            } else {
+                let pos = children.len();
                 children.push(Arc::clone(g.gas));
+                let radius = if g.geom_kind == GEOM_KIND_PLANE {
+                    0.0
+                } else {
+                    // SAFETY: `g.gas` is retained in `children` (and borrowed immutably, so it
+                    // cannot be refitted) and `d_aabb` stays alive across the synchronous
+                    // `to_host_vec(stream)` readback immediately below.
+                    unsafe { g.gas.emit(stream, Emit::Aabbs(&mut d_aabb)) }?;
+                    let box_host = d_aabb.to_host_vec(stream)?;
+                    aabb_bounding_radius(box_host[0])?
+                };
+                gas_radii.push(radius);
+                pos
+            };
+
+            if g.geom_kind == GEOM_KIND_PLANE {
+                plane_indices.push(geom_idx);
+            } else {
+                let local_r = (g.local_pos[0] * g.local_pos[0]
+                    + g.local_pos[1] * g.local_pos[1]
+                    + g.local_pos[2] * g.local_pos[2])
+                    .sqrt();
+                let body_r = local_r + gas_radii[child_slot];
+                if !body_r.is_finite() {
+                    return Err(Error::Invalid("geometry bounding radius overflowed f32"));
+                }
+                tlas_geom_indices.push(geom_idx);
+                tlas_geom_radii.push(body_r);
             }
 
             let sbt_offset = custom_sbt.map_or(geom_idx, |s| s[idx]);
@@ -590,15 +699,40 @@ impl PackedGeomTable {
             ));
         }
 
+        let n_tlas_geoms = u32::try_from(tlas_geom_indices.len())
+            .map_err(|_| Error::Invalid("too many finite geometries in PackedGeomTable"))?;
+        let n_planes = u32::try_from(plane_indices.len())
+            .map_err(|_| Error::Invalid("too many plane geometries in PackedGeomTable"))?;
+        let d_tlas_geom_indices = if tlas_geom_indices.is_empty() {
+            None
+        } else {
+            Some(DeviceBuffer::from_host(stream, &tlas_geom_indices)?)
+        };
+        let d_tlas_geom_radii = if tlas_geom_radii.is_empty() {
+            None
+        } else {
+            Some(DeviceBuffer::from_host(stream, &tlas_geom_radii)?)
+        };
+        let d_plane_indices = if plane_indices.is_empty() {
+            None
+        } else {
+            Some(DeviceBuffer::from_host(stream, &plane_indices)?)
+        };
+
         Ok(Self {
             id: NEXT_GEOM_TABLE_ID.fetch_add(1, Ordering::Relaxed),
             ctx: Arc::clone(ctx),
             stream: Arc::clone(stream),
             n_bodies,
             n_geoms,
+            n_tlas_geoms,
+            n_planes,
             canonical_sbt_offsets: custom_sbt.is_none(),
             max_sbt_offset,
             d_geoms,
+            d_tlas_geom_indices,
+            d_tlas_geom_radii,
+            d_plane_indices,
             sbt_entries,
             children: children.into(),
         })
@@ -633,6 +767,18 @@ impl PackedGeomTable {
     #[inline]
     pub const fn n_geoms(&self) -> u32 {
         self.n_geoms
+    }
+
+    /// Number of finite (TLAS-instanced) geometries per environment.
+    #[inline]
+    pub const fn n_tlas_geoms(&self) -> u32 {
+        self.n_tlas_geoms
+    }
+
+    /// Number of analytical infinite plane geometries per environment.
+    #[inline]
+    pub const fn n_planes(&self) -> u32 {
+        self.n_planes
     }
 
     /// Maximum `sbt_offset` referenced by any geometry in this table.
@@ -853,22 +999,27 @@ fn check_pose_region(
     Ok(start)
 }
 
-/// Safe, contract-checked CUDA launcher for the embedded `pack_optix_instances` PTX module.
+/// Safe, contract-checked CUDA launcher for the embedded `pack_optix_instances` and
+/// `accum_env_cell_bounds` PTX kernels.
 pub struct InstancePackKernel {
     ctx: Arc<DeviceContext>,
     module: Arc<CudaModule>,
-    func: CudaFunction,
+    func_bounds: CudaFunction,
+    func_pack: CudaFunction,
 }
 
 impl InstancePackKernel {
-    /// Loads the embedded `pack_optix_instances` PTX kernel onto `ctx.cuda()`.
+    /// Loads the embedded `pack_optix_instances` and `accum_env_cell_bounds` PTX kernels onto
+    /// `ctx.cuda()`.
     pub fn new(ctx: &Arc<DeviceContext>) -> Result<Self> {
         let module = ctx.cuda().load_module_from_ptx_src(PACK_INSTANCES_PTX)?;
-        let func = module.load_function("pack_optix_instances")?;
+        let func_bounds = module.load_function("accum_env_cell_bounds")?;
+        let func_pack = module.load_function("pack_optix_instances")?;
         Ok(Self {
             ctx: Arc::clone(ctx),
             module,
-            func,
+            func_bounds,
+            func_pack,
         })
     }
 
@@ -878,15 +1029,24 @@ impl InstancePackKernel {
         &self.ctx
     }
 
-    /// Packs `poses.n_envs() * geoms.n_geoms()` 80-byte `OptixInstance` records directly into
-    /// `instances_out` on `stream` (`0 B` D2H), flagging any invalid environment pose in
-    /// `env_status`.
+    /// Packs `poses.n_envs() * geoms.n_tlas_geoms()` 80-byte `OptixInstance` records directly into
+    /// `instances_out` on `stream` (`0 B` D2H), optionally computing dynamic 3D cell bounds in
+    /// `cell_params` when `grid.0 * grid.1 * grid.2 > 1`, and flagging any invalid environment pose
+    /// in `env_status`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stream, geom table, poses, instance buffer, optional cell params, layout params, and status buffer"
+    )]
     pub fn pack_instances(
         &self,
         stream: &Stream,
         geoms: &PackedGeomTable,
         poses: BatchedPoseInput<'_>,
         instances_out: &mut DeviceBuffer<u8>,
+        cell_params: Option<&mut DeviceBuffer<u32>>,
+        envs_per_tlas: u32,
+        layers_per_cell: u32,
+        grid: (u32, u32, u32),
         env_status: &mut DeviceBuffer<u32>,
     ) -> Result<()> {
         same_ctx(stream, &self.ctx)?;
@@ -906,19 +1066,30 @@ impl InstancePackKernel {
         if poses.n_bodies() != geoms.n_bodies() {
             return Err(Error::Invalid("pose n_bodies does not match PackedGeomTable"));
         }
+        if layers_per_cell == 0 || grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+            return Err(Error::Invalid("layers_per_cell and grid dimensions must be >= 1"));
+        }
 
         let n_envs = poses.n_envs();
         let n_bodies = poses.n_bodies();
-        let n_geoms = geoms.n_geoms();
+        let n_tlas_geoms = geoms.n_tlas_geoms();
+        if n_tlas_geoms == 0 {
+            return Ok(());
+        }
+        let (Some(d_tlas_indices), Some(d_tlas_radii)) =
+            (geoms.d_tlas_geom_indices.as_ref(), geoms.d_tlas_geom_radii.as_ref())
+        else {
+            return Err(Error::Invalid("missing TLAS geom index/radius tables"));
+        };
 
-        let total_instances = u64::from(n_envs) * u64::from(n_geoms);
+        let total_instances = u64::from(n_envs) * u64::from(n_tlas_geoms);
         let required_inst_bytes = usize::try_from(total_instances)
             .ok()
             .and_then(|n| n.checked_mul(OPTIX_INSTANCE_BYTES))
             .ok_or(Error::Invalid("OptixInstance byte count overflow"))?;
         if instances_out.len() < required_inst_bytes {
             return Err(Error::Invalid(
-                "instances_out buffer is smaller than n_envs * n_geoms * 80 bytes",
+                "instances_out buffer is smaller than n_envs * n_tlas_geoms * 80 bytes",
             ));
         }
         if !instances_out
@@ -933,25 +1104,66 @@ impl InstancePackKernel {
             return Err(Error::Invalid("env_status buffer is shorter than n_envs"));
         }
 
+        let use_grid = grid.0 > 1 || grid.1 > 1 || grid.2 > 1;
+        let mut cell_params = match (use_grid, cell_params) {
+            (true, Some(cp)) => {
+                if !same_context(cp.context(), self.ctx.cuda()) {
+                    return Err(Error::Invalid(
+                        "cell_params buffer belongs to another CUDA context",
+                    ));
+                }
+                if cp.len() < 4 || !cp.cu_deviceptr().is_multiple_of(16) {
+                    return Err(Error::Invalid(
+                        "cell_params buffer must hold at least 4 u32 words and be 16-byte aligned",
+                    ));
+                }
+                Some(cp)
+            }
+            (true, None) => {
+                return Err(Error::Invalid(
+                    "multi-cell spatial grid requires cell_params device buffer",
+                ));
+            }
+            (false, _) => None,
+        };
+
         let out_id = instances_out.storage().allocation_id();
         let status_id = env_status.storage().allocation_id();
         let geoms_id = geoms.d_geoms.storage().allocation_id();
+        let idx_id = d_tlas_indices.storage().allocation_id();
+        let rad_id = d_tlas_radii.storage().allocation_id();
+        let cell_id = cell_params.as_ref().map(|c| c.storage().allocation_id());
         if out_id == status_id
             || out_id == geoms_id
             || status_id == geoms_id
+            || out_id == idx_id
+            || out_id == rad_id
+            || status_id == idx_id
+            || status_id == rad_id
+            || cell_id.is_some_and(|cid| {
+                cid == out_id
+                    || cid == status_id
+                    || cid == geoms_id
+                    || cid == idx_id
+                    || cid == rad_id
+                    || poses.aliases_allocation(cid)
+            })
             || poses.aliases_allocation(out_id)
             || poses.aliases_allocation(status_id)
         {
             return Err(Error::Invalid(
-                "output or status buffer aliases an input buffer in pack_instances",
+                "output, cell_params, or status buffer aliases another buffer in pack_instances",
             ));
         }
 
-        let grid_x = u32::try_from(total_instances.div_ceil(u64::from(PACK_BLOCK_THREADS)))
-            .map_err(|_| Error::Invalid("pack_optix_instances grid_x overflows u32"))?;
+        let grid_x = n_tlas_geoms.div_ceil(PACK_BLOCK_THREADS);
+        let grid_y = n_envs.min(MAX_CUDA_GRID_Y);
 
+        let mut cell_params_ptr = cell_params.as_ref().map_or(0u64, |c| c.cu_deviceptr());
         let mut instances_out_ptr = instances_out.cu_deviceptr();
         let mut geoms_ptr = geoms.d_geoms.cu_deviceptr();
+        let mut tlas_idx_ptr = d_tlas_indices.cu_deviceptr();
+        let mut tlas_rad_ptr = d_tlas_radii.cu_deviceptr();
         let mut pose_ptr_a = poses.ptr_a;
         let mut pose_ptr_b = poses.ptr_b;
         let mut pose_layout = poses.layout;
@@ -959,26 +1171,83 @@ impl InstancePackKernel {
         let mut pose_stride_b = poses.stride_b;
         let mut n_envs_arg = n_envs;
         let mut n_bodies_arg = n_bodies;
-        let mut n_geoms_arg = n_geoms;
+        let mut n_tlas_geoms_arg = n_tlas_geoms;
+        let mut envs_per_tlas_arg = envs_per_tlas;
+        let mut layers_per_cell_arg = layers_per_cell;
+        let mut gx_arg = grid.0;
+        let mut gy_arg = grid.1;
+        let mut gz_arg = grid.2;
         let mut env_status_ptr = env_status.cu_deviceptr();
 
+        let module = &self.module;
+        if let Some(cp) = cell_params.as_deref_mut() {
+            cp.zero_async(stream)?;
+            let leases = [
+                Some((poses.raw_a, Access::Read)),
+                poses.raw_b.map(|b| (b, Access::Read)),
+                Some((geoms.d_geoms.storage(), Access::Read)),
+                Some((d_tlas_indices.storage(), Access::Read)),
+                Some((d_tlas_radii.storage(), Access::Read)),
+                Some((cp.storage(), Access::Write)),
+            ];
+            enqueue_leased_stack_with_retention(
+                stream,
+                leases,
+                |s| retain_until_complete(Arc::clone(module), s),
+                || {
+                    let mut bounds_params: [*mut c_void; 12] = [
+                        (&raw mut cell_params_ptr).cast::<c_void>(),
+                        (&raw mut geoms_ptr).cast::<c_void>(),
+                        (&raw mut tlas_idx_ptr).cast::<c_void>(),
+                        (&raw mut tlas_rad_ptr).cast::<c_void>(),
+                        (&raw mut pose_ptr_a).cast::<c_void>(),
+                        (&raw mut pose_ptr_b).cast::<c_void>(),
+                        (&raw mut pose_layout).cast::<c_void>(),
+                        (&raw mut pose_stride_a).cast::<c_void>(),
+                        (&raw mut pose_stride_b).cast::<c_void>(),
+                        (&raw mut n_envs_arg).cast::<c_void>(),
+                        (&raw mut n_bodies_arg).cast::<c_void>(),
+                        (&raw mut n_tlas_geoms_arg).cast::<c_void>(),
+                    ];
+                    // SAFETY: `accum_env_cell_bounds` takes exact `(u64*6, u32*6)` args matching
+                    // `bounds_params`; all buffers hold active completion leases on `stream` and
+                    // `self.module` is retained until completion.
+                    unsafe {
+                        launch_kernel_on_stream(
+                            &self.func_bounds,
+                            (grid_x, grid_y, 1),
+                            (PACK_BLOCK_THREADS, 1, 1),
+                            0,
+                            stream,
+                            &mut bounds_params,
+                        )
+                    }?;
+                    Ok(())
+                },
+            )?;
+        }
+
+        let cell_raw = cell_params.as_ref().map(|c| (c.storage(), Access::Read));
         let leases = [
             Some((poses.raw_a, Access::Read)),
             poses.raw_b.map(|b| (b, Access::Read)),
             Some((geoms.d_geoms.storage(), Access::Read)),
+            Some((d_tlas_indices.storage(), Access::Read)),
+            cell_raw,
             Some((instances_out.storage(), Access::Write)),
             Some((env_status.storage(), Access::Write)),
         ];
 
-        let module = &self.module;
         enqueue_leased_stack_with_retention(
             stream,
             leases,
             |s| retain_until_complete(Arc::clone(module), s),
             || {
-                let mut kernel_params: [*mut c_void; 11] = [
+                let mut kernel_params: [*mut c_void; 18] = [
                     (&raw mut instances_out_ptr).cast::<c_void>(),
                     (&raw mut geoms_ptr).cast::<c_void>(),
+                    (&raw mut tlas_idx_ptr).cast::<c_void>(),
+                    (&raw mut cell_params_ptr).cast::<c_void>(),
                     (&raw mut pose_ptr_a).cast::<c_void>(),
                     (&raw mut pose_ptr_b).cast::<c_void>(),
                     (&raw mut pose_layout).cast::<c_void>(),
@@ -986,20 +1255,24 @@ impl InstancePackKernel {
                     (&raw mut pose_stride_b).cast::<c_void>(),
                     (&raw mut n_envs_arg).cast::<c_void>(),
                     (&raw mut n_bodies_arg).cast::<c_void>(),
-                    (&raw mut n_geoms_arg).cast::<c_void>(),
+                    (&raw mut n_tlas_geoms_arg).cast::<c_void>(),
+                    (&raw mut envs_per_tlas_arg).cast::<c_void>(),
+                    (&raw mut layers_per_cell_arg).cast::<c_void>(),
+                    (&raw mut gx_arg).cast::<c_void>(),
+                    (&raw mut gy_arg).cast::<c_void>(),
+                    (&raw mut gz_arg).cast::<c_void>(),
                     (&raw mut env_status_ptr).cast::<c_void>(),
                 ];
-                // SAFETY: `pack_optix_instances` takes exact `(u64, u64, u64, u64, u32, u32, u32,
-                // u32, u32, u32, u64)` arguments matching `kernel_params`; every buffer's context,
-                // alignment, non-aliasing, and byte capacity were verified above, every
-                // `g.body_id < n_bodies` was verified at `PackedGeomTable::upload`, all 4-5
+                // SAFETY: `pack_optix_instances` takes exact `(u64*6, u32*11, u64)` arguments
+                // matching `kernel_params`; every buffer's context, alignment, non-aliasing, and
+                // byte capacity were verified above, every `g.body_id < n_bodies` and
+                // `tlas_geom_indices[s] < n_geoms` was verified at `PackedGeomTable::upload`, all
                 // allocations hold active completion leases on `stream`, and `self.module` is
-                // retained until `stream` completes so dropping `InstancePackKernel` never unloads
-                // the PTX module in flight.
+                // retained until `stream` completes.
                 unsafe {
                     launch_kernel_on_stream(
-                        &self.func,
-                        (grid_x, 1, 1),
+                        &self.func_pack,
+                        (grid_x, grid_y, 1),
                         (PACK_BLOCK_THREADS, 1, 1),
                         0,
                         stream,
@@ -1012,8 +1285,13 @@ impl InstancePackKernel {
     }
 }
 
-/// Persistent multi-environment uncompacted IAS arena supporting zero-allocation per-step refits
-/// (`OPTIX_BUILD_OPERATION_UPDATE`) across `n_envs` 128-byte-aligned slots.
+/// Persistent multi-environment uncompacted TLAS arena supporting zero-allocation per-step refits
+/// (`OPTIX_BUILD_OPERATION_UPDATE`).
+///
+/// Queries the device's `visibility_mask_bits` and `max_instances_per_ias` at creation so up to
+/// `max_instances_per_ias / n_tlas_geoms` environments share **one single TLAS** via a 3D spatial
+/// grid combined with hardware visibility-mask layers (zero hardcoded environment limits).
+/// Scenes with only analytical infinite planes (`n_tlas_geoms == 0`) allocate no TLAS storage.
 pub struct IasArena {
     /// Drop first so in-flight handle-table uploads drain before IAS/instance allocations drop.
     uploads: UploadQueue,
@@ -1022,6 +1300,10 @@ pub struct IasArena {
     geoms_id: u64,
     n_envs: u32,
     n_geoms: u32,
+    n_tlas_geoms: u32,
+    envs_per_tlas: u32,
+    layers_per_cell: u32,
+    cell_grid: (u32, u32, u32),
     max_sbt_offset: u32,
     allow_update: bool,
     build_flags: u32,
@@ -1030,9 +1312,10 @@ pub struct IasArena {
     min_output_bytes: usize,
     temp_build_bytes: usize,
     temp_update_bytes: usize,
-    d_instances: DeviceBuffer<u8>,
-    d_ias_arena: DeviceBuffer<u8>,
-    d_ias_handles: DeviceBuffer<u64>,
+    d_instances: Option<DeviceBuffer<u8>>,
+    d_ias_arena: Option<DeviceBuffer<u8>>,
+    d_ias_handles: Option<DeviceBuffer<u64>>,
+    d_cell_params: Option<DeviceBuffer<u32>>,
     ias_temp: CudaScratch,
     handles: Vec<u64>,
     instances_packed: bool,
@@ -1043,9 +1326,9 @@ pub struct IasArena {
 }
 
 impl IasArena {
-    /// Pre-allocates the contiguous `OptixInstance` array, 128-byte-aligned per-environment IAS
-    /// slot arena, reusable 128-byte-aligned scratch workspace, and device handle table for
-    /// `(n_envs, geoms, opts)`.
+    /// Pre-allocates the contiguous `OptixInstance` array, 128-byte-aligned TLAS slot arena,
+    /// reusable 128-byte-aligned scratch workspace, optional 16-byte dynamic cell-bounds record,
+    /// and device handle table for `(n_envs, geoms, opts)`.
     ///
     /// Rejects `opts.compact` (arena slots require uncompacted fixed-stride storage).
     pub fn new(
@@ -1078,11 +1361,76 @@ impl IasArena {
             return Err(Error::Invalid("IasArena requires static instances (motion_keys: 1)"));
         }
 
+        let vis_bits = ctx.visibility_mask_bits()?;
+        if vis_bits == 0 {
+            return Err(Error::Invalid(
+                "OptiX device reported 0 visibility mask bits",
+            ));
+        }
+        let layers_per_cell = vis_bits.min(31);
         let n_geoms = geoms.n_geoms();
+        let n_tlas_geoms = geoms.n_tlas_geoms();
+
+        if n_tlas_geoms == 0 {
+            return Ok(Self {
+                uploads: UploadQueue::new(stream, &[])?,
+                ctx: Arc::clone(ctx),
+                stream: Arc::clone(stream),
+                geoms_id: geoms.id(),
+                n_envs,
+                n_geoms,
+                n_tlas_geoms: 0,
+                envs_per_tlas: n_envs,
+                layers_per_cell,
+                cell_grid: (1, 1, 1),
+                max_sbt_offset: geoms.max_sbt_offset(),
+                allow_update: opts.allow_update,
+                build_flags: opts.flags(),
+                motion: sys::OptixMotionOptions::default(),
+                slot_bytes: 0,
+                min_output_bytes: 0,
+                temp_build_bytes: 0,
+                temp_update_bytes: 0,
+                d_instances: None,
+                d_ias_arena: None,
+                d_ias_handles: None,
+                d_cell_params: None,
+                ias_temp: CudaScratch::new(stream),
+                handles: Vec::new(),
+                instances_packed: true,
+                ready: true,
+                build_count: 0,
+                update_count: 0,
+                _children: Arc::clone(&geoms.children),
+            });
+        }
+
+        let max_insts_per_ias = ctx.max_instances_per_ias()?;
+        if max_insts_per_ias == 0 {
+            return Err(Error::Invalid(
+                "OptiX device reported max_instances_per_ias == 0",
+            ));
+        }
+        let max_envs_raw = max_insts_per_ias / n_tlas_geoms;
+        if max_envs_raw == 0 {
+            return Err(Error::Invalid(
+                "single environment geometry count exceeds OptiX max_instances_per_ias",
+            ));
+        }
+        let max_envs_aligned = if max_envs_raw >= layers_per_cell {
+            (max_envs_raw / layers_per_cell) * layers_per_cell
+        } else {
+            max_envs_raw
+        };
+        let envs_per_tlas = n_envs.min(max_envs_aligned);
+        let n_groups = n_envs.div_ceil(envs_per_tlas);
+        let n_cells = envs_per_tlas.div_ceil(layers_per_cell);
+        let cell_grid = compute_cell_grid_3d(n_cells);
+
         let total_instances = usize::try_from(n_envs)
             .ok()
-            .and_then(|e| usize::try_from(n_geoms).ok().and_then(|g| e.checked_mul(g)))
-            .ok_or(Error::Invalid("n_envs * n_geoms overflows usize"))?;
+            .and_then(|e| usize::try_from(n_tlas_geoms).ok().and_then(|g| e.checked_mul(g)))
+            .ok_or(Error::Invalid("n_envs * n_tlas_geoms overflows usize"))?;
         let inst_bytes = total_instances
             .checked_mul(OPTIX_INSTANCE_BYTES)
             .ok_or(Error::Invalid("OptixInstance buffer byte size overflow"))?;
@@ -1097,19 +1445,17 @@ impl IasArena {
             ));
         }
 
-        let n_groups = n_envs.div_ceil(ENVS_PER_IAS);
-        let max_group_envs = n_envs.min(ENVS_PER_IAS);
-        let max_group_insts = max_group_envs
-            .checked_mul(n_geoms)
-            .ok_or(Error::Invalid("ENVS_PER_IAS * n_geoms overflows u32"))?;
+        let max_group_insts = envs_per_tlas
+            .checked_mul(n_tlas_geoms)
+            .ok_or(Error::Invalid("envs_per_tlas * n_tlas_geoms overflows u32"))?;
 
         let sizes = Accel::instance_sizes(ctx, &d_instances, max_group_insts, opts)?;
         let accel_align = sys::OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT as usize;
         let slot_bytes = align_up_usize(sizes.output.max(1), accel_align)
-            .ok_or(Error::Invalid("per-group IAS slot_bytes overflow"))?;
+            .ok_or(Error::Invalid("TLAS slot_bytes overflow"))?;
         let arena_bytes = (n_groups as usize)
             .checked_mul(slot_bytes)
-            .ok_or(Error::Invalid("per-group IAS arena_bytes overflow"))?;
+            .ok_or(Error::Invalid("TLAS arena_bytes overflow"))?;
 
         let d_ias_arena = DeviceBuffer::<u8>::zeroed(stream, arena_bytes)?;
         if !d_ias_arena
@@ -1129,6 +1475,17 @@ impl IasArena {
 
         let d_ias_handles = DeviceBuffer::<u64>::zeroed(stream, n_groups as usize)?;
         let uploads = UploadQueue::new(stream, &[d_ias_handles.num_bytes()])?;
+        let d_cell_params = if n_cells > 1 {
+            let cp = DeviceBuffer::<u32>::zeroed(stream, 4)?;
+            if !cp.cu_deviceptr().is_multiple_of(16) {
+                return Err(Error::Invalid(
+                    "CUDA allocator returned EnvCellParams below 16-byte alignment",
+                ));
+            }
+            Some(cp)
+        } else {
+            None
+        };
 
         Ok(Self {
             uploads,
@@ -1137,6 +1494,10 @@ impl IasArena {
             geoms_id: geoms.id(),
             n_envs,
             n_geoms,
+            n_tlas_geoms,
+            envs_per_tlas,
+            layers_per_cell,
+            cell_grid,
             max_sbt_offset: geoms.max_sbt_offset(),
             allow_update: opts.allow_update,
             build_flags: opts.flags(),
@@ -1145,9 +1506,10 @@ impl IasArena {
             min_output_bytes: sizes.output,
             temp_build_bytes: sizes.temp.max(1),
             temp_update_bytes: sizes.temp_update.max(1),
-            d_instances,
-            d_ias_arena,
-            d_ias_handles,
+            d_instances: Some(d_instances),
+            d_ias_arena: Some(d_ias_arena),
+            d_ias_handles: Some(d_ias_handles),
+            d_cell_params,
             ias_temp,
             handles: vec![0; n_groups as usize],
             instances_packed: false,
@@ -1160,7 +1522,7 @@ impl IasArena {
 
     /// Packs `OptixInstance` records from `poses` into the arena's instance buffer and executes a
     /// full `OPTIX_BUILD_OPERATION_BUILD` (first step, after failure, or when `force_rebuild`) or
-    /// in-place `OPTIX_BUILD_OPERATION_UPDATE` across all `n_envs` IAS slots on `stream`.
+    /// in-place `OPTIX_BUILD_OPERATION_UPDATE` across the TLAS slot(s) on `stream`.
     pub fn pack_and_build(
         &mut self,
         packer: &InstancePackKernel,
@@ -1183,24 +1545,54 @@ impl IasArena {
         if poses.n_envs() != self.n_envs {
             return Err(Error::Invalid("pose n_envs does not match IasArena n_envs"));
         }
-        packer.pack_instances(stream, geoms, poses, &mut self.d_instances, env_status)?;
+        if self.n_tlas_geoms == 0 {
+            self.ready = true;
+            return Ok(());
+        }
+        let d_instances = self
+            .d_instances
+            .as_mut()
+            .ok_or(Error::Invalid("IasArena missing instance buffer"))?;
+        packer.pack_instances(
+            stream,
+            geoms,
+            poses,
+            d_instances,
+            self.d_cell_params.as_mut(),
+            self.envs_per_tlas,
+            self.layers_per_cell,
+            self.cell_grid,
+            env_status,
+        )?;
         self.instances_packed = true;
         self.build_or_update_packed(stream, force_rebuild)
     }
 
-    /// Rebuilds or updates all `n_envs` IAS slots from the most recently packed `OptixInstance`
-    /// array on `stream`.
+    /// Rebuilds or updates all TLAS slots from the most recently packed `OptixInstance` array on
+    /// `stream`.
     pub fn build_or_update_packed(&mut self, stream: &Stream, force_rebuild: bool) -> Result<()> {
         if !same_stream(stream, &self.stream) {
             return Err(Error::Invalid(
                 "IasArena used on a different stream than it was created for",
             ));
         }
+        if self.n_tlas_geoms == 0 {
+            self.ready = true;
+            return Ok(());
+        }
         if !self.instances_packed {
             return Err(Error::Invalid(
                 "IasArena instances have not been packed yet (call pack_and_build first)",
             ));
         }
+
+        let (Some(d_instances), Some(d_ias_arena), Some(d_ias_handles)) = (
+            self.d_instances.as_ref(),
+            self.d_ias_arena.as_ref(),
+            self.d_ias_handles.as_ref(),
+        ) else {
+            return Err(Error::Invalid("IasArena missing TLAS buffers"));
+        };
 
         let do_update = self.ready && self.allow_update && !force_rebuild;
         let operation = if do_update {
@@ -1238,14 +1630,14 @@ impl IasArena {
             "optixAccelBuild(IasArena build)"
         };
 
-        let inst_env_bytes = (self.n_geoms as usize)
+        let inst_env_bytes = (self.n_tlas_geoms as usize)
             .checked_mul(OPTIX_INSTANCE_BYTES)
             .ok_or(Error::Invalid("per-env instance byte stride overflow"))?;
         if self.slot_bytes < self.min_output_bytes
             || !self.slot_bytes.is_multiple_of(accel_align)
         {
             return Err(Error::Invalid(
-                "per-env IAS slot_bytes failed OptiX output size or 128-B alignment invariant",
+                "TLAS slot_bytes failed OptiX output size or 128-B alignment invariant",
             ));
         }
 
@@ -1253,20 +1645,21 @@ impl IasArena {
         // upload forces a full rebuild and unconditional table upload on the next attempt.
         let mut changed = !std::mem::take(&mut self.ready);
 
-        let inst_base = self.d_instances.cu_deviceptr();
-        let inst_total = self.d_instances.len();
-        let arena_base = self.d_ias_arena.cu_deviceptr();
-        let arena_total = self.d_ias_arena.len();
+        let inst_base = d_instances.cu_deviceptr();
+        let inst_total = d_instances.len();
+        let arena_base = d_ias_arena.cu_deviceptr();
+        let arena_total = d_ias_arena.len();
         let slot_bytes = self.slot_bytes;
         let n_envs = self.n_envs as usize;
-        let n_geoms = self.n_geoms;
+        let envs_per_tlas = self.envs_per_tlas as usize;
+        let n_tlas_geoms = self.n_tlas_geoms;
         let ctx = &self.ctx;
         let handles = &mut self.handles;
 
         let children = &self._children;
         let leases = [
-            Some((self.d_instances.storage(), Access::Read)),
-            Some((self.d_ias_arena.storage(), Access::Write)),
+            Some((d_instances.storage(), Access::Read)),
+            Some((d_ias_arena.storage(), Access::Write)),
         ];
 
         enqueue_leased_stack_with_retention(
@@ -1274,86 +1667,87 @@ impl IasArena {
             leases,
             |s| retain_until_complete(Arc::clone(children), s),
             || {
-            for (group_idx, previous) in handles.iter_mut().enumerate() {
-                let env_start = group_idx
-                    .checked_mul(ENVS_PER_IAS as usize)
-                    .ok_or(Error::Invalid("group env_start overflow"))?;
-                let group_envs = n_envs
-                    .checked_sub(env_start)
-                    .ok_or(Error::Invalid("group env_start exceeds n_envs"))?
-                    .min(ENVS_PER_IAS as usize);
-                let group_insts = u32::try_from(group_envs)
-                    .ok()
-                    .and_then(|e| e.checked_mul(n_geoms))
-                    .ok_or(Error::Invalid("group instance count overflows u32"))?;
-                let group_inst_bytes = group_envs
-                    .checked_mul(inst_env_bytes)
-                    .ok_or(Error::Invalid("group instance byte size overflow"))?;
-                let inst_off = env_start
-                    .checked_mul(inst_env_bytes)
-                    .ok_or(Error::Invalid("group instance offset overflow"))?;
-                if inst_off
-                    .checked_add(group_inst_bytes)
-                    .is_none_or(|end| end > inst_total)
-                {
-                    return Err(Error::Invalid("group instance slice exceeds d_instances"));
-                }
-                let out_off = group_idx
-                    .checked_mul(slot_bytes)
-                    .ok_or(Error::Invalid("group IAS slot offset overflow"))?;
-                if out_off
-                    .checked_add(slot_bytes)
-                    .is_none_or(|end| end > arena_total)
-                {
-                    return Err(Error::Invalid("group IAS slot exceeds d_ias_arena"));
-                }
+                for (group_idx, previous) in handles.iter_mut().enumerate() {
+                    let env_start = group_idx
+                        .checked_mul(envs_per_tlas)
+                        .ok_or(Error::Invalid("group env_start overflow"))?;
+                    let group_envs = n_envs
+                        .checked_sub(env_start)
+                        .ok_or(Error::Invalid("group env_start exceeds n_envs"))?
+                        .min(envs_per_tlas);
+                    let group_insts = u32::try_from(group_envs)
+                        .ok()
+                        .and_then(|e| e.checked_mul(n_tlas_geoms))
+                        .ok_or(Error::Invalid("group instance count overflows u32"))?;
+                    let group_inst_bytes = group_envs
+                        .checked_mul(inst_env_bytes)
+                        .ok_or(Error::Invalid("group instance byte size overflow"))?;
+                    let inst_off = env_start
+                        .checked_mul(inst_env_bytes)
+                        .ok_or(Error::Invalid("group instance offset overflow"))?;
+                    if inst_off
+                        .checked_add(group_inst_bytes)
+                        .is_none_or(|end| end > inst_total)
+                    {
+                        return Err(Error::Invalid("group instance slice exceeds d_instances"));
+                    }
+                    let out_off = group_idx
+                        .checked_mul(slot_bytes)
+                        .ok_or(Error::Invalid("group IAS slot offset overflow"))?;
+                    if out_off
+                        .checked_add(slot_bytes)
+                        .is_none_or(|end| end > arena_total)
+                    {
+                        return Err(Error::Invalid("group IAS slot exceeds d_ias_arena"));
+                    }
 
-                let env_inst_ptr = inst_base + inst_off as u64;
-                let env_out_ptr = arena_base + out_off as u64;
-                if !env_inst_ptr.is_multiple_of(u64::from(sys::OPTIX_INSTANCE_BYTE_ALIGNMENT))
-                    || !env_out_ptr
-                        .is_multiple_of(u64::from(sys::OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT))
-                {
-                    return Err(Error::Invalid(
-                        "group instance or IAS slot pointer violated alignment",
-                    ));
-                }
+                    let env_inst_ptr = inst_base + inst_off as u64;
+                    let env_out_ptr = arena_base + out_off as u64;
+                    if !env_inst_ptr.is_multiple_of(u64::from(sys::OPTIX_INSTANCE_BYTE_ALIGNMENT))
+                        || !env_out_ptr
+                            .is_multiple_of(u64::from(sys::OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT))
+                    {
+                        return Err(Error::Invalid(
+                            "group instance or IAS slot pointer violated alignment",
+                        ));
+                    }
 
-                let inputs = [instance_array_input(
-                    sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
-                    env_inst_ptr,
-                    group_insts,
-                )];
-                let prev_handle = if do_update { *previous } else { 0 };
-                // SAFETY: `env_inst_ptr` addresses `group_insts` 16-byte-aligned `OptixInstance`
-                // records populated on `stream` from validated child GAS handles kept alive in
-                // `self._children`, isolated per environment via `visibilityMask = 1 << (env_id & 7)`;
-                // `temp_ptr` and `env_out_ptr` are 128-byte-aligned ranges meeting
-                // `optixAccelComputeMemoryUsage` sizes, and both device buffers hold active
-                // completion leases on `stream`.
-                let handle = unsafe {
-                    accel_build(
-                        ctx,
-                        stream,
-                        BuildCall {
-                            call: call_name,
-                            opts: &accel_opts,
-                            inputs: &inputs,
-                            temp: (temp_ptr, temp_cap),
-                            out: (env_out_ptr, slot_bytes),
-                            emit: None,
-                            handle: prev_handle,
-                        },
-                    )
-                }?;
-                changed |= handle != *previous;
-                *previous = handle;
-            }
-            Ok(())
-        })?;
+                    let inputs = [instance_array_input(
+                        sys::OptixBuildInputType_OPTIX_BUILD_INPUT_TYPE_INSTANCES,
+                        env_inst_ptr,
+                        group_insts,
+                    )];
+                    let prev_handle = if do_update { *previous } else { 0 };
+                    // SAFETY: `env_inst_ptr` addresses `group_insts` 16-byte-aligned `OptixInstance`
+                    // records populated on `stream` from validated child GAS handles kept alive in
+                    // `self._children`, isolated per environment via 3D spatial cells and hardware
+                    // `visibilityMask`; `temp_ptr` and `env_out_ptr` are 128-byte-aligned ranges
+                    // meeting `optixAccelComputeMemoryUsage` sizes, and both device buffers hold
+                    // active completion leases on `stream`.
+                    let handle = unsafe {
+                        accel_build(
+                            ctx,
+                            stream,
+                            BuildCall {
+                                call: call_name,
+                                opts: &accel_opts,
+                                inputs: &inputs,
+                                temp: (temp_ptr, temp_cap),
+                                out: (env_out_ptr, slot_bytes),
+                                emit: None,
+                                handle: prev_handle,
+                            },
+                        )
+                    }?;
+                    changed |= handle != *previous;
+                    *previous = handle;
+                }
+                Ok(())
+            },
+        )?;
 
         if changed {
-            self.uploads.upload_async(&self.d_ias_handles, &self.handles)?;
+            self.uploads.upload_async(d_ias_handles, &self.handles)?;
         }
         self.ready = true;
         if do_update {
@@ -1388,10 +1782,34 @@ impl IasArena {
         self.n_envs
     }
 
-    /// Number of instances per environment (`>= 1`).
+    /// Total geometries per environment (finite + analytical planes).
     #[inline]
     pub const fn n_geoms(&self) -> u32 {
         self.n_geoms
+    }
+
+    /// Finite TLAS-instanced geometries per environment.
+    #[inline]
+    pub const fn n_tlas_geoms(&self) -> u32 {
+        self.n_tlas_geoms
+    }
+
+    /// Maximum environments packed into one TLAS group (derived from device `max_instances_per_ias`).
+    #[inline]
+    pub const fn envs_per_tlas(&self) -> u32 {
+        self.envs_per_tlas
+    }
+
+    /// Hardware visibility-mask layers packed per 3D spatial cell.
+    #[inline]
+    pub const fn layers_per_cell(&self) -> u32 {
+        self.layers_per_cell
+    }
+
+    /// 3D spatial cell grid dimensions `(grid_x, grid_y, grid_z)`.
+    #[inline]
+    pub const fn cell_grid(&self) -> (u32, u32, u32) {
+        self.cell_grid
     }
 
     /// Maximum SBT offset referenced by any instance in this arena.
@@ -1400,13 +1818,13 @@ impl IasArena {
         self.max_sbt_offset
     }
 
-    /// 128-byte-aligned byte stride between per-environment IAS slots.
+    /// 128-byte-aligned byte stride between TLAS slots.
     #[inline]
     pub const fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
 
-    /// Whether a complete per-environment IAS build sweep and handle-table upload have succeeded.
+    /// Whether a complete TLAS build sweep and handle-table upload have succeeded.
     #[inline]
     pub const fn is_ready(&self) -> bool {
         self.ready
@@ -1424,16 +1842,17 @@ impl IasArena {
         self.update_count
     }
 
-    /// Number of visibility-masked IAS slots (`ceil(n_envs / ENVS_PER_IAS)`).
+    /// Number of TLAS slots (`1` for typical scenes; `ceil(n_envs / envs_per_tlas)` when exceeding
+    /// hardware `max_instances_per_ias`; `0` for plane-only scenes).
     #[inline]
     pub const fn n_groups(&self) -> usize {
         self.handles.len()
     }
 
-    /// Device table of `ceil(n_envs / ENVS_PER_IAS)` `OptixTraversableHandle`s.
+    /// Device table of `n_groups()` `OptixTraversableHandle`s (present when `n_tlas_geoms > 0`).
     #[inline]
-    pub fn handles_buffer(&self) -> &DeviceBuffer<u64> {
-        &self.d_ias_handles
+    pub fn handles_buffer(&self) -> Option<&DeviceBuffer<u64>> {
+        self.d_ias_handles.as_ref()
     }
 
     /// Host mirror of the most recently built `OptixTraversableHandle`s.
@@ -1638,6 +2057,18 @@ struct SceneBindings<'a> {
     env_status: &'a DeviceBuffer<u32>,
 }
 
+struct SceneBindingPtrs {
+    env_ias_handles_ptr: u64,
+    geoms_ptr: u64,
+    env_cell_params_ptr: u64,
+    plane_indices_ptr: u64,
+    n_planes: u32,
+    n_tlas_geoms: u32,
+    envs_per_tlas: u32,
+    layers_per_cell: u32,
+    cell_grid: (u32, u32, u32),
+}
+
 impl BatchedSensorPipeline {
     /// Compiles and links the embedded `OptiX` 9 sensor PTX module, configures stack sizes, and
     /// uploads typed camera and `LiDAR` SBTs matching `geoms` (`None` for an empty `0`-geometry
@@ -1790,7 +2221,7 @@ impl BatchedSensorPipeline {
         })
     }
 
-    fn check_scene_bindings(&self, b: SceneBindings<'_>) -> Result<(u64, u64)> {
+    fn check_scene_bindings(&self, b: SceneBindings<'_>) -> Result<SceneBindingPtrs> {
         let SceneBindings {
             stream,
             ias,
@@ -1853,7 +2284,17 @@ impl BatchedSensorPipeline {
         }
 
         match (self.geoms_id, geoms, ias) {
-            (None, None, None) => Ok((0, 0)),
+            (None, None, None) => Ok(SceneBindingPtrs {
+                env_ias_handles_ptr: 0,
+                geoms_ptr: 0,
+                env_cell_params_ptr: 0,
+                plane_indices_ptr: 0,
+                n_planes: 0,
+                n_tlas_geoms: 0,
+                envs_per_tlas: n_envs,
+                layers_per_cell: 1,
+                cell_grid: (1, 1, 1),
+            }),
             (Some(expected_id), Some(g), Some(a)) => {
                 if g.id() != expected_id || a.geoms_id() != expected_id {
                     return Err(Error::Invalid(
@@ -1873,17 +2314,42 @@ impl BatchedSensorPipeline {
                         "IasArena has not completed an IAS build sweep before launch",
                     ));
                 }
-                if a.max_sbt_offset() >= self.sbt_camera.hitgroup_count() {
+                if a.n_tlas_geoms() > 0 && a.max_sbt_offset() >= self.sbt_camera.hitgroup_count() {
                     return Err(Error::Invalid("IAS SBT offset exceeds pipeline hitgroup count"));
                 }
                 let g_id = g.d_geoms.storage().allocation_id();
-                let h_id = a.d_ias_handles.storage().allocation_id();
-                if out_id == g_id || out_id == h_id || status_id == g_id || status_id == h_id {
+                let h_id = a.d_ias_handles.as_ref().map(|b| b.storage().allocation_id());
+                let cp_id = a.d_cell_params.as_ref().map(|b| b.storage().allocation_id());
+                let pi_id = g.d_plane_indices.as_ref().map(|b| b.storage().allocation_id());
+                if out_id == g_id
+                    || status_id == g_id
+                    || h_id.is_some_and(|id| out_id == id || status_id == id)
+                    || cp_id.is_some_and(|id| out_id == id || status_id == id)
+                    || pi_id.is_some_and(|id| out_id == id || status_id == id)
+                {
                     return Err(Error::Invalid(
-                        "output or status buffer aliases PackedGeomTable or IasArena handles",
+                        "output or status buffer aliases PackedGeomTable or IasArena buffers",
                     ));
                 }
-                Ok((a.d_ias_handles.cu_deviceptr(), g.d_geoms.cu_deviceptr()))
+                let env_ias_handles_ptr = if a.n_tlas_geoms() > 0 {
+                    a.d_ias_handles
+                        .as_ref()
+                        .ok_or(Error::Invalid("IasArena missing handles buffer"))?
+                        .cu_deviceptr()
+                } else {
+                    0
+                };
+                Ok(SceneBindingPtrs {
+                    env_ias_handles_ptr,
+                    geoms_ptr: g.d_geoms.cu_deviceptr(),
+                    env_cell_params_ptr: a.d_cell_params.as_ref().map_or(0, DeviceBuffer::cu_deviceptr),
+                    plane_indices_ptr: g.d_plane_indices.as_ref().map_or(0, DeviceBuffer::cu_deviceptr),
+                    n_planes: g.n_planes(),
+                    n_tlas_geoms: g.n_tlas_geoms(),
+                    envs_per_tlas: a.envs_per_tlas(),
+                    layers_per_cell: a.layers_per_cell(),
+                    cell_grid: a.cell_grid(),
+                })
             }
             _ => Err(Error::Invalid(
                 "non-empty BatchedSensorPipeline requires matching Some(ias) and Some(geoms); empty requires None",
@@ -1929,7 +2395,7 @@ impl BatchedSensorPipeline {
             return Err(Error::Invalid("invalid camera frustum parameters"));
         }
 
-        let (env_ias_handles_ptr, geoms_ptr) = self.check_scene_bindings(SceneBindings {
+        let sb = self.check_scene_bindings(SceneBindings {
             stream,
             ias,
             geoms,
@@ -1941,21 +2407,19 @@ impl BatchedSensorPipeline {
         })?;
 
         let n_envs = poses.n_envs();
-        let tile_rows = n_envs.div_ceil(desc.tile_cols);
-        let grid_w = desc
-            .tile_cols
-            .checked_mul(desc.width)
-            .ok_or(Error::Invalid("camera tile grid width overflow"))?;
-        let grid_h = tile_rows
-            .checked_mul(desc.height)
-            .ok_or(Error::Invalid("camera tile grid height overflow"))?;
-
         let per_env = (desc.width as usize)
             .checked_mul(desc.height as usize)
             .ok_or(Error::Invalid("camera width * height overflow"))?;
         let total_pixels = (n_envs as usize)
             .checked_mul(per_env)
             .ok_or(Error::Invalid("camera total_pixels overflow"))?;
+        if u64::from(desc.width) * u64::from(desc.height) * u64::from(n_envs)
+            > MAX_OPTIX_LAUNCH_ELEMENTS
+        {
+            return Err(Error::Invalid(
+                "camera launch dimensions exceed OptiX 2^30 element limit",
+            ));
+        }
 
         let ptrs = validate_non_overlapping_planes(
             output.cu_deviceptr(),
@@ -2013,8 +2477,8 @@ impl BatchedSensorPipeline {
         };
 
         let params = RawOptixLaunchParams {
-            env_ias_handles_ptr,
-            geoms_ptr,
+            env_ias_handles_ptr: sb.env_ias_handles_ptr,
+            geoms_ptr: sb.geoms_ptr,
             pose_ptr_a: poses.ptr_a,
             pose_ptr_b: poses.ptr_b,
             pose_layout: poses.layout,
@@ -2062,7 +2526,17 @@ impl BatchedSensorPipeline {
             episode_id_hi: (desc.episode_id >> 32) as u32,
             pad_r2_1: 0,
             out_env_status_ptr: env_status.cu_deviceptr(),
-            pad_r3_0: 0,
+            env_cell_params_ptr: sb.env_cell_params_ptr,
+            plane_indices_ptr: sb.plane_indices_ptr,
+            n_planes: sb.n_planes,
+            n_tlas_geoms: sb.n_tlas_geoms,
+            envs_per_tlas: sb.envs_per_tlas,
+            layers_per_cell: sb.layers_per_cell,
+            grid_x: sb.cell_grid.0,
+            grid_y: sb.cell_grid.1,
+            grid_z: sb.cell_grid.2,
+            pad_r4_0: 0,
+            pad_r4_1: 0,
         };
 
         self.uploads
@@ -2075,8 +2549,15 @@ impl BatchedSensorPipeline {
             prev_poses.map(|p| (p.raw_a, Access::Read)),
             prev_poses.and_then(|p| p.raw_b).map(|b| (b, Access::Read)),
             geoms.map(|g| (g.d_geoms.storage(), Access::Read)),
-            ias.map(|a| (a.d_ias_handles.storage(), Access::Read)),
-            ias.map(|a| (a.d_ias_arena.storage(), Access::Read)),
+            geoms
+                .and_then(|g| g.d_plane_indices.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_ias_handles.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_ias_arena.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_cell_params.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
             Some((output.storage(), Access::Write)),
             Some((env_status.storage(), Access::Write)),
         ];
@@ -2092,14 +2573,14 @@ impl BatchedSensorPipeline {
                 None => Ok(()),
             },
             || {
-                // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
+                // SAFETY: `d_params` holds the verified 416-byte `RawOptixLaunchParams` matching
                 // `SENSOR_PROGRAMS_PTX`; `sbt_camera` was built from `self.pipeline`'s program
-                // groups; every IAS handle in `d_ias_handles` points into `d_ias_arena` with
+                // groups; every TLAS handle in `d_ias_handles` points into `d_ias_arena` with
                 // retained child GASes; every input/output span was checked for context, 16-B
                 // alignment, capacity, and non-overlap, and all referenced allocations hold
                 // completion leases on `stream`; `&mut self` prevents concurrent launches and
                 // `Self::drop` drains `self.stream` before `optixPipelineDestroy`.
-                unsafe { pipeline.launch(stream, d_params, sbt, [grid_w, grid_h, 1]) }
+                unsafe { pipeline.launch(stream, d_params, sbt, [desc.width, desc.height, n_envs]) }
             },
         )
     }
@@ -2142,7 +2623,7 @@ impl BatchedSensorPipeline {
             return Err(Error::Invalid("invalid LiDAR angular or range bounds"));
         }
 
-        let (env_ias_handles_ptr, geoms_ptr) = self.check_scene_bindings(SceneBindings {
+        let sb = self.check_scene_bindings(SceneBindings {
             stream,
             ias,
             geoms,
@@ -2160,6 +2641,13 @@ impl BatchedSensorPipeline {
         let total_rays = (n_envs as usize)
             .checked_mul(per_env)
             .ok_or(Error::Invalid("LiDAR total_rays overflow"))?;
+        if u64::from(desc.azimuth_bins) * u64::from(desc.channels) * u64::from(n_envs)
+            > MAX_OPTIX_LAUNCH_ELEMENTS
+        {
+            return Err(Error::Invalid(
+                "LiDAR launch dimensions exceed OptiX 2^30 element limit",
+            ));
+        }
 
         let ptrs = validate_non_overlapping_planes(
             output.cu_deviceptr(),
@@ -2172,8 +2660,8 @@ impl BatchedSensorPipeline {
         )?;
 
         let params = RawOptixLaunchParams {
-            env_ias_handles_ptr,
-            geoms_ptr,
+            env_ias_handles_ptr: sb.env_ias_handles_ptr,
+            geoms_ptr: sb.geoms_ptr,
             pose_ptr_a: poses.ptr_a,
             pose_ptr_b: poses.ptr_b,
             pose_layout: poses.layout,
@@ -2226,7 +2714,17 @@ impl BatchedSensorPipeline {
             episode_id_hi: (desc.episode_id >> 32) as u32,
             pad_r2_1: 0,
             out_env_status_ptr: env_status.cu_deviceptr(),
-            pad_r3_0: 0,
+            env_cell_params_ptr: sb.env_cell_params_ptr,
+            plane_indices_ptr: sb.plane_indices_ptr,
+            n_planes: sb.n_planes,
+            n_tlas_geoms: sb.n_tlas_geoms,
+            envs_per_tlas: sb.envs_per_tlas,
+            layers_per_cell: sb.layers_per_cell,
+            grid_x: sb.cell_grid.0,
+            grid_y: sb.cell_grid.1,
+            grid_z: sb.cell_grid.2,
+            pad_r4_0: 0,
+            pad_r4_1: 0,
         };
 
         self.uploads
@@ -2237,8 +2735,15 @@ impl BatchedSensorPipeline {
             Some((poses.raw_a, Access::Read)),
             poses.raw_b.map(|b| (b, Access::Read)),
             geoms.map(|g| (g.d_geoms.storage(), Access::Read)),
-            ias.map(|a| (a.d_ias_handles.storage(), Access::Read)),
-            ias.map(|a| (a.d_ias_arena.storage(), Access::Read)),
+            geoms
+                .and_then(|g| g.d_plane_indices.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_ias_handles.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_ias_arena.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
+            ias.and_then(|a| a.d_cell_params.as_ref())
+                .map(|b| (b.storage(), Access::Read)),
             Some((output.storage(), Access::Write)),
             Some((env_status.storage(), Access::Write)),
             None,
@@ -2257,7 +2762,7 @@ impl BatchedSensorPipeline {
                 None => Ok(()),
             },
             || {
-                // SAFETY: `d_params` holds the verified 368-byte `RawOptixLaunchParams` matching
+                // SAFETY: `d_params` holds the verified 416-byte `RawOptixLaunchParams` matching
                 // `SENSOR_PROGRAMS_PTX`; `sbt_lidar` was built from `self.pipeline`'s program
                 // groups; all output/status/pose/IAS spans were checked and hold active completion
                 // leases on `stream`; `&mut self` excludes concurrent launches and `Self::drop`
@@ -2991,7 +3496,17 @@ $L_spin:
             let pose_view =
                 BatchedPoseInput::split_buffers(&d_xpos, 0, 4, &d_xquat, 0, 4, 1, 2).unwrap();
             packer
-                .pack_instances(&stream, &geoms, pose_view, &mut d_instances, &mut d_status)
+                .pack_instances(
+                    &stream,
+                    &geoms,
+                    pose_view,
+                    &mut d_instances,
+                    None,
+                    1,
+                    8,
+                    (1, 1, 1),
+                    &mut d_status,
+                )
                 .expect("enqueue pack_instances behind delay_ns");
         }
         // Drop `packer` AND all input buffers while `pack_optix_instances` is still queued behind

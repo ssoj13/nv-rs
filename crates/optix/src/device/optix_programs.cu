@@ -70,6 +70,13 @@ struct alignas(16) HitGroupSbtData {
     float prim_params[4];
 };
 
+struct alignas(16) EnvCellParams {
+    uint32_t max_abs_bits_x;
+    uint32_t max_abs_bits_y;
+    uint32_t max_abs_bits_z;
+    uint32_t _pad;
+};
+
 struct alignas(16) OptixLaunchParams {
     uint64_t env_ias_handles_ptr;
     uint64_t geoms_ptr;
@@ -117,12 +124,24 @@ struct alignas(16) OptixLaunchParams {
     uint32_t _pad_r2_1;
     // RENDER-05 extension (16 B, starting at offset 352)
     uint64_t out_env_status_ptr;
-    uint64_t _pad_r3_0;
+    uint64_t env_cell_params_ptr;
+    // Scalable 1-TLAS + analytical per-env plane extension (48 B, starting at offset 368)
+    uint64_t plane_indices_ptr;
+    uint32_t n_planes;
+    uint32_t n_tlas_geoms;
+    uint32_t envs_per_tlas;
+    uint32_t layers_per_cell;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t grid_z;
+    uint32_t _pad_r4_0;
+    uint64_t _pad_r4_1;
 };
 
+static_assert(sizeof(EnvCellParams) == 16, "EnvCellParams must be 16 B");
 static_assert(sizeof(GpuGeomStatic) == 96, "GpuGeomStatic must be 96 B");
 static_assert(sizeof(HitGroupSbtData) == 32, "HitGroupSbtData must be 32 B");
-static_assert(sizeof(OptixLaunchParams) == 368, "OptixLaunchParams must be 368 B");
+static_assert(sizeof(OptixLaunchParams) == 416, "OptixLaunchParams must be 416 B");
 static_assert(offsetof(OptixLaunchParams, env_ias_handles_ptr) == 0, "env_ias_handles_ptr offset");
 static_assert(offsetof(OptixLaunchParams, geoms_ptr) == 8, "geoms_ptr offset");
 static_assert(offsetof(OptixLaunchParams, pose_ptr_a) == 16, "pose_ptr_a offset");
@@ -143,6 +162,15 @@ static_assert(offsetof(OptixLaunchParams, prev_pose_layout) == 328, "prev_pose_l
 static_assert(offsetof(OptixLaunchParams, render_flags) == 340, "render_flags offset");
 static_assert(offsetof(OptixLaunchParams, episode_id_hi) == 344, "episode_id_hi offset");
 static_assert(offsetof(OptixLaunchParams, out_env_status_ptr) == 352, "out_env_status_ptr offset");
+static_assert(offsetof(OptixLaunchParams, env_cell_params_ptr) == 360, "env_cell_params_ptr offset");
+static_assert(offsetof(OptixLaunchParams, plane_indices_ptr) == 368, "plane_indices_ptr offset");
+static_assert(offsetof(OptixLaunchParams, n_planes) == 376, "n_planes offset");
+static_assert(offsetof(OptixLaunchParams, n_tlas_geoms) == 380, "n_tlas_geoms offset");
+static_assert(offsetof(OptixLaunchParams, envs_per_tlas) == 384, "envs_per_tlas offset");
+static_assert(offsetof(OptixLaunchParams, layers_per_cell) == 388, "layers_per_cell offset");
+static_assert(offsetof(OptixLaunchParams, grid_x) == 392, "grid_x offset");
+static_assert(offsetof(OptixLaunchParams, grid_y) == 396, "grid_y offset");
+static_assert(offsetof(OptixLaunchParams, grid_z) == 400, "grid_z offset");
 
 extern "C" {
 __constant__ OptixLaunchParams params;
@@ -544,8 +572,192 @@ static __forceinline__ __device__ float3 shade_lambertian(
     );
 }
 
+static __forceinline__ __device__ bool clip_ray_aabb_sym(
+    float3 ro,
+    float3 rd,
+    float3 half,
+    float t_min,
+    float t_max,
+    float& out_t_enter,
+    float& out_t_exit
+) {
+    float t0 = t_min;
+    float t1 = t_max;
+    const float o_arr[3] = { ro.x, ro.y, ro.z };
+    const float d_arr[3] = { rd.x, rd.y, rd.z };
+    const float h_arr[3] = { half.x, half.y, half.z };
+    for (int axis = 0; axis < 3; ++axis) {
+        const float o = o_arr[axis];
+        const float d = d_arr[axis];
+        const float h = h_arr[axis];
+        if (fabsf(d) < 1e-12f) {
+            if (o < -h || o > h) {
+                return false;
+            }
+            continue;
+        }
+        const float inv_d = 1.0f / d;
+        float a = (-h - o) * inv_d;
+        float b = (h - o) * inv_d;
+        if (a > b) {
+            const float tmp = a;
+            a = b;
+            b = tmp;
+        }
+        if (a > t0) t0 = a;
+        if (b < t1) t1 = b;
+        if (t0 > t1) {
+            return false;
+        }
+    }
+    out_t_enter = t0;
+    out_t_exit = t1;
+    return true;
+}
+
+// Must match `compute_cell_origin` in `pack_instances.cu`.
+static __forceinline__ __device__ void get_env_cell(
+    uint32_t env_id,
+    uint32_t& out_tlas_idx,
+    OptixVisibilityMask& out_vis_mask,
+    float3& out_origin,
+    float3& out_half,
+    bool& out_clipped
+) {
+    const uint32_t envs_per_tlas = params.envs_per_tlas > 0u ? params.envs_per_tlas : params.n_envs;
+    const uint32_t layers = params.layers_per_cell > 0u ? params.layers_per_cell : 1u;
+    out_tlas_idx = env_id / envs_per_tlas;
+    const uint32_t local_env = env_id % envs_per_tlas;
+    const uint32_t layer = local_env % layers;
+    out_vis_mask = static_cast<OptixVisibilityMask>(1u << layer);
+
+    const bool use_grid = (params.env_cell_params_ptr != 0ull)
+        && (params.grid_x > 1u || params.grid_y > 1u || params.grid_z > 1u);
+    if (!use_grid) {
+        out_origin = make_float3(0.0f, 0.0f, 0.0f);
+        out_half = make_float3(0.0f, 0.0f, 0.0f);
+        out_clipped = false;
+        return;
+    }
+
+    const EnvCellParams* p = reinterpret_cast<const EnvCellParams*>(params.env_cell_params_ptr);
+    const float mx = __uint_as_float(p->max_abs_bits_x);
+    const float my = __uint_as_float(p->max_abs_bits_y);
+    const float mz = __uint_as_float(p->max_abs_bits_z);
+    const float hx = fmaxf(mx * 1.05f + 0.05f, 0.5f);
+    const float hy = fmaxf(my * 1.05f + 0.05f, 0.5f);
+    const float hz = fmaxf(mz * 1.05f + 0.05f, 0.5f);
+    const float gx = fmaxf(hx * 0.04f, 0.05f);
+    const float gy = fmaxf(hy * 0.04f, 0.05f);
+    const float gz = fmaxf(hz * 0.04f, 0.05f);
+    const float sx = 2.0f * hx + gx;
+    const float sy = 2.0f * hy + gy;
+    const float sz = 2.0f * hz + gz;
+
+    const uint32_t cell_id = local_env / layers;
+    const uint32_t cx = cell_id % params.grid_x;
+    const uint32_t rem = cell_id / params.grid_x;
+    const uint32_t cy = rem % params.grid_y;
+    const uint32_t cz = rem / params.grid_y;
+
+    out_origin = make_float3(
+        (static_cast<float>(cx) - 0.5f * static_cast<float>(params.grid_x - 1u)) * sx,
+        (static_cast<float>(cy) - 0.5f * static_cast<float>(params.grid_y - 1u)) * sy,
+        (static_cast<float>(cz) - 0.5f * static_cast<float>(params.grid_z - 1u)) * sz
+    );
+    out_half = make_float3(hx, hy, hz);
+    out_clipped = true;
+}
+
+static __forceinline__ __device__ bool trace_env_planes(
+    uint32_t env_id,
+    float3 ro,
+    float3 rd,
+    float t_min,
+    float t_max,
+    uint32_t skip_geom_idx,
+    bool any_hit,
+    float& out_t,
+    float3& out_n_world,
+    uint32_t& out_geom_idx
+) {
+    if (params.n_planes == 0u || params.plane_indices_ptr == 0ull || params.geoms_ptr == 0ull) {
+        return false;
+    }
+    const uint32_t* plane_indices = reinterpret_cast<const uint32_t*>(params.plane_indices_ptr);
+    const GpuGeomStatic* geoms = reinterpret_cast<const GpuGeomStatic*>(params.geoms_ptr);
+    bool found = false;
+    float best_t = t_max;
+    float3 best_n = make_float3(0.0f, 0.0f, 1.0f);
+    uint32_t best_geom = 0u;
+
+    for (uint32_t pi = 0u; pi < params.n_planes; ++pi) {
+        const uint32_t geom_idx = plane_indices[pi];
+        if (geom_idx == skip_geom_idx) {
+            continue;
+        }
+        const GpuGeomStatic g = geoms[geom_idx];
+        const RigidPose body = load_mount_pose(env_id, g.body_id);
+        if (!pose_is_valid(body)) {
+            flag_invalid_pose(env_id);
+            continue;
+        }
+        RigidPose local;
+        local.pos = make_float3(g.local_pos[0], g.local_pos[1], g.local_pos[2]);
+        local.quat_wxyz = make_float4(
+            g.local_quat_wxyz[0],
+            g.local_quat_wxyz[1],
+            g.local_quat_wxyz[2],
+            g.local_quat_wxyz[3]
+        );
+        const RigidPose plane_w = compose_pose(body, local);
+        const float4 q_inv = quat_conj_wxyz(plane_w.quat_wxyz);
+        const float3 ro_l = quat_rotate_wxyz(q_inv, sub3(ro, plane_w.pos));
+        const float3 rd_l = quat_rotate_wxyz(q_inv, rd);
+        const float3 n_l = make_float3(g.prim_params[0], g.prim_params[1], g.prim_params[2]);
+        const float dist = g.prim_params[3];
+
+        const float denom = dot3(n_l, rd_l);
+        if (!isfinite(denom) || fabsf(denom) < 1e-7f) {
+            continue;
+        }
+        const float t = (dist - dot3(n_l, ro_l)) / denom;
+        if (!isfinite(t) || t < t_min || t > best_t) {
+            continue;
+        }
+        if (any_hit) {
+            out_t = t;
+            out_geom_idx = geom_idx;
+            return true;
+        }
+        float3 unit_n_l;
+        if (!try_normalize3(n_l, unit_n_l)) {
+            continue;
+        }
+        float3 unit_n_w;
+        if (!try_normalize3(quat_rotate_wxyz(plane_w.quat_wxyz, unit_n_l), unit_n_w)) {
+            continue;
+        }
+        best_t = t;
+        best_n = face_forward(unit_n_w, rd);
+        best_geom = geom_idx;
+        found = true;
+    }
+
+    if (found) {
+        out_t = best_t;
+        out_n_world = best_n;
+        out_geom_idx = best_geom;
+    }
+    return found;
+}
+
 static __forceinline__ __device__ float3 shade_fast_pbr(
     OptixTraversableHandle handle,
+    OptixVisibilityMask vis_mask,
+    float3 cell_origin,
+    float3 cell_half,
+    bool cell_clipped,
     uint32_t env_id,
     uint32_t geom_idx,
     float3 hit_pos_w,
@@ -625,26 +837,45 @@ static __forceinline__ __device__ float3 shade_fast_pbr(
     );
 
     float3 direct = make_float3(0.0f, 0.0f, 0.0f);
-    if (NdotL > 1e-4f && handle != 0ull) {
+    if (NdotL > 1e-4f) {
         const float shadow_bias = fmaxf(1e-3f, 2e-4f * hit_t);
         const float3 shadow_origin = add3(hit_pos_w, scale3(N, shadow_bias));
-        uint32_t occluded = 1u;
-        optixTrace(
-            handle,
-            shadow_origin,
-            light_dir,
-            1e-4f,
-            1.0e5f,
-            0.0f,
-            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
-            OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT
-                | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT
-                | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-            0u,
-            1u,
-            1u,
-            occluded
-        );
+        uint32_t occluded = 0u;
+        float plane_t = 0.0f;
+        float3 plane_n = make_float3(0.0f, 0.0f, 0.0f);
+        uint32_t plane_g = 0u;
+        if (trace_env_planes(
+                env_id, shadow_origin, light_dir, 1e-4f, 1.0e5f, geom_idx, true,
+                plane_t, plane_n, plane_g
+            )) {
+            occluded = 1u;
+        } else if (handle != 0ull) {
+            float st_min = 1e-4f;
+            float st_max = 1.0e5f;
+            const bool inside_cell = !cell_clipped
+                || clip_ray_aabb_sym(
+                    shadow_origin, light_dir, cell_half, st_min, st_max, st_min, st_max
+                );
+            if (inside_cell) {
+                occluded = 1u;
+                optixTrace(
+                    handle,
+                    add3(shadow_origin, cell_origin),
+                    light_dir,
+                    st_min,
+                    st_max,
+                    0.0f,
+                    vis_mask,
+                    OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT
+                        | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT
+                        | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                    0u,
+                    1u,
+                    1u,
+                    occluded
+                );
+            }
+        }
 
         if (occluded == 0u) {
             float3 H;
@@ -805,17 +1036,10 @@ extern "C" __global__ void __raygen__camera() {
     const uint3 launch_idx = optixGetLaunchIndex();
     const uint32_t width = params.width;
     const uint32_t height = params.height;
-    const uint32_t tile_cols = params.tile_cols;
-    if (width == 0u || height == 0u || tile_cols == 0u) {
-        return;
-    }
-
-    const uint32_t tile_x = launch_idx.x / width;
-    const uint32_t px = launch_idx.x % width;
-    const uint32_t tile_y = launch_idx.y / height;
-    const uint32_t py = launch_idx.y % height;
-    const uint32_t env_id = tile_y * tile_cols + tile_x;
-    if (env_id >= params.n_envs) {
+    const uint32_t px = launch_idx.x;
+    const uint32_t py = launch_idx.y;
+    const uint32_t env_id = launch_idx.z;
+    if (px >= width || py >= height || env_id >= params.n_envs) {
         return;
     }
 
@@ -919,16 +1143,29 @@ extern "C" __global__ void __raygen__camera() {
         return;
     }
 
-    if (params.n_geoms == 0u || params.env_ias_handles_ptr == 0ull) {
+    if (params.n_geoms == 0u) {
         write_camera_miss(out_idx, far_plane, ray_dir_w);
         return;
     }
 
-    const OptixTraversableHandle handle =
-        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id >> 3u];
-    if (handle == 0ull) {
-        write_camera_miss(out_idx, far_plane, ray_dir_w);
-        return;
+    float plane_t = t_max;
+    float3 plane_n = make_float3(0.0f, 0.0f, 1.0f);
+    uint32_t plane_geom_idx = 0u;
+    const bool hit_plane = trace_env_planes(
+        env_id, cam_world.pos, ray_dir_w, t_min, t_max, 0xFFFFFFFFu, false,
+        plane_t, plane_n, plane_geom_idx
+    );
+    const float trace_t_max = hit_plane ? plane_t : t_max;
+
+    uint32_t tlas_idx = 0u;
+    OptixVisibilityMask vis_mask = 1u;
+    float3 cell_origin = make_float3(0.0f, 0.0f, 0.0f);
+    float3 cell_half = make_float3(0.0f, 0.0f, 0.0f);
+    bool cell_clipped = false;
+    OptixTraversableHandle handle = 0ull;
+    if (params.n_tlas_geoms > 0u && params.env_ias_handles_ptr != 0ull) {
+        get_env_cell(env_id, tlas_idx, vis_mask, cell_origin, cell_half, cell_clipped);
+        handle = reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[tlas_idx];
     }
 
     uint32_t p0 = 0u;
@@ -943,56 +1180,79 @@ extern "C" __global__ void __raygen__camera() {
     const bool pbr_mode = (params.render_flags & RENDER_FLAG_PBR_MODE) != 0u;
     const bool use_ser = pbr_mode && ((params.render_flags & RENDER_FLAG_ENABLE_SER) != 0u);
 
-    if (use_ser) {
-        // OptiX 9 SER: separate traversal, warp-level material/geom coherence reorder, then invoke.
-        optixTraverse(
-            handle,
-            cam_world.pos,
-            ray_dir_w,
-            t_min,
-            t_max,
-            0.0f,
-            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
-            OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-            0u,
-            1u,
-            0u,
-            p0, p1, p2, p3, p4, p5, p6, p7
-        );
+    float ray_t_min = t_min;
+    float ray_t_max = trace_t_max;
+    const bool trace_tlas = (handle != 0ull)
+        && (!cell_clipped
+            || clip_ray_aabb_sym(
+                cam_world.pos, ray_dir_w, cell_half, t_min, trace_t_max, ray_t_min, ray_t_max
+            ));
 
-        uint32_t coherence_hint = 0u;
-        if (optixHitObjectIsHit()) {
-            const uint32_t hit_geom_idx = optixHitObjectGetInstanceId();
-            if (hit_geom_idx < params.n_geoms && params.geoms_ptr != 0ull) {
-                const GpuGeomStatic g =
-                    reinterpret_cast<const GpuGeomStatic*>(params.geoms_ptr)[hit_geom_idx];
-                const uint32_t kind_bits = g.geom_kind & 0x7u;
-                const uint32_t metal_bit = (g.metallic >= 0.5f) ? 1u : 0u;
-                const uint32_t rough_bit = (g.base_color_roughness[3] >= 0.5f) ? 1u : 0u;
-                const uint32_t geom_bucket = hit_geom_idx & 0x7u;
-                coherence_hint = 0x100u | (kind_bits << 5u) | (metal_bit << 4u)
-                    | (rough_bit << 3u) | geom_bucket;
-            } else {
-                coherence_hint = 0x100u;
+    if (trace_tlas) {
+        const float3 ro_tlas = add3(cam_world.pos, cell_origin);
+        if (use_ser) {
+            // OptiX 9 SER: separate traversal, warp-level material/geom coherence reorder, then invoke.
+            optixTraverse(
+                handle,
+                ro_tlas,
+                ray_dir_w,
+                ray_t_min,
+                ray_t_max,
+                0.0f,
+                vis_mask,
+                OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                0u,
+                1u,
+                0u,
+                p0, p1, p2, p3, p4, p5, p6, p7
+            );
+
+            uint32_t coherence_hint = 0u;
+            if (optixHitObjectIsHit()) {
+                const uint32_t hit_geom_idx = optixHitObjectGetInstanceId();
+                if (hit_geom_idx < params.n_geoms && params.geoms_ptr != 0ull) {
+                    const GpuGeomStatic g =
+                        reinterpret_cast<const GpuGeomStatic*>(params.geoms_ptr)[hit_geom_idx];
+                    const uint32_t kind_bits = g.geom_kind & 0x7u;
+                    const uint32_t metal_bit = (g.metallic >= 0.5f) ? 1u : 0u;
+                    const uint32_t rough_bit = (g.base_color_roughness[3] >= 0.5f) ? 1u : 0u;
+                    const uint32_t geom_bucket = hit_geom_idx & 0x7u;
+                    coherence_hint = 0x100u | (kind_bits << 5u) | (metal_bit << 4u)
+                        | (rough_bit << 3u) | geom_bucket;
+                } else {
+                    coherence_hint = 0x100u;
+                }
             }
+            optixReorder(coherence_hint, 9u);
+            optixInvoke(p0, p1, p2, p3, p4, p5, p6, p7);
+        } else {
+            optixTrace(
+                handle,
+                ro_tlas,
+                ray_dir_w,
+                ray_t_min,
+                ray_t_max,
+                0.0f,
+                vis_mask,
+                OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                0u,
+                1u,
+                0u,
+                p0, p1, p2, p3, p4, p5, p6, p7
+            );
         }
-        optixReorder(coherence_hint, 9u);
-        optixInvoke(p0, p1, p2, p3, p4, p5, p6, p7);
-    } else {
-        optixTrace(
-            handle,
-            cam_world.pos,
-            ray_dir_w,
-            t_min,
-            t_max,
-            0.0f,
-            static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
-            OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-            0u,
-            1u,
-            0u,
-            p0, p1, p2, p3, p4, p5, p6, p7
-        );
+    }
+
+    if (p0 == 0u && hit_plane && params.geoms_ptr != 0ull) {
+        const GpuGeomStatic gp =
+            reinterpret_cast<const GpuGeomStatic*>(params.geoms_ptr)[plane_geom_idx];
+        p0 = plane_geom_idx + 1u;
+        p1 = __float_as_uint(plane_t);
+        p2 = __float_as_uint(plane_n.x);
+        p3 = __float_as_uint(plane_n.y);
+        p4 = __float_as_uint(plane_n.z);
+        p5 = gp.instance_id;
+        p6 = gp.semantic_id;
     }
 
     if (p0 == 0u) {
@@ -1045,7 +1305,10 @@ extern "C" __global__ void __raygen__camera() {
     const bool want_rgbd = ((params.render_flags & (RENDER_FLAG_RGBD_FP32 | RENDER_FLAG_RGBD_FP16)) != 0u);
     if (want_rgb || want_rgbd) {
         const float3 rgb = pbr_mode
-            ? shade_fast_pbr(handle, env_id, geom_idx, hit_pos_w, hit_t, n_world, ray_dir_w)
+            ? shade_fast_pbr(
+                handle, vis_mask, cell_origin, cell_half, cell_clipped,
+                env_id, geom_idx, hit_pos_w, hit_t, n_world, ray_dir_w
+            )
             : shade_lambertian(env_id, geom_idx, n_world);
         if (want_rgb) {
             float* rgb_out = reinterpret_cast<float*>(params.out_rgb_ptr) + out_idx * 3;
@@ -1152,18 +1415,30 @@ extern "C" __global__ void __raygen__lidar() {
         return;
     }
 
-    if (params.n_geoms == 0u || params.env_ias_handles_ptr == 0ull) {
+    if (params.n_geoms == 0u) {
         if (ranges_out != nullptr) ranges_out[out_idx] = max_range;
         if (inst_out != nullptr) inst_out[out_idx] = 0u;
         return;
     }
 
-    const OptixTraversableHandle handle =
-        reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[env_id >> 3u];
-    if (handle == 0ull) {
-        if (ranges_out != nullptr) ranges_out[out_idx] = max_range;
-        if (inst_out != nullptr) inst_out[out_idx] = 0u;
-        return;
+    float plane_t = t_max;
+    float3 plane_n = make_float3(0.0f, 0.0f, 1.0f);
+    uint32_t plane_geom_idx = 0u;
+    const bool hit_plane = trace_env_planes(
+        env_id, sensor_world.pos, dir_world, t_min, t_max, 0xFFFFFFFFu, false,
+        plane_t, plane_n, plane_geom_idx
+    );
+    const float trace_t_max = hit_plane ? plane_t : t_max;
+
+    uint32_t tlas_idx = 0u;
+    OptixVisibilityMask vis_mask = 1u;
+    float3 cell_origin = make_float3(0.0f, 0.0f, 0.0f);
+    float3 cell_half = make_float3(0.0f, 0.0f, 0.0f);
+    bool cell_clipped = false;
+    OptixTraversableHandle handle = 0ull;
+    if (params.n_tlas_geoms > 0u && params.env_ias_handles_ptr != 0ull) {
+        get_env_cell(env_id, tlas_idx, vis_mask, cell_origin, cell_half, cell_clipped);
+        handle = reinterpret_cast<const OptixTraversableHandle*>(params.env_ias_handles_ptr)[tlas_idx];
     }
 
     uint32_t p0 = 0u;
@@ -1175,20 +1450,38 @@ extern "C" __global__ void __raygen__lidar() {
     uint32_t p6 = 0u;
     uint32_t p7 = 0u;
 
-    optixTrace(
-        handle,
-        sensor_world.pos,
-        dir_world,
-        t_min,
-        t_max,
-        0.0f,
-        static_cast<OptixVisibilityMask>(1u << (env_id & 7u)),
-        OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-        0u,
-        1u,
-        0u,
-        p0, p1, p2, p3, p4, p5, p6, p7
-    );
+    float ray_t_min = t_min;
+    float ray_t_max = trace_t_max;
+    const bool trace_tlas = (handle != 0ull)
+        && (!cell_clipped
+            || clip_ray_aabb_sym(
+                sensor_world.pos, dir_world, cell_half, t_min, trace_t_max, ray_t_min, ray_t_max
+            ));
+
+    if (trace_tlas) {
+        optixTrace(
+            handle,
+            add3(sensor_world.pos, cell_origin),
+            dir_world,
+            ray_t_min,
+            ray_t_max,
+            0.0f,
+            vis_mask,
+            OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+            0u,
+            1u,
+            0u,
+            p0, p1, p2, p3, p4, p5, p6, p7
+        );
+    }
+
+    if (p0 == 0u && hit_plane && params.geoms_ptr != 0ull) {
+        const GpuGeomStatic gp =
+            reinterpret_cast<const GpuGeomStatic*>(params.geoms_ptr)[plane_geom_idx];
+        p0 = plane_geom_idx + 1u;
+        p1 = __float_as_uint(plane_t);
+        p5 = gp.instance_id;
+    }
 
     if (p0 == 0u) {
         if (ranges_out != nullptr) ranges_out[out_idx] = max_range;

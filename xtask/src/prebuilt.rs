@@ -575,7 +575,7 @@ mod tests {
         root.join("target")
             .join(profile)
             .join("build")
-            .join(format!("nvml-sys-{hash}"))
+            .join(format!("nv-ml-sys-{hash}"))
             .join("out")
     }
 
@@ -585,7 +585,7 @@ mod tests {
     fn newer_incomplete_out_dir_is_rejected_for_an_older_complete_one() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_complete");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         let complete = build_out(&root, "debug", "aaaa0000aaaa0000");
         write_complete_set(&complete, "complete");
         set_mtime(&complete.join("nvml_manifest.json"), 1_700_000_000);
@@ -597,9 +597,9 @@ mod tests {
         let staged_root = root.join("staged");
         let msg = stage_dir_internal(&root, &root.join("target"), &staged_root, HOST, Some(HOST))
             .expect("stage");
-        assert!(msg.contains("nvml-sys (4 files)"), "{msg}");
+        assert!(msg.contains("nv-ml-sys (4 files)"), "{msg}");
         assert!(msg.contains("no nvml_manifest.json"), "{msg}");
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(HOST);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(HOST);
         assert_eq!(
             std::fs::read_to_string(dst.join("nvml_types.rs")).expect("read"),
             "// complete nvml_types.rs"
@@ -611,7 +611,7 @@ mod tests {
     fn a_promised_file_missing_from_the_out_dir_fails_and_stages_nothing() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_interrupted");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         let out = build_out(&root, "debug", "cccc2222cccc2222");
         write_complete_set(&out, "partial");
         let staged_root = root.join("staged");
@@ -620,7 +620,7 @@ mod tests {
         let err = stage_dir_internal(&root, &root.join("target"), &staged_root, HOST, Some(HOST))
             .expect_err("missing shims must fail");
         assert!(err.contains("lists missing file(s) nvml_shims.rs"), "{err}");
-        assert!(!staged_root.join("nvml-sys").exists(), "{err}");
+        assert!(!staged_root.join("nv-ml-sys").exists(), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -628,7 +628,7 @@ mod tests {
     fn builds_that_used_the_prebuilt_fallback_are_not_candidates() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_fallback");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         let out = build_out(&root, "debug", "ffff5555ffff5555");
         write_complete_set(&out, "copied");
         write_manifest(&out, "nvml", nv_bindgen::Origin::Prebuilt, &NVML_FILES);
@@ -644,7 +644,7 @@ mod tests {
     fn only_the_files_the_manifest_lists_are_staged() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_manifest_files");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         let out = build_out(&root, "debug", "1111aaaa1111aaaa");
         write_complete_set(&out, "current");
         // A leftover of an older recipe: a binding artifact the manifest does not promise.
@@ -654,8 +654,8 @@ mod tests {
         let staged_root = root.join("staged");
         let msg = stage_dir_internal(&root, &root.join("target"), &staged_root, HOST, Some(HOST))
             .expect("stage");
-        assert!(msg.contains("nvml-sys (4 files)"), "{msg}");
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(HOST);
+        assert!(msg.contains("nv-ml-sys (4 files)"), "{msg}");
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(HOST);
         assert!(!dst.join("nvml_old_api.rs").exists(), "{msg}");
         assert!(!dst.join("nvml_old_shims.rs").exists(), "{msg}");
         assert!(
@@ -669,10 +669,10 @@ mod tests {
     fn staging_removes_stale_artifacts_and_keeps_other_files() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_stale");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         write_complete_set(&build_out(&root, "debug", "dddd3333dddd3333"), "new");
         let staged_root = root.join("staged");
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(HOST);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(HOST);
         std::fs::create_dir_all(&dst).expect("dst");
         std::fs::write(dst.join("nvml_old_api.rs"), "// stale").expect("write");
         std::fs::write(dst.join("nvml_old_shims.rs"), "// stale").expect("write");
@@ -695,10 +695,10 @@ mod tests {
     fn staging_is_all_or_nothing() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_atomic");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         write_complete_set(&build_out(&root, "debug", "eeee4444eeee4444"), "new");
         let staged_root = root.join("staged");
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(HOST);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(HOST);
         std::fs::create_dir_all(dst.join("nvml_shims.rs")).expect("blocking directory");
         // `nvml_api.rs` sorts before the blocked `nvml_shims.rs`, so a file-by-file copy would
         // already have replaced it.
@@ -753,12 +753,12 @@ mod tests {
     fn stage_dir_copies_binding_artifacts_and_skips_unrelated_files() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_test");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
         let out_dir = root
             .join("target")
             .join("debug")
             .join("build")
-            .join("nvml-sys-0123456789abcdef")
+            .join("nv-ml-sys-0123456789abcdef")
             .join("out");
         std::fs::create_dir_all(&out_dir).expect("out dir");
         write_complete_set(&out_dir, "host");
@@ -769,9 +769,9 @@ mod tests {
         let staged_root = root.join("staged");
         let msg = stage_dir_internal(&root, &root.join("target"), &staged_root, HOST, Some(HOST))
             .expect("stage");
-        assert!(msg.contains("nvml-sys (4 files)"), "{msg}");
+        assert!(msg.contains("nv-ml-sys (4 files)"), "{msg}");
 
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(HOST);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(HOST);
         for name in [
             "nvml_types.rs",
             "nvml_api.rs",
@@ -788,7 +788,7 @@ mod tests {
     fn foreign_target_ignores_newer_host_artifacts() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_foreign_test");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
 
         let host = "x86_64-pc-windows-msvc";
         let foreign = "aarch64-unknown-linux-gnu";
@@ -799,7 +799,7 @@ mod tests {
             .join(foreign)
             .join("release")
             .join("build")
-            .join("nvml-sys-aaaa1111bbbb2222")
+            .join("nv-ml-sys-aaaa1111bbbb2222")
             .join("out");
         std::fs::create_dir_all(&foreign_out).expect("foreign out dir");
         std::fs::write(
@@ -833,7 +833,7 @@ mod tests {
             .join("target")
             .join("debug")
             .join("build")
-            .join("nvml-sys-cccc3333dddd4444")
+            .join("nv-ml-sys-cccc3333dddd4444")
             .join("out");
         std::fs::create_dir_all(&host_out).expect("host out dir");
         std::fs::write(host_out.join("nvml_types.rs"), "// host content newer").expect("write");
@@ -857,9 +857,9 @@ mod tests {
             Some(host),
         )
         .expect("stage foreign");
-        assert!(msg.contains("nvml-sys (4 files)"), "{msg}");
+        assert!(msg.contains("nv-ml-sys (4 files)"), "{msg}");
 
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(foreign);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(foreign);
         let content = std::fs::read_to_string(dst.join("nvml_types.rs")).expect("read staged");
         assert_eq!(
             content, "// aarch64 foreign content",
@@ -873,7 +873,7 @@ mod tests {
     fn foreign_target_rejects_when_only_host_build_exists() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_missing_foreign_test");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
 
         let host = "x86_64-pc-windows-msvc";
         let foreign = "riscv64gc-unknown-linux-gnu";
@@ -882,7 +882,7 @@ mod tests {
             .join("target")
             .join("debug")
             .join("build")
-            .join("nvml-sys-1234567890abcdef")
+            .join("nv-ml-sys-1234567890abcdef")
             .join("out");
         std::fs::create_dir_all(&host_out).expect("host out dir");
         std::fs::write(host_out.join("nvml_types.rs"), "// host content").expect("write");
@@ -902,7 +902,7 @@ mod tests {
         );
         assert!(
             !staged_root
-                .join("nvml-sys")
+                .join("nv-ml-sys")
                 .join("prebuilt")
                 .join(foreign)
                 .exists()
@@ -915,13 +915,13 @@ mod tests {
     fn custom_target_dir_staged() {
         let root = unique_test_dir("nv_rs_xtask_prebuilt_custom_target_dir_test");
         std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(root.join("crates").join("nvml-sys")).expect("crate dir");
+        std::fs::create_dir_all(root.join("crates").join("nv-ml-sys")).expect("crate dir");
 
         let custom_target = root.join("custom_target_dir");
         let out_dir = custom_target
             .join("debug")
             .join("build")
-            .join("nvml-sys-0123456789abcdef")
+            .join("nv-ml-sys-0123456789abcdef")
             .join("out");
         std::fs::create_dir_all(&out_dir).expect("out dir");
         std::fs::write(
@@ -938,9 +938,9 @@ mod tests {
         let host = "x86_64-pc-windows-msvc";
         let msg = stage_dir_internal(&root, &custom_target, &staged_root, host, Some(host))
             .expect("stage custom target dir");
-        assert!(msg.contains("nvml-sys (4 files)"), "{msg}");
+        assert!(msg.contains("nv-ml-sys (4 files)"), "{msg}");
 
-        let dst = staged_root.join("nvml-sys").join("prebuilt").join(host);
+        let dst = staged_root.join("nv-ml-sys").join("prebuilt").join(host);
         let content = std::fs::read_to_string(dst.join("nvml_types.rs")).expect("read staged");
         assert_eq!(content, "// custom target dir content");
 

@@ -2264,6 +2264,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-rs"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "cuda-core",
+ "nv-api",
+ "nv-comp",
+ "nv-cublas",
+ "nv-cuda-ext",
+ "nv-cudnn",
+ "nv-cufft",
+ "nv-cufile",
+ "nv-cupti",
+ "nv-curand",
+ "nv-cusolver",
+ "nv-cusparse",
+ "nv-dec",
+ "nv-enc",
+ "nv-jpeg",
+ "nv-kit",
+ "nv-loader",
+ "nv-ml",
+ "nv-nccl",
+ "nv-ngx",
+ "nv-npp",
+ "nv-ofa",
+ "nv-optix",
+ "nv-rtc",
+ "nv-wgpu",
+]
+
+[[package]]
 name = "nv-rtc"
 version = "0.1.0"
 dependencies = [

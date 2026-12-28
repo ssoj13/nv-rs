@@ -7,6 +7,12 @@ and this workspace adheres to [Semantic Versioning](https://semver.org/spec/v2.0
 
 ## [Unreleased]
 
+### 2026-12-28 — Umbrella crate `nv-rs`, Lean-verified PTX in `nv-kit`, `xtask publish-plan`, examples, and CI hardening
+
+- **Lean 4 verified PTX wired into `nv-kit`**: Embedded the `sm_75` PTX compiled from `device/verified-kernels` (`14.7 KiB`, `0 trap` instructions, 37 `mir.assert` bounds checks elided, zero Lean dependency for crates.io consumers) in `crates/nv-kit/src/verified_ptx.rs` and wired `FftBloomPass` (`crates/nv-kit/src/fft_bloom.rs`) to execute the formally proven `compute_psf_norm`, `normalize_psf_spectrum`, and `freq_mul_psf_plane` kernels directly in production (verified end-to-end on RTX 3080 Ti).
+- **Umbrella crate `crates/nv-rs` & runnable `examples/`**: Added publishable facade crate `nv-rs` re-exporting `cuda-core`, `cuda-bindings`, and all 23 safe `nv-*` crates behind opt-in features (`default = ["loader", "cuda-ext"]`, bundles `math`, `media`, `graphics`, `telemetry`), bringing the workspace to 48 publishable crates. Added runnable examples under `examples/` for `nv-cublas` (`sgemm`), `nv-cufft` (`fft2d`), `nv-rtc` (`saxpy`), `nv-wgpu` (`wgpu_interop`), and `nv-optix` (`optix_triangle`).
+- **`cargo xtask publish-plan` & CI gates**: Added deterministic Kahn topological publish-wave planner and crates.io metadata/git-dep validator (`xtask/src/publish_plan.rs`, 48 crates in 5 waves, 0 issues) and wired `publish-plan --check`, `nv-rs --all-features` clippy, `python/nv-py` clippy, and full-workspace `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` (including `nv-npp-sys`) into `.github/workflows/ci.yml`. Updated `docs/slides/architecture-spine.svg`, docs, `xtask` test fixtures, and bumped `gpu-info-rs` to `0.1.6`.
+
 ### 2026-12-28 — Unified `nv-*` namespace, crates.io readiness, cuBLAS leases, cuBLASLt version gate, and Lean 4 `#[verify]` pilot
 
 - **Unified `nv-*` namespace & crates.io metadata**: Renamed all 47 publishable workspace crates under the `nv-*` prefix (`nv-cuda-ext`, `nv-optix`, `nv-cublas`, `nv-cublas-sys`, `nv-cublaslt-sys`, `nv-api`, `nv-ml`, `nv-demo`, etc.; `nv-demo` set to `publish = true`; internal `nv-bindgen-fixture`, `xtask`, `device/*`, `python/*` remain `publish = false`) with complete crates.io metadata (`authors`, `homepage`, `documentation`, `readme`, `keywords`, `categories`, `exclude = ["AGENTS.md"]`, `[package.metadata.docs.rs]`). All 47 compressed `.crate` packages build cleanly under `10 MiB` (largest: `nv-npp-sys` at `0.41 MiB`).

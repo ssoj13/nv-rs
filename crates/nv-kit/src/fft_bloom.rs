@@ -284,54 +284,6 @@ extern "C" __global__ void generate_aperture_psf(
     psf[(size_t)y * (size_t)fft_w + (size_t)x] = val;
 }
 
-extern "C" __global__ void compute_psf_norm(
-    const float2* __restrict__ psf_freq,
-    float* __restrict__ out_norm,
-    float inv_fft_elems
-) {
-    if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        float dc = fmaxf(psf_freq[0].x, 1e-12f);
-        out_norm[0] = inv_fft_elems / dc;
-    }
-}
-
-extern "C" __global__ void normalize_psf_spectrum(
-    float2* __restrict__ psf_freq,
-    const float* __restrict__ norm_ptr,
-    unsigned int half_w,
-    unsigned int fft_h
-) {
-    unsigned int kx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int ky = blockIdx.y * blockDim.y + threadIdx.y;
-    if (kx >= half_w || ky >= fft_h) return;
-
-    float norm = __ldg(norm_ptr);
-    size_t idx = (size_t)ky * (size_t)half_w + (size_t)kx;
-    float2 h = psf_freq[idx];
-    psf_freq[idx] = make_float2(h.x * norm, h.y * norm);
-}
-
-extern "C" __global__ void freq_mul_psf(
-    float2* __restrict__ freq_planes,
-    const float2* __restrict__ psf_freq,
-    unsigned int half_w,
-    unsigned int fft_h
-) {
-    unsigned int kx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int ky = blockIdx.y * blockDim.y + threadIdx.y;
-    if (kx >= half_w || ky >= fft_h) return;
-
-    size_t idx = (size_t)ky * (size_t)half_w + (size_t)kx;
-    size_t plane_stride = (size_t)half_w * (size_t)fft_h;
-    float2 h = __ldg(&psf_freq[idx]);
-
-    for (int c = 0; c < 3; ++c) {
-        size_t p_idx = (size_t)c * plane_stride + idx;
-        float2 f = freq_planes[p_idx];
-        freq_planes[p_idx] = make_float2(f.x * h.x - f.y * h.y, f.x * h.y + f.y * h.x);
-    }
-}
-
 static __forceinline__ __device__ float bilerp_plane(
     const float* __restrict__ plane,
     unsigned int fft_w,
@@ -530,19 +482,21 @@ pub struct FftBloomPass {
     state: Option<BloomState>,
     scratch: Scratch,
     _module: Arc<Module>,
+    _verified_module: Arc<Module>,
     fn_bright_pass: Function,
     fn_bright_pass_f16: Function,
     fn_gen_psf: Function,
     fn_compute_psf_norm: Function,
     fn_normalize_psf: Function,
-    fn_freq_mul: Function,
+    fn_freq_mul_plane: Function,
     fn_composite: Function,
     fn_composite_f16: Function,
 }
 
 impl FftBloomPass {
-    /// Compiles the NVRTC bloom kernels (through the shared on-disk PTX cache) and initializes the
-    /// cuFFT workspace scratch pool.
+    /// Compiles the 2D NVRTC bloom kernels (through the shared on-disk PTX cache), loads the
+    /// Lean 4 formally verified 1D spectrum kernels from [`crate::verified_ptx`], and initializes
+    /// the cuFFT workspace scratch pool.
     pub fn new(cuda: &Arc<CudaContext>) -> Result<Self, String> {
         let module = crate::gpu_export::load_ptx_cached(
             FFT_BLOOM_CU,
@@ -555,6 +509,7 @@ impl FftBloomPass {
                     .map_err(|e| format!("cuModuleLoadData(fft_bloom) failed: {e}"))
             },
         )?;
+        let verified_module = crate::verified_ptx::load_verified_module(cuda)?;
         let fn_bright_pass = module
             .load_function("bright_pass_extract")
             .map_err(|e| format!("load_function bright_pass_extract failed: {e}"))?;
@@ -564,15 +519,15 @@ impl FftBloomPass {
         let fn_gen_psf = module
             .load_function("generate_aperture_psf")
             .map_err(|e| format!("load_function generate_aperture_psf failed: {e}"))?;
-        let fn_compute_psf_norm = module
+        let fn_compute_psf_norm = verified_module
             .load_function("compute_psf_norm")
-            .map_err(|e| format!("load_function compute_psf_norm failed: {e}"))?;
-        let fn_normalize_psf = module
+            .map_err(|e| format!("load_function verified compute_psf_norm failed: {e}"))?;
+        let fn_normalize_psf = verified_module
             .load_function("normalize_psf_spectrum")
-            .map_err(|e| format!("load_function normalize_psf_spectrum failed: {e}"))?;
-        let fn_freq_mul = module
-            .load_function("freq_mul_psf")
-            .map_err(|e| format!("load_function freq_mul_psf failed: {e}"))?;
+            .map_err(|e| format!("load_function verified normalize_psf_spectrum failed: {e}"))?;
+        let fn_freq_mul_plane = verified_module
+            .load_function("freq_mul_psf_plane")
+            .map_err(|e| format!("load_function verified freq_mul_psf_plane failed: {e}"))?;
         let fn_composite = module
             .load_function("composite_bloom")
             .map_err(|e| format!("load_function composite_bloom failed: {e}"))?;
@@ -586,12 +541,13 @@ impl FftBloomPass {
             cuda: cuda.clone(),
             scratch,
             _module: module,
+            _verified_module: verified_module,
             fn_bright_pass,
             fn_bright_pass_f16,
             fn_gen_psf,
             fn_compute_psf_norm,
             fn_normalize_psf,
-            fn_freq_mul,
+            fn_freq_mul_plane,
             fn_composite,
             fn_composite_f16,
             state: None,
@@ -846,18 +802,38 @@ impl FftBloomPass {
                 .map_err(|e| format!("psf exec_r2c failed: {e}"))?;
 
             // Pre-compute `inv_fft_elems / psf_freq[0].x` into `psf_spatial[0]` (dead after R2C)
-            // and scale `psf_freq` once so `freq_mul_psf` performs zero divisions per frame.
+            // and scale `psf_freq` once using the Lean 4 verified PTX kernels so `freq_mul_psf_plane`
+            // performs zero divisions per frame.
+            let n_complex_usize = (half_w as usize)
+                .checked_mul(fft_h as usize)
+                .ok_or_else(|| "bloom complex plane count overflow".to_owned())?;
+            let n_complex = u32::try_from(n_complex_usize)
+                .map_err(|_| "bloom complex plane count exceeds u32::MAX".to_owned())?;
+            let psf_freq_f32_len = n_complex_usize
+                .checked_mul(2)
+                .ok_or_else(|| "bloom psf_freq f32 length overflow".to_owned())?;
+            let psf_spatial_f32_len = (fft_w as usize)
+                .checked_mul(fft_h as usize)
+                .ok_or_else(|| "bloom psf_spatial f32 length overflow".to_owned())?;
             {
+                crate::verified_ptx::check_psf_norm_contract(
+                    psf_freq_f32_len,
+                    psf_spatial_f32_len,
+                )?;
                 let mut psf_freq_ptr = state.psf_freq.cu_deviceptr();
+                let mut psf_freq_len = psf_freq_f32_len as u64;
                 let mut norm_out_ptr = state.psf_spatial.cu_deviceptr();
+                let mut norm_out_len = psf_spatial_f32_len as u64;
                 let mut inv_n = 1.0f32 / ((fft_w as f32) * (fft_h as f32));
-                let mut norm_args: [*mut c_void; 3] = [
+                let mut norm_args: [*mut c_void; 5] = [
                     (&raw mut psf_freq_ptr).cast(),
+                    (&raw mut psf_freq_len).cast(),
                     (&raw mut norm_out_ptr).cast(),
+                    (&raw mut norm_out_len).cast(),
                     (&raw mut inv_n).cast(),
                 ];
-                // SAFETY: `psf_freq` holds `half_w * fft_h >= 1` complex elements and `psf_spatial`
-                // holds `fft_w * fft_h >= 1` floats; strictly ordered after `psf_plan.exec_r2c`.
+                // SAFETY: Lean 4 `#[launch_contract]` for `compute_psf_norm` verified above;
+                // `psf_freq` and `psf_spatial` stay live across the stream-ordered launch.
                 unsafe {
                     launch_kernel_on_stream(
                         &self.fn_compute_psf_norm,
@@ -867,33 +843,40 @@ impl FftBloomPass {
                         stream,
                         &mut norm_args,
                     )
-                    .map_err(|e| format!("launch compute_psf_norm failed: {e}"))?;
+                    .map_err(|e| format!("launch verified compute_psf_norm failed: {e}"))?;
                 }
             }
             {
+                crate::verified_ptx::check_normalize_psf_contract(
+                    psf_freq_f32_len,
+                    psf_spatial_f32_len,
+                    n_complex,
+                )?;
                 let mut psf_freq_ptr = state.psf_freq.cu_deviceptr();
+                let mut psf_freq_len = psf_freq_f32_len as u64;
                 let mut norm_in_ptr = state.psf_spatial.cu_deviceptr();
-                let mut hw = half_w;
-                let mut fh = fft_h;
-                let mut scale_args: [*mut c_void; 4] = [
+                let mut norm_in_len = psf_spatial_f32_len as u64;
+                let mut n_c = n_complex;
+                let mut scale_args: [*mut c_void; 5] = [
                     (&raw mut psf_freq_ptr).cast(),
+                    (&raw mut psf_freq_len).cast(),
                     (&raw mut norm_in_ptr).cast(),
-                    (&raw mut hw).cast(),
-                    (&raw mut fh).cast(),
+                    (&raw mut norm_in_len).cast(),
+                    (&raw mut n_c).cast(),
                 ];
-                let norm_grid = (half_w.div_ceil(16), fft_h.div_ceil(16), 1);
-                // SAFETY: `psf_freq` holds `half_w * fft_h` complex elements and `norm_in_ptr`
-                // points to the scalar written by `compute_psf_norm` earlier on the same stream.
+                let norm_grid = (n_complex.div_ceil(256), 1, 1);
+                // SAFETY: Lean 4 `#[launch_contract]` for `normalize_psf_spectrum` (block 256x1x1)
+                // verified above; strictly ordered after `compute_psf_norm` on the same stream.
                 unsafe {
                     launch_kernel_on_stream(
                         &self.fn_normalize_psf,
                         norm_grid,
-                        block,
+                        (256, 1, 1),
                         0,
                         stream,
                         &mut scale_args,
                     )
-                    .map_err(|e| format!("launch normalize_psf_spectrum failed: {e}"))?;
+                    .map_err(|e| format!("launch verified normalize_psf_spectrum failed: {e}"))?;
                 }
             }
             state.cached_psf_key = Some(psf_key);
@@ -942,24 +925,54 @@ impl FftBloomPass {
             .exec_r2c(stream, &state.real_buf, &mut state.freq_buf)
             .map_err(|e| format!("bloom exec_r2c failed: {e}"))?;
 
-        // 4. Multiply all 3 RGB spectra by the pre-normalized PSF spectrum.
+        // 4. Multiply all 3 RGB spectra by the pre-normalized PSF spectrum using the Lean 4
+        // verified `freq_mul_psf_plane` kernel (zero runtime bounds checks).
         {
-            let mut freq_ptr = state.freq_buf.cu_deviceptr();
+            let n_complex_usize = (half_w as usize)
+                .checked_mul(fft_h as usize)
+                .ok_or_else(|| "bloom complex plane count overflow".to_owned())?;
+            let n_complex = u32::try_from(n_complex_usize)
+                .map_err(|_| "bloom complex plane count exceeds u32::MAX".to_owned())?;
+            let plane_f32_len = n_complex_usize
+                .checked_mul(2)
+                .ok_or_else(|| "bloom plane f32 length overflow".to_owned())?;
+            let plane_bytes = (n_complex_usize as u64)
+                .checked_mul(8)
+                .ok_or_else(|| "bloom plane byte stride overflow".to_owned())?;
+            crate::verified_ptx::check_freq_mul_plane_contract(
+                plane_f32_len,
+                plane_f32_len,
+                n_complex,
+            )?;
+            let base_freq_ptr = state.freq_buf.cu_deviceptr();
             let mut psf_freq_ptr = state.psf_freq.cu_deviceptr();
-            let mut hw = half_w;
-            let mut fh = fft_h;
-            let mut args: [*mut c_void; 4] = [
-                (&raw mut freq_ptr).cast(),
-                (&raw mut psf_freq_ptr).cast(),
-                (&raw mut hw).cast(),
-                (&raw mut fh).cast(),
-            ];
-            let grid = (half_w.div_ceil(16), fft_h.div_ceil(16), 1);
-            // SAFETY: `fn_freq_mul` takes `(float2*, const float2*, u32, u32)` and both
-            // buffers are sized for `half_w * fft_h` complex elements (3 planes for `freq_buf`).
-            unsafe {
-                launch_kernel_on_stream(&self.fn_freq_mul, grid, block, 0, stream, &mut args)
-                    .map_err(|e| format!("launch freq_mul_psf failed: {e}"))?;
+            let mut psf_freq_len = plane_f32_len as u64;
+            let mut plane_len = plane_f32_len as u64;
+            let mut n_c = n_complex;
+            let grid_1d = (n_complex.div_ceil(256), 1, 1);
+            for plane in 0..3u64 {
+                let mut plane_ptr = base_freq_ptr + plane * plane_bytes;
+                let mut args: [*mut c_void; 5] = [
+                    (&raw mut plane_ptr).cast(),
+                    (&raw mut plane_len).cast(),
+                    (&raw mut psf_freq_ptr).cast(),
+                    (&raw mut psf_freq_len).cast(),
+                    (&raw mut n_c).cast(),
+                ];
+                // SAFETY: Lean 4 `#[launch_contract]` for `freq_mul_psf_plane` (block 256x1x1)
+                // verified above; `freq_buf` holds `3 * n_complex` `Complex32` (8 B each) and
+                // `psf_freq` holds `n_complex` `Complex32`.
+                unsafe {
+                    launch_kernel_on_stream(
+                        &self.fn_freq_mul_plane,
+                        grid_1d,
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )
+                    .map_err(|e| format!("launch verified freq_mul_psf_plane failed: {e}"))?;
+                }
             }
         }
 
@@ -1128,9 +1141,6 @@ mod tests {
             "bright_pass_extract",
             "bright_pass_extract_f16",
             "generate_aperture_psf",
-            "compute_psf_norm",
-            "normalize_psf_spectrum",
-            "freq_mul_psf",
             "composite_bloom",
             "composite_bloom_f16",
         ] {
@@ -1158,9 +1168,6 @@ mod tests {
             "bright_pass_extract",
             "bright_pass_extract_f16",
             "generate_aperture_psf",
-            "compute_psf_norm",
-            "normalize_psf_spectrum",
-            "freq_mul_psf",
             "composite_bloom",
             "composite_bloom_f16",
         ] {
@@ -1169,5 +1176,47 @@ mod tests {
                 "compiled fft_bloom.cu PTX missing kernel symbol {entry}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA/cuFFT/NVRTC GPU runtime"]
+    fn fft_bloom_verified_ptx_runs_end_to_end_on_gpu() {
+        let cuda = CudaContext::new(0).expect("CUDA device 0");
+        let stream = cuda.default_stream();
+        let mut pass = FftBloomPass::new(&cuda).expect("FftBloomPass::new with verified PTX");
+        let (w, h) = (128u32, 128u32);
+        let mut host = vec![0.0f32; (w * h * 4) as usize];
+        // Bright impulse at center pixel (64, 64) to trigger diffraction bloom halo.
+        let center = ((64 * w + 64) * 4) as usize;
+        host[center] = 50.0;
+        host[center + 1] = 25.0;
+        host[center + 2] = 10.0;
+        host[center + 3] = 1.0;
+
+        let dev = DeviceBuffer::from_host(&stream, &host).expect("upload impulse");
+        // SAFETY: `dev` holds `w * h * 4` f32s (`w * h` float4 pixels) on `cuda` and stays live
+        // until `stream.synchronize()` below.
+        unsafe {
+            pass.apply(&stream, dev.cu_deviceptr(), w, h, 1.0, 0.5, 6)
+                .expect("FftBloomPass::apply with Lean-verified spectrum kernels");
+        }
+        stream.synchronize().expect("sync bloom stream");
+        let out = dev.to_host_vec(&stream).expect("download bloomed image");
+        // Neighboring pixel (66, 64) must receive finite positive diffraction halo energy.
+        let halo = ((64 * w + 66) * 4) as usize;
+        assert!(
+            out[halo].is_finite() && out[halo] > 0.0,
+            "expected red halo, got {}",
+            out[halo]
+        );
+        assert!(
+            out[halo + 1].is_finite() && out[halo + 1] > 0.0,
+            "expected green halo, got {}",
+            out[halo + 1]
+        );
+        assert!(
+            out[halo] > out[halo + 1],
+            "halo should preserve R > G ratio"
+        );
     }
 }

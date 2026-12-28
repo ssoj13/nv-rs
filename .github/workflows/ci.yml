@@ -45,6 +45,9 @@ jobs:
       - name: Check Python stubs
         run: cargo run -p xtask -- py-stubs check
 
+      - name: Check crates.io publish plan and metadata
+        run: cargo run -p xtask -- publish-plan --check
+
       - name: Python stub sync test
         run: python -m unittest python/nv-py/tests/test_stub_sync.py -v
 
@@ -91,6 +94,17 @@ jobs:
 
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (nv-rs umbrella all-features)
+        run: cargo clippy -p nv-rs --all-features --all-targets -- -D warnings
+
+      - name: Clippy (python/nv-py)
+        run: cargo clippy --manifest-path python/nv-py/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rustdoc (workspace)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
 
       - name: Test (workspace)
         run: cargo test --workspace

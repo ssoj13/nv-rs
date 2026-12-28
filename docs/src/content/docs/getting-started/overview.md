@@ -67,7 +67,7 @@ Every library in `nv-rs` follows the same two-phase lifecycle:
 ### 2. Run Time: `nv-loader` (No Surprise Panics)
 
 - Instead of forcing the OS dynamic linker to resolve every vendor DLL/SO when your executable starts, `*-sys` crates load libraries on demand through [`nv-loader`](/nv-rs/core/nv-loader/).
-- If a DLL or `.so` is missing on the user's machine (for example, `nvenc` on a headless node without video drivers, or `nvapi` on a non-NVIDIA GPU), you get a clean, typed `Err` you can handle gracefully — never an unhandled startup crash or panic.
+- If a DLL or `.so` is missing on the user's machine (for example, `nv-enc` on a headless node without video drivers, or `nv-api` on a non-NVIDIA GPU), you get a clean, typed `Err` you can handle gracefully — never an unhandled startup crash or panic.
 - **Intentional exception:** `nv-ngx-sys` (DLSS / NGX) is statically linked against the NGX SDK library where required by the NGX integration model, while still exposing safe DLSS-SR / DLSS-RR wrappers.
 
 ---
@@ -95,7 +95,7 @@ You never have to swallow the whole workspace at once. Pick the layer that match
 | **Windows** | `x86_64`, `aarch64` |
 | **Linux** | `x86_64`, `aarch64` |
 
-OS-specific libraries are scoped to their native platforms (for example, `nvapi` on Windows; `cufile` and `nccl` on Linux).
+OS-specific libraries are scoped to their native platforms (for example, `nv-api` on Windows; `nv-cufile` and `nv-nccl` on Linux).
 
 ---
 

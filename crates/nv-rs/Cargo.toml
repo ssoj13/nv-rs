@@ -1,0 +1,87 @@
+[package]
+name = "nv-rs"
+description = "Umbrella crate re-exporting the nv-rs NVIDIA CUDA, OptiX, cuBLAS, cuFFT, cuDNN, NVENC, NGX, and wgpu interop ecosystem behind opt-in features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-rs"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "optix", "gpu", "wgpu"]
+categories = ["hardware-support", "graphics", "science"]
+exclude = ["AGENTS.md"]
+
+[lib]
+name = "nv_rs"
+path = "src/nv_rs.rs"
+
+[features]
+default = ["loader", "cuda-ext"]
+loader = ["dep:nv-loader"]
+cuda-ext = ["dep:nv-cuda-ext"]
+optix = ["dep:nv-optix"]
+cublas = ["dep:nv-cublas"]
+cufft = ["dep:nv-cufft"]
+curand = ["dep:nv-curand"]
+cusolver = ["dep:nv-cusolver"]
+cusparse = ["dep:nv-cusparse"]
+cudnn = ["dep:nv-cudnn"]
+comp = ["dep:nv-comp"]
+cufile = ["dep:nv-cufile"]
+nccl = ["dep:nv-nccl"]
+rtc = ["dep:nv-rtc"]
+cupti = ["dep:nv-cupti"]
+ml = ["dep:nv-ml"]
+api = ["dep:nv-api"]
+enc = ["dep:nv-enc"]
+dec = ["dep:nv-dec"]
+ofa = ["dep:nv-ofa"]
+npp = ["dep:nv-npp"]
+jpeg = ["dep:nv-jpeg"]
+ngx = ["dep:nv-ngx"]
+wgpu = ["dep:nv-wgpu"]
+kit = ["dep:nv-kit"]
+kit-ngx = ["kit", "nv-kit/ngx"]
+kit-wgpu = ["kit", "nv-kit/wgpu"]
+math = ["cublas", "cufft", "curand", "cusolver", "cusparse"]
+media = ["enc", "dec", "ofa", "jpeg", "npp"]
+graphics = ["optix", "wgpu", "rtc"]
+telemetry = ["ml", "cupti"]
+
+[dependencies]
+cuda-core.workspace = true
+cuda-bindings.workspace = true
+nv-loader = { version = "0.1.0", path = "../nv-loader", optional = true }
+nv-cuda-ext = { version = "0.1.0", path = "../nv-cuda-ext", optional = true }
+nv-optix = { version = "0.1.0", path = "../nv-optix", optional = true }
+nv-cublas = { version = "0.1.0", path = "../nv-cublas", optional = true }
+nv-cufft = { version = "0.1.0", path = "../nv-cufft", optional = true }
+nv-curand = { version = "0.1.0", path = "../nv-curand", optional = true }
+nv-cusolver = { version = "0.1.0", path = "../nv-cusolver", optional = true }
+nv-cusparse = { version = "0.1.0", path = "../nv-cusparse", optional = true }
+nv-cudnn = { version = "0.1.0", path = "../nv-cudnn", optional = true }
+nv-comp = { version = "0.1.0", path = "../nv-comp", optional = true }
+nv-cufile = { version = "0.1.0", path = "../nv-cufile", optional = true }
+nv-nccl = { version = "0.1.0", path = "../nv-nccl", optional = true }
+nv-rtc = { version = "0.1.0", path = "../nv-rtc", optional = true }
+nv-cupti = { version = "0.1.0", path = "../nv-cupti", optional = true }
+nv-ml = { version = "0.1.0", path = "../nv-ml", optional = true }
+nv-api = { version = "0.1.0", path = "../nv-api", optional = true }
+nv-enc = { version = "0.1.0", path = "../nv-enc", optional = true }
+nv-dec = { version = "0.1.0", path = "../nv-dec", optional = true }
+nv-ofa = { version = "0.1.0", path = "../nv-ofa", optional = true }
+nv-npp = { version = "0.1.0", path = "../nv-npp", optional = true }
+nv-jpeg = { version = "0.1.0", path = "../nv-jpeg", optional = true }
+nv-ngx = { version = "0.1.0", path = "../nv-ngx", optional = true }
+nv-wgpu = { version = "0.1.0", path = "../nv-wgpu", optional = true }
+nv-kit = { version = "0.1.0", path = "../nv-kit", optional = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

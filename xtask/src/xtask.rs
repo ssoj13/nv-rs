@@ -34,6 +34,7 @@
 mod atomic_io;
 mod optix_cov;
 mod prebuilt;
+mod publish_plan;
 mod py_stubs;
 mod stage_dlls;
 
@@ -58,6 +59,8 @@ enum Error {
     #[error("{0}")]
     Prebuilt(String),
     #[error("{0}")]
+    PublishPlan(String),
+    #[error("{0}")]
     PyStubs(String),
     #[error("{0}")]
     StageDlls(String),
@@ -75,6 +78,7 @@ commands:
   coverage|c <collect|l, generate|g, check|c, optix|o>   Generate or verify API coverage matrices
   py-stubs|y <generate|g, check|c>                       Generate or verify Python .pyi stubs and docs
   prebuilt|p [--out <dir>] [--target <triple>]           Stage prebuilt sys bindings (alias: stage-prebuilt)
+  publish-plan|pub|u [--check] [--json]                  Print/verify crates.io topological publish waves
   stage-dlls|d --out <dir> [--libs <csv>] [--include-driver] [--dry-run]   Stage runtime DLLs
 
 examples:
@@ -82,6 +86,7 @@ examples:
   cargo xtask c g
   cargo xtask py-stubs generate
   cargo xtask prebuilt --target x86_64-pc-windows-msvc
+  cargo xtask publish-plan --check
   cargo xtask stage-dlls --out dist --libs cufft,nvrtc";
 
 const COVERAGE_HELP: &str = "\
@@ -176,6 +181,9 @@ fn main() -> ExitCode {
         ["py-stubs" | "y", ..] => Err(Error::Usage(PY_STUBS_HELP)),
         ["prebuilt" | "stage-prebuilt" | "p", rest @ ..] => {
             prebuilt::run(&root, rest).map_err(Error::Prebuilt)
+        }
+        ["publish-plan" | "pub" | "u", rest @ ..] => {
+            publish_plan::run(&root, rest).map_err(Error::PublishPlan)
         }
         ["stage-dlls" | "d", rest @ ..] => stage_dlls::run(rest).map_err(Error::StageDlls),
         _ => Err(Error::Usage(HELP)),

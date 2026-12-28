@@ -120,6 +120,8 @@ python bootstrap.py b -p nv-demo # build the full-stack nv-demo showcase
 
 GPU integration tests are marked `#[ignore]` and run via `-- --ignored` (or `python bootstrap.py t --gpu`) on an NVIDIA GPU host.
 
+> **Windows MSVC note (`cuda-bindings 0.5.1` on crates.io):** Every publishable `nv-*` crate declares pure crates.io `cuda-core = "0.5"` and `cuda-bindings = "0.5"`. Upstream `cuda-bindings 0.5.1` on crates.io omitted the Windows MSVC `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main`, which causes 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1` on Windows (Linux builds cleanly). Until NVIDIA publishes `cuda-bindings 0.5.2+`, this workspace (and Windows downstream consumers) applies a temporary `[patch.crates-io]` pointing `cuda-core` and `cuda-bindings` to `https://github.com/NVIDIA/cuda-rust.git` (`branch = "main"`). Once `0.5.2+` ships, drop the two `[patch.crates-io]` lines with zero changes to `nv-*` crates.
+
 ---
 
 ## Interactive RTX Demo (`crates/nv-demo/`)
@@ -129,8 +131,8 @@ A self-contained, 100% open-source interactive OptiX 9 RTX showcase (`crates/nv-
 ![nv-demo Interactive OptiX 9 Showcase and Telemetry](docs/slides/nv-demo-showcase.webp)
 
 - **Classic Procedural OptiX 9 Stage**: Hero analytical SDF fractals (**Mandelbulb**, **Mandelbox**, **KIFS Octahedron** with full TRS transform, spin, and iteration/power/scale controls), scratched metal stage floor (`TriangleMesh` with `random_vertex_access: true`), orbiting dielectric glass satellites, emissive neon accent ring, and dual-GAS **Opacity Micro-Map (`OMM Halo`: `Off | OMM | Any-Hit`)**.
-- **RT, Tensor & CUDA Compute Pipeline**: **Shader Execution Reordering (SER)** (`optixTraverse` / `optixReorder` / `optixInvoke`), **OptiX AI Denoiser**, **NGX DLSS Super Resolution & Ray Reconstruction (DLSS SR/RR)** (optional `ngx` feature with graceful fallback when DLSS DLLs are absent), **`nvrtc`** live `.cu` → PTX shader hot-reload, and **`cufft`** 2D optical diffraction bloom.
-- **Zero-Copy Presentation, Capture & Telemetry**: zero-copy **`nv-wgpu`** CUDA ↔ Vulkan presentation (with panic-free `InteropContext::wait_submission` and `DeviceLost` tracking), **`nvenc`** MP4 and **`nvjpeg`/PNG** still export, compact `egui` control panel with a built-in `glam` orbit/free-fly camera, and live **`nvml` / `cupti` / `GpuPassProfiler` / `NVTX3`** hardware telemetry.
+- **RT, Tensor & CUDA Compute Pipeline**: **Shader Execution Reordering (SER)** (`optixTraverse` / `optixReorder` / `optixInvoke`), **OptiX AI Denoiser**, **NGX DLSS Super Resolution & Ray Reconstruction (DLSS SR/RR)** (optional `ngx` feature with graceful fallback when DLSS DLLs are absent), **`nv-rtc`** live `.cu` → PTX shader hot-reload, and **`nv-cufft`** 2D optical diffraction bloom.
+- **Zero-Copy Presentation, Capture & Telemetry**: zero-copy **`nv-wgpu`** CUDA ↔ Vulkan presentation (with panic-free `InteropContext::wait_submission` and `DeviceLost` tracking), **`nv-enc`** MP4 and **`nv-jpeg`/PNG** still export, compact `egui` control panel with a built-in `glam` orbit/free-fly camera, and live **`nv-ml` / `nv-cupti` / `GpuPassProfiler` / `NVTX3`** hardware telemetry.
 
 > The full analytical pure-CSG world renderer, crowd/traffic/ocean simulator, Flight Lab/Player, 16-channel `.exv` recorder, and desktop studio live in the unified companion repository **`csg-rs`** (`csg-render-optix` headless library + `csg-studio` app + `csg-flight-nav` bridge) so `nv-rs` remains cleanly open-source with zero private git dependencies.
 

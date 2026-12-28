@@ -42,7 +42,19 @@ cargo +1.99.1 test --workspace --lib
 
 - **CI workflow** (`.github/workflows/ci.yml`): Runs five jobs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest)` (full workspace `clippy` + `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). Documentation deploys automatically via `.github/workflows/pages.yml`.
 - **GPU integration tests**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu`, `cargo xtask gpu-test`, or `cargo +1.99.1 test -- --ignored`.
-- **WSL2 / Linux verification**: When modifying Linux-targeted crates (`nccl`, `cufile`, `nv-loader`, `nv-bindgen`, `nv-wgpu`, `ngx`), run `fmt`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace --lib` inside WSL2 or native Linux in addition to Windows.
+- **WSL2 / Linux verification**: When modifying Linux-targeted crates (`nv-nccl`, `nv-cufile`, `nv-loader`, `nv-bindgen`, `nv-wgpu`, `nv-ngx`), run `fmt`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace --lib` inside WSL2 or native Linux in addition to Windows.
+
+:::note[Windows MSVC & `cuda-bindings 0.5.1` on crates.io]
+All 47 publishable `nv-*` crates declare pure crates.io `cuda-core = "0.5"` and `cuda-bindings = "0.5"`. On **Linux**, `cuda-bindings 0.5.1` builds cleanly directly from crates.io. On **Windows MSVC**, `cuda-bindings 0.5.1` omitted the `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main`, causing 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1`. Until NVIDIA publishes `cuda-bindings 0.5.2+`, root `Cargo.toml`, `python/nv-py/Cargo.toml`, and `device/Cargo.toml` (and any Windows downstream workspace consuming `nv-*` from crates.io) carry this temporary patch:
+
+```toml
+[patch.crates-io]
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+```
+
+Once `cuda-bindings 0.5.2+` is published with the MSVC fix, remove those two lines — no changes are needed in any `nv-*` crate.
+:::
 
 ## Coverage Tracking (`cargo xtask coverage`)
 

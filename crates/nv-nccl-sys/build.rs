@@ -69,19 +69,42 @@ fn run() -> Result<(), nv_bindgen::Error> {
         return Ok(());
     }
     println!("cargo::rustc-check-cfg=cfg(nccl_has_device)");
-    if nv_bindgen::has_header(&SPEC, DEVICE_MARKER)? {
-        // Device headers present: any failure to bind them is a real error, never a downgrade.
-        nv_bindgen::generate(&SPEC)?;
-        println!("cargo::rustc-cfg=nccl_has_device");
+    println!("cargo::rerun-if-env-changed=NV_RS_USE_PREBUILT");
+    // When prebuilt bindings are explicitly requested or the local NCCL SDK is absent,
+    // delegate straight to `nv_bindgen::generate` so committed prebuilt bindings load cleanly
+    // and their recorded inventory decides `cfg(nccl_has_device)`.
+    let use_prebuilt = std::env::var_os("NV_RS_USE_PREBUILT")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let has_device = if use_prebuilt {
+        let inv = nv_bindgen::generate(&SPEC)?;
+        inv.headers.iter().any(|h| h.name == DEVICE_MARKER)
     } else {
-        // NCCL < 2.28 (e.g. distro packages) ships only `nccl.h`.
-        println!(
-            "cargo::warning=NCCL without {DEVICE_MARKER} (older than 2.28): binding the host API only; the device API and its tests are compiled out"
-        );
-        nv_bindgen::generate(&LibSpec {
-            headers: &["nccl.h"],
-            ..SPEC
-        })?;
+        match nv_bindgen::has_header(&SPEC, DEVICE_MARKER) {
+            Ok(true) => {
+                // Device headers present: any failure to bind them is a real error, never a downgrade.
+                nv_bindgen::generate(&SPEC)?;
+                true
+            }
+            Ok(false) => {
+                // NCCL < 2.28 (e.g. distro packages) ships only `nccl.h`.
+                println!(
+                    "cargo::warning=NCCL without {DEVICE_MARKER} (older than 2.28): binding the host API only; the device API and its tests are compiled out"
+                );
+                nv_bindgen::generate(&LibSpec {
+                    headers: &["nccl.h"],
+                    ..SPEC
+                })?;
+                false
+            }
+            Err(nv_bindgen::Error::SdkNotFound { .. }) => {
+                let inv = nv_bindgen::generate(&SPEC)?;
+                inv.headers.iter().any(|h| h.name == DEVICE_MARKER)
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    if has_device {
+        println!("cargo::rustc-cfg=nccl_has_device");
     }
     Ok(())
 }

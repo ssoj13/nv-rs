@@ -121,9 +121,68 @@ jobs:
           name: ${{ matrix.target }}
           path: ${{ matrix.archive }}
 
+  python-wheels:
+    name: Python Wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x86_64
+          - os: ubuntu-26.04
+            target: linux-x86_64
+    env:
+      NV_RS_USE_PREBUILT: "1"
+      RUST_MIN_STACK: "67108864"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Install Linux build dependencies
+        if: matrix.os == 'ubuntu-26.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang libclang-dev
+
+      - name: Setup Vulkan Headers
+        uses: ./.github/actions/setup-vulkan-headers
+
+      - name: Setup CUDA Toolkit
+        uses: ./.github/actions/setup-cuda
+
+      - name: Fetch pinned OptiX and DLSS SDKs
+        shell: bash
+        run: |
+          python bootstrap.py deps dl --only optix,ngx
+          echo "OPTIX_ROOT=${GITHUB_WORKSPACE}/.sdk/optix" >> "$GITHUB_ENV"
+          echo "NGX_SDK_ROOT=${GITHUB_WORKSPACE}/.sdk/ngx" >> "$GITHUB_ENV"
+
+      - name: Install maturin
+        run: python -m pip install --upgrade "maturin>=1.7,<2.0"
+
+      - name: Build abi3-py311 wheel (Windows)
+        if: matrix.os == 'windows-latest'
+        run: maturin build --release --manifest-path python/nv-py/Cargo.toml --out wheels
+
+      - name: Build abi3-py311 wheel (Linux)
+        if: matrix.os == 'ubuntu-26.04'
+        run: maturin build --release --compatibility linux --manifest-path python/nv-py/Cargo.toml --out wheels
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: wheels/*.whl
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, python-wheels]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     permissions:
@@ -140,4 +199,5 @@ jobs:
           files: |
             nv-demo-windows-x86_64.zip
             nv-demo-linux-x86_64.tgz
+            *.whl
           generate_release_notes: true

@@ -1,0 +1,41 @@
+{
+  "lib": "nvrtc",
+  "headers": [
+    {
+      "name": "nvrtc.h",
+      "sha256": "8d0373dc86a2c68528ddd13247204c82df670636383a0fe7f31b791195181f9d"
+    }
+  ],
+  "symbols": [
+    "nvrtcAddNameExpression",
+    "nvrtcCompileProgram",
+    "nvrtcCreateProgram",
+    "nvrtcDestroyProgram",
+    "nvrtcGetBundledHeadersInfo",
+    "nvrtcGetCUBIN",
+    "nvrtcGetCUBINSize",
+    "nvrtcGetErrorString",
+    "nvrtcGetLTOIR",
+    "nvrtcGetLTOIRSize",
+    "nvrtcGetLoweredName",
+    "nvrtcGetNumSupportedArchs",
+    "nvrtcGetOptiXIR",
+    "nvrtcGetOptiXIRSize",
+    "nvrtcGetPCHCreateStatus",
+    "nvrtcGetPCHHeapSize",
+    "nvrtcGetPCHHeapSizeRequired",
+    "nvrtcGetPTX",
+    "nvrtcGetPTXSize",
+    "nvrtcGetProgramLog",
+    "nvrtcGetProgramLogSize",
+    "nvrtcGetSupportedArchs",
+    "nvrtcGetTileIR",
+    "nvrtcGetTileIRSize",
+    "nvrtcInstallBundledHeaders",
+    "nvrtcRemoveBundledHeaders",
+    "nvrtcSetFlowCallback",
+    "nvrtcSetPCHHeapSize",
+    "nvrtcVersion"
+  ],
+  "unshimmed": []
+}

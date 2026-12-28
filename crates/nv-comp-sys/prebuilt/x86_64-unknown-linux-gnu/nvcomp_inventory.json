@@ -1,0 +1,193 @@
+{
+  "lib": "nvcomp",
+  "headers": [
+    {
+      "name": "nvcomp.h",
+      "sha256": "122cccc9f722222333014fa45343a38b5f416367350597ae549c096791816ff9"
+    },
+    {
+      "name": "nvcomp_export.h",
+      "sha256": "ea87d6d4ef1452e689c778209480b14cb572dcfde2f679e7b26ac4bd7854b47a"
+    },
+    {
+      "name": "nvcomp/shared_types.h",
+      "sha256": "176d899cde51519d64a6da414f493110185a291f578d1ea045c8e4e730f92dec"
+    },
+    {
+      "name": "nvcomp/version.h",
+      "sha256": "bb8ef03348ab44a8aa50930543e35cbe260ee19ae7aac72ce44d5e83d199ea3d"
+    },
+    {
+      "name": "nvcomp/ans.h",
+      "sha256": "37d9bd6d1b6fc9259ff435b04f3ecc4e0b11816df8256238c94fd74907441baa"
+    },
+    {
+      "name": "nvcomp/bitcomp.h",
+      "sha256": "18df0167b433005c84babf4fb03633211329992db4dd984c5b0e0c1c0c10a2a3"
+    },
+    {
+      "name": "nvcomp/cascaded.h",
+      "sha256": "ec76ac7e27c415afdd1a7af97ffdd36c5d4d0cf3fe0328f610ea2da39cf87517"
+    },
+    {
+      "name": "nvcomp/crc32.h",
+      "sha256": "149fc6ee8e9bd523686c5dbbf13a9af214cd98ef5121632487069475cef486b9"
+    },
+    {
+      "name": "nvcomp/deflate.h",
+      "sha256": "05cbc3f54c4f07679c56ad956cf40bce62f3f1f636cabbc71d5126a7f46630a4"
+    },
+    {
+      "name": "nvcomp/gdeflate.h",
+      "sha256": "8d88d30115dfb660d649b1924686771e79509c3961199e8d0e492f33f10b6571"
+    },
+    {
+      "name": "nvcomp/gzip.h",
+      "sha256": "61b9f70c56059f01b50de16357c4601b19e2fd79faf829a8c460cb37c0a71f41"
+    },
+    {
+      "name": "nvcomp/lz4.h",
+      "sha256": "ec92c71805bbde24ce9334acc076a20f293ce4508091c0be6026c5d88be0eb2a"
+    },
+    {
+      "name": "nvcomp/snappy.h",
+      "sha256": "755062e01df05ef10e30447975660abe5686bbd16f6d302e0dec1d3f7f4e2cd6"
+    },
+    {
+      "name": "nvcomp/zstd.h",
+      "sha256": "d2aadb87c783bd20678f1cc1f8c74e8becc9437719ebbffeaa773a914876727f"
+    },
+    {
+      "name": "nvcomp/native/bitcomp.h",
+      "sha256": "db8bff261f0a410f97c47cc613ecf785855f606b9a734923a9cfc815c86779a4"
+    },
+    {
+      "name": "nvcomp/native/bitcomp_mode.h",
+      "sha256": "3a7954157799e541b75d4ece85e6742670635d6ab86e8208fd2335c91db4ccdd"
+    }
+  ],
+  "symbols": [
+    "bitcompAccelerateRemoteCompression",
+    "bitcompCompressLossless",
+    "bitcompCompressLossy_fp16",
+    "bitcompCompressLossy_fp32",
+    "bitcompCompressLossy_fp64",
+    "bitcompCreatePlan",
+    "bitcompCreatePlanFromCompressedData",
+    "bitcompDestroyPlan",
+    "bitcompGetCompressedInfo",
+    "bitcompGetCompressedSize",
+    "bitcompGetCompressedSizeAsync",
+    "bitcompGetDataTypeFromHandle",
+    "bitcompGetUncompressedSize",
+    "bitcompGetUncompressedSizeFromHandle",
+    "bitcompHostCompressLossless",
+    "bitcompHostCompressLossy_fp16",
+    "bitcompHostCompressLossy_fp32",
+    "bitcompHostCompressLossy_fp64",
+    "bitcompHostPartialUncompress",
+    "bitcompHostUncompress",
+    "bitcompMaxBuflen",
+    "bitcompPartialUncompress",
+    "bitcompSetStream",
+    "bitcompUncompress",
+    "nvcompBatchedANSCompressAsync",
+    "nvcompBatchedANSCompressGetMaxOutputChunkSize",
+    "nvcompBatchedANSCompressGetRequiredAlignments",
+    "nvcompBatchedANSCompressGetTempSize",
+    "nvcompBatchedANSCompressGetTempSizeSync",
+    "nvcompBatchedANSDecompressAsync",
+    "nvcompBatchedANSDecompressGetRequiredAlignments",
+    "nvcompBatchedANSDecompressGetTempSize",
+    "nvcompBatchedANSDecompressGetTempSizeSync",
+    "nvcompBatchedANSGetDecompressSizeAsync",
+    "nvcompBatchedBitcompCompressAsync",
+    "nvcompBatchedBitcompCompressGetMaxOutputChunkSize",
+    "nvcompBatchedBitcompCompressGetRequiredAlignments",
+    "nvcompBatchedBitcompCompressGetTempSize",
+    "nvcompBatchedBitcompCompressGetTempSizeSync",
+    "nvcompBatchedBitcompDecompressAsync",
+    "nvcompBatchedBitcompDecompressGetRequiredAlignments",
+    "nvcompBatchedBitcompDecompressGetTempSize",
+    "nvcompBatchedBitcompDecompressGetTempSizeSync",
+    "nvcompBatchedBitcompGetDecompressSizeAsync",
+    "nvcompBatchedCRC32Async",
+    "nvcompBatchedCRC32GetHeuristicConf",
+    "nvcompBatchedCRC32SearchConf",
+    "nvcompBatchedCascadedCompressAsync",
+    "nvcompBatchedCascadedCompressGetMaxOutputChunkSize",
+    "nvcompBatchedCascadedCompressGetRequiredAlignments",
+    "nvcompBatchedCascadedCompressGetTempSize",
+    "nvcompBatchedCascadedCompressGetTempSizeSync",
+    "nvcompBatchedCascadedDecompressAsync",
+    "nvcompBatchedCascadedDecompressGetRequiredAlignments",
+    "nvcompBatchedCascadedDecompressGetTempSize",
+    "nvcompBatchedCascadedDecompressGetTempSizeSync",
+    "nvcompBatchedCascadedGetDecompressSizeAsync",
+    "nvcompBatchedDeflateCompressAsync",
+    "nvcompBatchedDeflateCompressGetMaxOutputChunkSize",
+    "nvcompBatchedDeflateCompressGetRequiredAlignments",
+    "nvcompBatchedDeflateCompressGetTempSize",
+    "nvcompBatchedDeflateCompressGetTempSizeSync",
+    "nvcompBatchedDeflateDecompressAsync",
+    "nvcompBatchedDeflateDecompressGetRequiredAlignments",
+    "nvcompBatchedDeflateDecompressGetTempSize",
+    "nvcompBatchedDeflateDecompressGetTempSizeSync",
+    "nvcompBatchedDeflateGetDecompressSizeAsync",
+    "nvcompBatchedGdeflateCompressAsync",
+    "nvcompBatchedGdeflateCompressGetMaxOutputChunkSize",
+    "nvcompBatchedGdeflateCompressGetRequiredAlignments",
+    "nvcompBatchedGdeflateCompressGetTempSize",
+    "nvcompBatchedGdeflateCompressGetTempSizeSync",
+    "nvcompBatchedGdeflateDecompressAsync",
+    "nvcompBatchedGdeflateDecompressGetRequiredAlignments",
+    "nvcompBatchedGdeflateDecompressGetTempSize",
+    "nvcompBatchedGdeflateDecompressGetTempSizeSync",
+    "nvcompBatchedGdeflateGetDecompressSizeAsync",
+    "nvcompBatchedGzipCompressAsync",
+    "nvcompBatchedGzipCompressGetMaxOutputChunkSize",
+    "nvcompBatchedGzipCompressGetRequiredAlignments",
+    "nvcompBatchedGzipCompressGetTempSize",
+    "nvcompBatchedGzipCompressGetTempSizeSync",
+    "nvcompBatchedGzipDecompressAsync",
+    "nvcompBatchedGzipDecompressGetRequiredAlignments",
+    "nvcompBatchedGzipDecompressGetTempSize",
+    "nvcompBatchedGzipDecompressGetTempSizeSync",
+    "nvcompBatchedGzipGetDecompressSizeAsync",
+    "nvcompBatchedLZ4CompressAsync",
+    "nvcompBatchedLZ4CompressGetMaxOutputChunkSize",
+    "nvcompBatchedLZ4CompressGetRequiredAlignments",
+    "nvcompBatchedLZ4CompressGetTempSize",
+    "nvcompBatchedLZ4CompressGetTempSizeSync",
+    "nvcompBatchedLZ4DecompressAsync",
+    "nvcompBatchedLZ4DecompressGetRequiredAlignments",
+    "nvcompBatchedLZ4DecompressGetTempSize",
+    "nvcompBatchedLZ4DecompressGetTempSizeSync",
+    "nvcompBatchedLZ4GetDecompressSizeAsync",
+    "nvcompBatchedSnappyCompressAsync",
+    "nvcompBatchedSnappyCompressGetMaxOutputChunkSize",
+    "nvcompBatchedSnappyCompressGetRequiredAlignments",
+    "nvcompBatchedSnappyCompressGetTempSize",
+    "nvcompBatchedSnappyCompressGetTempSizeSync",
+    "nvcompBatchedSnappyDecompressAsync",
+    "nvcompBatchedSnappyDecompressGetRequiredAlignments",
+    "nvcompBatchedSnappyDecompressGetTempSize",
+    "nvcompBatchedSnappyDecompressGetTempSizeSync",
+    "nvcompBatchedSnappyGetDecompressSizeAsync",
+    "nvcompBatchedZstdCompressAsync",
+    "nvcompBatchedZstdCompressGetMaxOutputChunkSize",
+    "nvcompBatchedZstdCompressGetRequiredAlignments",
+    "nvcompBatchedZstdCompressGetTempSize",
+    "nvcompBatchedZstdCompressGetTempSizeSync",
+    "nvcompBatchedZstdDecompressAsync",
+    "nvcompBatchedZstdDecompressGetRequiredAlignments",
+    "nvcompBatchedZstdDecompressGetTempSize",
+    "nvcompBatchedZstdDecompressGetTempSizeSync",
+    "nvcompBatchedZstdGetDecompressSizeAsync",
+    "nvcompGetProperties",
+    "nvcompGetStatusString"
+  ],
+  "unshimmed": [
+    "bitcompMaxBuflen"
+  ]
+}

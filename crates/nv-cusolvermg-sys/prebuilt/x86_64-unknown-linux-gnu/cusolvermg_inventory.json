@@ -1,0 +1,31 @@
+{
+  "lib": "cusolvermg",
+  "headers": [
+    {
+      "name": "cusolverMg.h",
+      "sha256": "792b871fe02b85b91e8d27d7b259497570819365686fde7e2b920be5d38bd573"
+    }
+  ],
+  "symbols": [
+    "cusolverMgCreate",
+    "cusolverMgCreateDeviceGrid",
+    "cusolverMgCreateMatrixDesc",
+    "cusolverMgDestroy",
+    "cusolverMgDestroyGrid",
+    "cusolverMgDestroyMatrixDesc",
+    "cusolverMgDeviceSelect",
+    "cusolverMgGetrf",
+    "cusolverMgGetrf_bufferSize",
+    "cusolverMgGetrs",
+    "cusolverMgGetrs_bufferSize",
+    "cusolverMgPotrf",
+    "cusolverMgPotrf_bufferSize",
+    "cusolverMgPotri",
+    "cusolverMgPotri_bufferSize",
+    "cusolverMgPotrs",
+    "cusolverMgPotrs_bufferSize",
+    "cusolverMgSyevd",
+    "cusolverMgSyevd_bufferSize"
+  ],
+  "unshimmed": []
+}

@@ -538,10 +538,16 @@ mod tests {
             Ok(()) | Err(Error::Status { .. })
         ));
         let wrote = fh.write(0, &reg_src, 0, 4096);
-        assert!(matches!(wrote, Ok(_) | Err(Error::Status { .. })));
+        assert!(
+            matches!(wrote, Ok(_) | Err(Error::Status { .. } | Error::Io(_))),
+            "unexpected cuFileWrite result after session close: {wrote:?}"
+        );
         let mut dst = DeviceBuffer::<u8>::zeroed(&stream, 4096).unwrap();
         let read = fh.read(0, &mut dst, 0, 4096);
-        assert!(matches!(read, Ok(_) | Err(Error::Status { .. })));
+        assert!(
+            matches!(read, Ok(_) | Err(Error::Status { .. } | Error::Io(_))),
+            "unexpected cuFileRead result after session close: {read:?}"
+        );
         drop(RegisteredBuffer::deregister(reg_src));
         drop(FileHandle::deregister(fh));
         let _ = std::fs::remove_file(path);

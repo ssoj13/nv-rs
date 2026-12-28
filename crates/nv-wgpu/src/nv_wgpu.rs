@@ -41,6 +41,7 @@ pub mod buffer;
 pub mod device;
 pub mod error;
 pub mod format;
+pub mod frame_ring;
 mod platform;
 pub mod sync;
 pub mod texture;
@@ -60,6 +61,10 @@ pub use format::{
     COPY_BYTES_PER_ROW_ALIGNMENT, FormatMapping, SUPPORTED_FORMATS, align_up_u32, align_up_u64,
     aligned_row_pitch, aligned_staging_bytes, build_cuda_array_desc, format_mapping,
     validate_copy_layout,
+};
+pub use frame_ring::{
+    CudaWriteSlot, FrameRingDescriptor, FrameRingLayout, FrameTicket, MAX_RING_DEPTH,
+    MIN_RING_DEPTH, SharedFrameRing, validate_frame_ring_descriptor,
 };
 pub use sync::InteropSemaphore;
 pub use texture::{

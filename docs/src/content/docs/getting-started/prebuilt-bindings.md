@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-When SDK headers or `libclang` are not installed on a build host, `nv-bindgen` can fall back to pre-generated bindings instead of running `bindgen` at build time.
+When SDK headers or `libclang` are not installed on a build host, `nv-bindgen` can fall back to pre-generated bindings instead of running `bindgen` at build time. The repository commits complete prebuilt binding sets for **both `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu`** (including Linux-only `nv-cufile-sys` and `nv-nccl-sys`, with `nv-nccl-sys/build.rs` deriving `cfg(nccl_has_device)` from the prebuilt inventory).
 
 ## How Prebuilt Fallback Works
 

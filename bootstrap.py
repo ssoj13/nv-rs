@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import re
@@ -37,6 +38,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 ROOT_DIR = Path(__file__).parent.resolve()
 DEFAULT_SDK_DIR = ROOT_DIR / ".sdk"
+DEFAULT_BENCH_BASELINE = ROOT_DIR / "benches" / "baseline.json"
+BENCH_PACKAGES = ("nv-loader", "nv-cuda-ext", "nv-kit")
 # Single CUDA Toolkit version used for the manual-install hint below. The CI install steps in
 # `.github/workflows/release.yml` carry their own `CUDA_VERSION` env; keep the two in step.
 CUDA_VERSION = "13.3.1"
@@ -59,6 +62,9 @@ COMMANDS (short or long):
     c,  check [opts]
         Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
         and `cargo run -p xtask -- py-stubs check`.
+    bm, bench [opts] [-- <criterion_args>]
+        Run Criterion `hot_paths` benchmarks (`nv-loader`, `nv-cuda-ext`, `nv-kit`) with
+        optional `--save-baseline [path]`, `--compare [path]`, `--threshold <pct>`, and `--quick`.
     s,  status
         Show Rust toolchain, git status, and detected NVIDIA SDK summary.
     cl, clean [opts]
@@ -114,6 +120,8 @@ EXAMPLES:
     python bootstrap.py t -p nv-optix -- --lib   Run nv-optix unit tests
     python bootstrap.py t --gpu -p nv-rtc        Run GPU #[ignore] tests for nv-rtc
     python bootstrap.py c                        Run fmt --check + clippy -D warnings + py-stubs check
+    python bootstrap.py bm --quick --compare     Run quick hot_paths benchmarks & compare against benches/baseline.json
+    python bootstrap.py bm --save-baseline       Run hot_paths benchmarks & save benches/baseline.json
     python bootstrap.py x coverage check         Run cargo xtask coverage check
     python bootstrap.py d s                      Inspect detected SDKs & NV_SDK_DIRS
     python bootstrap.py d dl --dry-run           Preview public SDK downloads
@@ -1350,6 +1358,132 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _criterion_dir() -> Path:
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    base = Path(target_dir) if target_dir else (ROOT_DIR / "target")
+    return base / "criterion"
+
+
+def _collect_criterion_estimates(
+    criterion_dir: Path, min_mtime: float | None = None
+) -> dict[str, dict[str, float]]:
+    """Collects `{bench_id: {"median_ns": ..., "mean_ns": ...}}` from Criterion `new/estimates.json`."""
+    results: dict[str, dict[str, float]] = {}
+    if not criterion_dir.is_dir():
+        return results
+    for est_path in sorted(criterion_dir.rglob("new/estimates.json")):
+        if min_mtime is not None:
+            try:
+                if est_path.stat().st_mtime < min_mtime:
+                    continue
+            except OSError:
+                continue
+        rel_dir = est_path.parent.parent.relative_to(criterion_dir)
+        bench_id = "/".join(rel_dir.parts)
+        try:
+            data = json.loads(est_path.read_text(encoding="utf-8"))
+            median_ns = float(data["median"]["point_estimate"])
+            mean_ns = float(data["mean"]["point_estimate"])
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        results[bench_id] = {
+            "median_ns": round(median_ns, 3),
+            "mean_ns": round(mean_ns, 3),
+        }
+    return results
+
+
+def _fmt_ns(ns: float) -> str:
+    if ns >= 1_000_000.0:
+        return f"{ns / 1_000_000.0:.2f} ms"
+    if ns >= 1_000.0:
+        return f"{ns / 1_000.0:.2f} us"
+    return f"{ns:.2f} ns"
+
+
+def cmd_bench(args: argparse.Namespace, passthrough: list[str]) -> int:
+    packages = args.package if args.package else list(BENCH_PACKAGES)
+    header(f"BENCH ({', '.join(packages)})")
+    cmd = cargo_cmd(args.toolchain, "bench")
+    for pkg in packages:
+        cmd += ["-p", pkg]
+    cmd += ["--bench", "hot_paths"]
+    extra = list(passthrough)
+    if args.quick:
+        extra = ["--warm-up-time", "0.5", "--measurement-time", "1.0", "--sample-size", "20", *extra]
+    if extra:
+        cmd += ["--", *extra]
+
+    run_started = time.time() - 1.0
+    code, _, ms = run(cmd, env=_cargo_env())
+    if code != 0:
+        err(f"Benchmarks failed ({fmt_time(ms)})")
+        return code
+
+    criterion_dir = _criterion_dir()
+    estimates = _collect_criterion_estimates(criterion_dir, min_mtime=run_started)
+    if not estimates:
+        warn(f"No Criterion estimates found under {criterion_dir}")
+        return 0
+    ok(f"Benchmarks completed: {len(estimates)} cases ({fmt_time(ms)})")
+
+    if args.save_baseline is not None:
+        out_path = Path(args.save_baseline)
+        if not out_path.is_absolute():
+            out_path = ROOT_DIR / out_path
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": 1,
+            "platform": f"{platform.system()}-{platform.machine()}",
+            "packages": packages,
+            "benchmarks": estimates,
+        }
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp_path.replace(out_path)
+        ok(f"Saved benchmark baseline ({len(estimates)} cases) -> {out_path}")
+
+    if args.compare is not None:
+        base_path = Path(args.compare)
+        if not base_path.is_absolute():
+            base_path = ROOT_DIR / base_path
+        if not base_path.is_file():
+            err(f"Baseline file not found: {base_path} (run with --save-baseline first)")
+            return 1
+        baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
+        baseline_map: dict[str, dict[str, float]] = baseline_doc.get("benchmarks", {})
+        threshold = float(args.threshold)
+        min_delta_ns = 5.0
+        regressions: list[str] = []
+
+        step(f"Comparing against {base_path} (max slowdown +{threshold:.1f}%, floor {min_delta_ns:.1f} ns):")
+        print(f"  {'Benchmark':<44} {'Baseline':>12} {'Current':>12} {'Delta':>10}  Status")
+        print(f"  {'-' * 44} {'-' * 12} {'-' * 12} {'-' * 10}  {'-' * 10}")
+        for bench_id, cur in sorted(estimates.items()):
+            cur_ns = cur["median_ns"]
+            base_entry = baseline_map.get(bench_id)
+            if base_entry is None:
+                print(f"  {bench_id:<44} {'(new)':>12} {_fmt_ns(cur_ns):>12} {'n/a':>10}  NEW")
+                continue
+            base_ns = float(base_entry["median_ns"])
+            delta_ns = cur_ns - base_ns
+            pct = (delta_ns / base_ns * 100.0) if base_ns > 0.0 else 0.0
+            regressed = pct > threshold and delta_ns > min_delta_ns
+            status = "REGRESSION" if regressed else ("FASTER" if pct < -threshold and -delta_ns > min_delta_ns else "OK")
+            print(f"  {bench_id:<44} {_fmt_ns(base_ns):>12} {_fmt_ns(cur_ns):>12} {pct:+9.1f}%  {status}")
+            if regressed:
+                regressions.append(f"{bench_id} ({pct:+.1f}%, {_fmt_ns(base_ns)} -> {_fmt_ns(cur_ns)})")
+
+        if regressions:
+            err(f"Benchmark regression gate failed ({len(regressions)} regression(s)):")
+            for r in regressions:
+                err(f"  - {r}")
+            return 1
+        ok("Benchmark regression gate passed (0 regressions)")
+
+    return 0
+
+
 def cmd_xtask(rest: list[str], toolchain: str | None) -> int:
     if not check_cargo():
         return 1
@@ -1405,6 +1539,37 @@ def main() -> int:
         p = argparse.ArgumentParser(prog="bootstrap.py check")
         _add_common_flags(p)
         return cmd_check(p.parse_args(rest))
+
+    if cmd in ("bm", "bench"):
+        p = argparse.ArgumentParser(prog="bootstrap.py bench")
+        p.add_argument("-p", "--package", action="append", default=[], help="Target crate (repeatable)")
+        p.add_argument("--toolchain", default=None, help="Cargo toolchain override (e.g. 1.99.1)")
+        p.add_argument(
+            "--save-baseline",
+            nargs="?",
+            const=str(DEFAULT_BENCH_BASELINE),
+            default=None,
+            help=f"Save JSON median baseline (default: {DEFAULT_BENCH_BASELINE.relative_to(ROOT_DIR)})",
+        )
+        p.add_argument(
+            "--compare",
+            nargs="?",
+            const=str(DEFAULT_BENCH_BASELINE),
+            default=None,
+            help=f"Compare medians against JSON baseline (default: {DEFAULT_BENCH_BASELINE.relative_to(ROOT_DIR)})",
+        )
+        p.add_argument(
+            "--threshold",
+            type=float,
+            default=25.0,
+            help="Max allowed slowdown percentage for --compare (default: 25.0)",
+        )
+        p.add_argument(
+            "--quick",
+            action="store_true",
+            help="Use fast Criterion settings (0.5s warmup, 1.0s measurement, 20 samples)",
+        )
+        return cmd_bench(p.parse_args(rest), passthrough)
 
     if cmd in ("s", "status"):
         p = argparse.ArgumentParser(prog="bootstrap.py status")

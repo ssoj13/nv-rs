@@ -1,0 +1,43 @@
+{
+  "benchmarks": {
+    "cuda_core_ext/media_psnr_u8_1080p": {
+      "mean_ns": 2382687.932,
+      "median_ns": 2382193.889
+    },
+    "cuda_core_ext/teardown_check_success_fast_path": {
+      "mean_ns": 1.811,
+      "median_ns": 1.811
+    },
+    "nv_kit/mp4_muxer_write_16kib_pframe": {
+      "mean_ns": 32344.272,
+      "median_ns": 30767.573
+    },
+    "nv_kit/ptx_cache_key_128_32kib": {
+      "mean_ns": 48885.175,
+      "median_ns": 48835.22
+    },
+    "nv_kit/unpack_pitched_rgba8_1080p": {
+      "mean_ns": 729672.627,
+      "median_ns": 713653.93
+    },
+    "nv_loader/diag_gpu_alloc_free_pair": {
+      "mean_ns": 435.472,
+      "median_ns": 432.939
+    },
+    "nv_loader/diag_is_enabled_off": {
+      "mean_ns": 1.91,
+      "median_ns": 1.907
+    },
+    "nv_loader/glob_match_dll_versioned": {
+      "mean_ns": 444.01,
+      "median_ns": 443.484
+    }
+  },
+  "packages": [
+    "nv-loader",
+    "nv-cuda-ext",
+    "nv-kit"
+  ],
+  "platform": "Windows-AMD64",
+  "schema_version": 1
+}

@@ -25,9 +25,10 @@ You can run checks through `bootstrap.py` (stdlib-only Python 3) or invoke Cargo
 ### Via `bootstrap.py`
 
 ```bash
-python bootstrap.py c        # cargo fmt --all --check + clippy --workspace --all-targets -- -D warnings
-python bootstrap.py t        # workspace tests (-d for debug, -p <crate> to scope, --gpu for #[ignore])
-python bootstrap.py b        # workspace build (--release by default; -d for debug)
+python bootstrap.py c                    # cargo fmt --all --check + clippy --workspace --all-targets -- -D warnings
+python bootstrap.py t                    # workspace tests (-d for debug, -p <crate> to scope, --gpu for #[ignore])
+python bootstrap.py b                    # workspace build (--release by default; -d for debug)
+python bootstrap.py bm --quick --compare # Criterion hot_paths benchmarks vs benches/baseline.json
 ```
 
 ### Direct Cargo Commands
@@ -40,8 +41,8 @@ cargo +1.99.1 test --workspace --lib
 
 ### GPU & Cross-Platform Verification
 
-- **CI workflow** (`.github/workflows/ci.yml`): Runs five jobs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, `cargo run -p xtask -- publish-plan --check`, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest)` (full workspace `clippy`, `nv-rs --all-features` `clippy`, `python/nv-py` `clippy`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, and `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). Documentation deploys automatically via `.github/workflows/pages.yml`.
-- **GPU integration tests & examples**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu` or `cargo +1.99.1 test -- --ignored --test-threads=1`. Key wrappers also include runnable examples (`cargo run -p nv-cublas --example sgemm`, `nv-cufft/fft2d`, `nv-rtc/saxpy`, `nv-wgpu/wgpu_interop`, `nv-optix/optix_triangle`).
+- **CI workflow** (`.github/workflows/ci.yml`): Runs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, `cargo run -p xtask -- publish-plan --check`, `cargo run -p xtask -- coverage check`, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest / ubuntu-26.04)` (full workspace `clippy`, `nv-rs --all-features` `clippy`, `python/nv-py` `clippy`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, and `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). `.github/workflows/release.yml` builds portable `nv-demo` bundles and `abi3-py311` Python wheels (`maturin`) for Windows and Linux; documentation deploys automatically via `.github/workflows/pages.yml`.
+- **GPU integration tests & examples**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu` or `cargo +1.99.1 test -- --ignored --test-threads=1`. Key wrappers include 8 runnable examples (`nv-cublas/sgemm`, `nv-cufft/fft2d`, `nv-rtc/saxpy`, `nv-wgpu/wgpu_interop`, `nv-optix/optix_triangle`, `nv-ml/gpu_telemetry`, `nv-jpeg/roundtrip_jpeg`, `nv-enc/encode_h264`).
 - **WSL2 / Linux verification**: When modifying Linux-targeted crates (`nv-nccl`, `nv-cufile`, `nv-loader`, `nv-bindgen`, `nv-wgpu`, `nv-ngx`), run `fmt`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace --lib` inside WSL2 or native Linux in addition to Windows.
 
 :::note[Windows MSVC & `cuda-bindings 0.5.1` on crates.io]

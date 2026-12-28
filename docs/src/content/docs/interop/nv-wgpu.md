@@ -35,6 +35,15 @@ Every `InteropContext` constructor registers `wgpu::Device::set_device_lost_call
 - Accessors: `wgpu_buffer()`, `cuda_buffer()`, `cu_deviceptr()`, `external_memory()`, and `size()`.
 - Ownership handoff helpers: `release_to_cuda` and `acquire_from_cuda` coordinate queue/stream transitions.
 
+## Shared Frame Ring (`frame_ring`)
+
+`SharedFrameRing` wraps the standard multi-buffered real-time CUDA/OptiX -> `wgpu` presentation loop into one reusable, zero-per-frame-allocation primitive:
+
+- Allocates `2..=8` 256-byte row-aligned [`SharedBuffer`] slots (`row_pitch * height` bytes each, validated via `validate_frame_ring_descriptor`) paired with a single monotonic timeline [`InteropSemaphore`].
+- `acquire_for_cuda(&mut self, stream)` emits a GPU-side `wait_in_cuda` on that slot's prior `wgpu` consumption value and returns a `CudaWriteSlot`; `CudaWriteSlot::submit(stream)` signals the timeline semaphore and returns a `Copy` generation-tagged `FrameTicket`. Dropping an unsubmitted `CudaWriteSlot` leaves the ring cursor and timeline untouched.
+- `copy_to_texture(ctx, ticket, dst)` (or the general `present_to_wgpu_with`) validates `FrameTicket::generation`, stages the CUDA wait and a new `wgpu`-done timeline signal around a single `wgpu::Queue::submit`, and rejects stale tickets from prior generations.
+- `drain(ctx, timeout)` and `resize(ctx, width, height, format, timeout)` perform bounded, panic-free GPU waits, free old VRAM before allocating replacement slots (avoiding 2x peak VRAM), and bump `generation()`.
+
 ## Shared Textures and Formats (`texture`, `format`)
 
 `InteropContext::create_texture(&SharedTextureDescriptor)` (or `SharedTexture::create`) creates a `wgpu::Texture` backed by exportable memory and imports it into CUDA as a `nv_cuda_ext::MipmappedArray`:

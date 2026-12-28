@@ -32,8 +32,7 @@ test = "encode_decode_psnr_interleaved_and_planar"
 
 [[fn]]
 name = "nvjpegCreate"
-wrapper = "nvjpeg"
-test = "encode_decode_psnr_interleaved_and_planar"
+note = "deprecated; use nvjpegCreateSimple or nvjpegCreateEx"
 
 [[fn]]
 name = "nvjpegCreateEx"

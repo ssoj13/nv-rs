@@ -7,9 +7,9 @@ Status: **bound** (in the generated inventory), **wrapped** (a safe wrapper refe
 | Library | Symbols | Bound | Wrapped | Tested on GPU |
 |---|---:|---:|---:|---:|
 | cublas | 517 | 517 | 18 | 18 |
-| cublaslt | 54 | 54 | 48 | 0 |
+| cublaslt | 54 | 54 | 48 | 36 |
 | cudnn | 239 | 239 | 39 | 39 |
-| cufft | 35 | 35 | 19 | 20 |
+| cufft | 35 | 35 | 19 | 19 |
 | cupti | 116 | 116 | 13 | 13 |
 | cusolver | 483 | 483 | 38 | 38 |
 | cusolvermg | 19 | 19 | 19 | 0 |
@@ -20,7 +20,7 @@ Status: **bound** (in the generated inventory), **wrapped** (a safe wrapper refe
 | nvcomp | 119 | 119 | 55 | 55 |
 | nvcuvid | 24 | 24 | 9 | 9 |
 | nvenc | 42 | 42 | 20 | 20 |
-| nvjpeg | 81 | 81 | 45 | 46 |
+| nvjpeg | 81 | 81 | 45 | 45 |
 | nvml | 390 | 390 | 56 | 56 |
 | nvofa | 12 | 12 | 12 | 12 |
 | nvrtc | 29 | 29 | 19 | 19 |
@@ -556,60 +556,60 @@ Status: **bound** (in the generated inventory), **wrapped** (a safe wrapper refe
 
 | Symbol | Bound | Wrapper | Tested on GPU | Note |
 |---|---|---|---|---|
-| `cublasLtCreate` | yes | `cublas::lt::LtHandle::new` |  |  |
-| `cublasLtDestroy` | yes | `cublas::lt::LtHandle::drop` |  |  |
-| `cublasLtDisableCpuInstructionsSetMask` | yes | `cublas::lt::disable_cpu_instructions_set_mask` |  |  |
-| `cublasLtEmulationDescCreate` | yes | `cublas::lt::EmulationDesc::new` |  |  |
-| `cublasLtEmulationDescDestroy` | yes | `cublas::lt::EmulationDesc::drop` |  |  |
-| `cublasLtEmulationDescGetAttribute` | yes | `cublas::lt::EmulationDesc::get_attribute_bytes` |  |  |
+| `cublasLtCreate` | yes | `nv_cublas::lt::LtHandle::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtDestroy` | yes | `nv_cublas::lt::LtHandle::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtDisableCpuInstructionsSetMask` | yes | `nv_cublas::lt::disable_cpu_instructions_set_mask` |  |  |
+| `cublasLtEmulationDescCreate` | yes | `nv_cublas::lt::EmulationDesc::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtEmulationDescDestroy` | yes | `nv_cublas::lt::EmulationDesc::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtEmulationDescGetAttribute` | yes | `nv_cublas::lt::EmulationDesc::get_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 | `cublasLtEmulationDescInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtEmulationDescSetAttribute` | yes | `cublas::lt::EmulationDesc::set_attribute_bytes` |  |  |
-| `cublasLtGetCudartVersion` | yes | `cublas::lt::cudart_version` |  |  |
-| `cublasLtGetProperty` | yes | `cublas::lt::get_property` |  |  |
-| `cublasLtGetStatusName` | yes | `cublas::error::Status::lt_name` |  |  |
-| `cublasLtGetStatusString` | yes | `cublas::error::Status::lt_string` |  |  |
-| `cublasLtGetVersion` | yes | `cublas::lt::version` |  |  |
-| `cublasLtGroupedMatrixLayoutCreate` | yes | `cublas::lt::MatrixLayout::new_grouped` |  |  |
+| `cublasLtEmulationDescSetAttribute` | yes | `nv_cublas::lt::EmulationDesc::set_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtGetCudartVersion` | yes | `nv_cublas::lt::cudart_version` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtGetProperty` | yes | `nv_cublas::lt::get_property` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtGetStatusName` | yes | `nv_cublas::error::Status::lt_name` |  |  |
+| `cublasLtGetStatusString` | yes | `nv_cublas::error::Status::lt_string` |  |  |
+| `cublasLtGetVersion` | yes | `nv_cublas::lt::version` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtGroupedMatrixLayoutCreate` | yes | `nv_cublas::lt::MatrixLayout::new_grouped` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 | `cublasLtGroupedMatrixLayoutInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtHeuristicsCacheGetCapacity` | yes | `cublas::lt::heuristics_cache_capacity` |  |  |
-| `cublasLtHeuristicsCacheSetCapacity` | yes | `cublas::lt::set_heuristics_cache_capacity` |  |  |
-| `cublasLtLoggerForceDisable` | yes | `cublas::lt::logger_force_disable` |  |  |
-| `cublasLtLoggerOpenFile` | yes | `cublas::lt::logger_open_file` |  |  |
-| `cublasLtLoggerSetCallback` | yes | `cublas::lt::logger_set_callback` |  |  |
-| `cublasLtLoggerSetFile` | yes | `cublas::lt::logger_set_file` |  |  |
-| `cublasLtLoggerSetLevel` | yes | `cublas::lt::logger_set_level` |  |  |
-| `cublasLtLoggerSetMask` | yes | `cublas::lt::logger_set_mask` |  |  |
-| `cublasLtMatmul` | yes | `cublas::lt::LtHandle::matmul_with_scratch` |  |  |
-| `cublasLtMatmulAlgoCapGetAttribute` | yes | `cublas::lt::MatmulAlgo::cap_attribute_bytes` |  |  |
-| `cublasLtMatmulAlgoCheck` | yes | `cublas::lt::LtHandle::matmul_algo_check` |  |  |
-| `cublasLtMatmulAlgoCheckForStream` | yes | `cublas::lt::LtHandle::matmul_algo_check_for_stream` |  |  |
-| `cublasLtMatmulAlgoConfigGetAttribute` | yes | `cublas::lt::MatmulAlgo::config_bytes` |  |  |
-| `cublasLtMatmulAlgoConfigSetAttribute` | yes | `cublas::lt::MatmulAlgo::set_config_bytes` |  |  |
-| `cublasLtMatmulAlgoGetHeuristic` | yes | `cublas::lt::LtHandle::matmul_heuristic` |  |  |
-| `cublasLtMatmulAlgoGetHeuristicForStream` | yes | `cublas::lt::LtHandle::matmul_heuristic_for_stream` |  |  |
-| `cublasLtMatmulAlgoGetIds` | yes | `cublas::lt::LtHandle::matmul_algo_ids` |  |  |
-| `cublasLtMatmulAlgoInit` | yes | `cublas::lt::LtHandle::matmul_algo_init` |  |  |
-| `cublasLtMatmulDescCreate` | yes | `cublas::lt::MatmulDesc::new` |  |  |
-| `cublasLtMatmulDescDestroy` | yes | `cublas::lt::MatmulDesc::drop` |  |  |
-| `cublasLtMatmulDescGetAttribute` | yes | `cublas::lt::MatmulDesc::get_attribute_bytes` |  |  |
+| `cublasLtHeuristicsCacheGetCapacity` | yes | `nv_cublas::lt::heuristics_cache_capacity` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtHeuristicsCacheSetCapacity` | yes | `nv_cublas::lt::set_heuristics_cache_capacity` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtLoggerForceDisable` | yes | `nv_cublas::lt::logger_force_disable` |  |  |
+| `cublasLtLoggerOpenFile` | yes | `nv_cublas::lt::logger_open_file` |  |  |
+| `cublasLtLoggerSetCallback` | yes | `nv_cublas::lt::logger_set_callback` |  |  |
+| `cublasLtLoggerSetFile` | yes | `nv_cublas::lt::logger_set_file` |  |  |
+| `cublasLtLoggerSetLevel` | yes | `nv_cublas::lt::logger_set_level` |  |  |
+| `cublasLtLoggerSetMask` | yes | `nv_cublas::lt::logger_set_mask` |  |  |
+| `cublasLtMatmul` | yes | `nv_cublas::lt::LtHandle::matmul_with_scratch` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoCapGetAttribute` | yes | `nv_cublas::lt::MatmulAlgo::cap_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoCheck` | yes | `nv_cublas::lt::LtHandle::matmul_algo_check` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoCheckForStream` | yes | `nv_cublas::lt::LtHandle::matmul_algo_check_for_stream` |  |  |
+| `cublasLtMatmulAlgoConfigGetAttribute` | yes | `nv_cublas::lt::MatmulAlgo::config_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoConfigSetAttribute` | yes | `nv_cublas::lt::MatmulAlgo::set_config_bytes` |  |  |
+| `cublasLtMatmulAlgoGetHeuristic` | yes | `nv_cublas::lt::LtHandle::matmul_heuristic` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoGetHeuristicForStream` | yes | `nv_cublas::lt::LtHandle::matmul_heuristic_for_stream` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoGetIds` | yes | `nv_cublas::lt::LtHandle::matmul_algo_ids` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulAlgoInit` | yes | `nv_cublas::lt::LtHandle::matmul_algo_init` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulDescCreate` | yes | `nv_cublas::lt::MatmulDesc::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulDescDestroy` | yes | `nv_cublas::lt::MatmulDesc::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulDescGetAttribute` | yes | `nv_cublas::lt::MatmulDesc::get_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 | `cublasLtMatmulDescInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtMatmulDescSetAttribute` | yes | `cublas::lt::MatmulDesc::set_attribute_bytes` |  |  |
-| `cublasLtMatmulPreferenceCreate` | yes | `cublas::lt::Preference::new` |  |  |
-| `cublasLtMatmulPreferenceDestroy` | yes | `cublas::lt::Preference::drop` |  |  |
-| `cublasLtMatmulPreferenceGetAttribute` | yes | `cublas::lt::Preference::get_attribute_bytes` |  |  |
+| `cublasLtMatmulDescSetAttribute` | yes | `nv_cublas::lt::MatmulDesc::set_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulPreferenceCreate` | yes | `nv_cublas::lt::Preference::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulPreferenceDestroy` | yes | `nv_cublas::lt::Preference::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatmulPreferenceGetAttribute` | yes | `nv_cublas::lt::Preference::get_attribute_bytes` |  |  |
 | `cublasLtMatmulPreferenceInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtMatmulPreferenceSetAttribute` | yes | `cublas::lt::Preference::set_attribute_bytes` |  |  |
-| `cublasLtMatrixLayoutCreate` | yes | `cublas::lt::MatrixLayout::new` |  |  |
-| `cublasLtMatrixLayoutDestroy` | yes | `cublas::lt::MatrixLayout::drop` |  |  |
-| `cublasLtMatrixLayoutGetAttribute` | yes | `cublas::lt::MatrixLayout::get_attribute_bytes` |  |  |
+| `cublasLtMatmulPreferenceSetAttribute` | yes | `nv_cublas::lt::Preference::set_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixLayoutCreate` | yes | `nv_cublas::lt::MatrixLayout::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixLayoutDestroy` | yes | `nv_cublas::lt::MatrixLayout::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixLayoutGetAttribute` | yes | `nv_cublas::lt::MatrixLayout::get_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 | `cublasLtMatrixLayoutInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtMatrixLayoutSetAttribute` | yes | `cublas::lt::MatrixLayout::set_attribute_bytes` |  |  |
-| `cublasLtMatrixTransform` | yes | `cublas::lt::LtHandle::matrix_transform` |  |  |
-| `cublasLtMatrixTransformDescCreate` | yes | `cublas::lt::MatrixTransformDesc::new` |  |  |
-| `cublasLtMatrixTransformDescDestroy` | yes | `cublas::lt::MatrixTransformDesc::drop` |  |  |
-| `cublasLtMatrixTransformDescGetAttribute` | yes | `cublas::lt::MatrixTransformDesc::get_attribute_bytes` |  |  |
+| `cublasLtMatrixLayoutSetAttribute` | yes | `nv_cublas::lt::MatrixLayout::set_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixTransform` | yes | `nv_cublas::lt::LtHandle::matrix_transform` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixTransformDescCreate` | yes | `nv_cublas::lt::MatrixTransformDesc::new` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixTransformDescDestroy` | yes | `nv_cublas::lt::MatrixTransformDesc::drop` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
+| `cublasLtMatrixTransformDescGetAttribute` | yes | `nv_cublas::lt::MatrixTransformDesc::get_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 | `cublasLtMatrixTransformDescInit_internal` | yes |  |  | internal C stack-init helper |
-| `cublasLtMatrixTransformDescSetAttribute` | yes | `cublas::lt::MatrixTransformDesc::set_attribute_bytes` |  |  |
+| `cublasLtMatrixTransformDescSetAttribute` | yes | `nv_cublas::lt::MatrixTransformDesc::set_attribute_bytes` | NVIDIA GeForce RTX 3080 Ti 621.24 (Windows x86_64, 2026-12-28, 3a24df0) |  |
 
 ## cudnn
 
@@ -877,7 +877,7 @@ Status: **bound** (in the generated inventory), **wrapped** (a safe wrapper refe
 | `cufftExecZ2Z` | yes | `cufft` | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
 | `cufftGetPlanPropertyInt64` | yes |  |  |  |
 | `cufftGetProperty` | yes |  |  |  |
-| `cufftGetSize` | yes |  | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
+| `cufftGetSize` | yes |  |  | superseded by cufftGetSize1d/2d/3d/Many |
 | `cufftGetSize1d` | yes |  |  |  |
 | `cufftGetSize2d` | yes |  |  |  |
 | `cufftGetSize3d` | yes |  |  |  |
@@ -10813,7 +10813,7 @@ Status: **bound** (in the generated inventory), **wrapped** (a safe wrapper refe
 | `nvjpegBufferPinnedDestroy` | yes | `nvjpeg` | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
 | `nvjpegBufferPinnedResize` | yes | `nvjpeg` | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
 | `nvjpegBufferPinnedRetrieve` | yes |  |  |  |
-| `nvjpegCreate` | yes |  | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
+| `nvjpegCreate` | yes |  |  | deprecated; use nvjpegCreateSimple or nvjpegCreateEx |
 | `nvjpegCreateEx` | yes | `nvjpeg` | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |
 | `nvjpegCreateExV2` | yes |  |  |  |
 | `nvjpegCreateSimple` | yes | `nvjpeg` | NVIDIA GeForce RTX 3080 Ti R570+ (Windows x86_64, 2026-11-14, 3998a22) |  |

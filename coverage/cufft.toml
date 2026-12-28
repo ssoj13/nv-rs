@@ -57,8 +57,7 @@ test = "fft_result_newtype_is_copy_and_formats_unknown_codes"
 
 [[fn]]
 name = "cufftGetSize"
-wrapper = "cufft"
-test = "fft_result_newtype_is_copy_and_formats_unknown_codes"
+note = "superseded by cufftGetSize1d/2d/3d/Many"
 
 [[fn]]
 name = "cufftGetVersion"

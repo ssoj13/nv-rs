@@ -107,6 +107,63 @@ pub fn check_freq_mul_plane_contract(
     Ok(())
 }
 
+/// Validates the Lean 4 `#[launch_contract]` preconditions for `rgba8_to_luma_bt709`:
+/// `rgba_u8_len >= 4 * n_pixels` and `luma_u8_len >= n_pixels`.
+#[inline]
+pub fn check_rgba8_to_luma_contract(
+    rgba_u8_len: usize,
+    luma_u8_len: usize,
+    n_pixels: u32,
+) -> Result<(), String> {
+    let needed_rgba = (n_pixels as usize)
+        .checked_mul(4)
+        .ok_or_else(|| format!("rgba8_to_luma_bt709 length overflow for n={n_pixels}"))?;
+    if rgba_u8_len < needed_rgba {
+        return Err(format!(
+            "rgba8_to_luma_bt709 contract violated: rgba.len() ({rgba_u8_len}) < 4 * {n_pixels}"
+        ));
+    }
+    if luma_u8_len < n_pixels as usize {
+        return Err(format!(
+            "rgba8_to_luma_bt709 contract violated: luma.len() ({luma_u8_len}) < {n_pixels}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates the Lean 4 `#[launch_contract]` preconditions for `rgba8_to_nv12_uv_row`:
+/// `row0_u8_len >= 8 * n_pairs`, `row1_u8_len >= 8 * n_pairs`, and `uv_out_u8_len >= 2 * n_pairs`.
+#[inline]
+pub fn check_rgba8_to_nv12_uv_row_contract(
+    row0_u8_len: usize,
+    row1_u8_len: usize,
+    uv_out_u8_len: usize,
+    n_pairs: u32,
+) -> Result<(), String> {
+    let needed_row = (n_pairs as usize)
+        .checked_mul(8)
+        .ok_or_else(|| format!("rgba8_to_nv12_uv_row row overflow for n={n_pairs}"))?;
+    let needed_uv = (n_pairs as usize)
+        .checked_mul(2)
+        .ok_or_else(|| format!("rgba8_to_nv12_uv_row uv overflow for n={n_pairs}"))?;
+    if row0_u8_len < needed_row {
+        return Err(format!(
+            "rgba8_to_nv12_uv_row contract violated: row0.len() ({row0_u8_len}) < 8 * {n_pairs}"
+        ));
+    }
+    if row1_u8_len < needed_row {
+        return Err(format!(
+            "rgba8_to_nv12_uv_row contract violated: row1.len() ({row1_u8_len}) < 8 * {n_pairs}"
+        ));
+    }
+    if uv_out_u8_len < needed_uv {
+        return Err(format!(
+            "rgba8_to_nv12_uv_row contract violated: uv_out.len() ({uv_out_u8_len}) < 2 * {n_pairs}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +202,14 @@ mod tests {
         assert!(check_freq_mul_plane_contract(64, 64, 32).is_ok());
         assert!(check_freq_mul_plane_contract(62, 64, 32).is_err());
         assert!(check_freq_mul_plane_contract(64, 62, 32).is_err());
+
+        assert!(check_rgba8_to_luma_contract(128, 32, 32).is_ok());
+        assert!(check_rgba8_to_luma_contract(127, 32, 32).is_err());
+        assert!(check_rgba8_to_luma_contract(128, 31, 32).is_err());
+
+        assert!(check_rgba8_to_nv12_uv_row_contract(128, 128, 32, 16).is_ok());
+        assert!(check_rgba8_to_nv12_uv_row_contract(127, 128, 32, 16).is_err());
+        assert!(check_rgba8_to_nv12_uv_row_contract(128, 127, 32, 16).is_err());
+        assert!(check_rgba8_to_nv12_uv_row_contract(128, 128, 31, 16).is_err());
     }
 }

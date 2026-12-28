@@ -1394,6 +1394,19 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<()
     }
 }
 
+enum YuvConverter {
+    /// Lean 4 formally verified `sm_75` PTX kernels (`rgba8_to_luma_bt709` +
+    /// `rgba8_to_nv12_uv_row`) from [`crate::verified_ptx`], eliminating runtime NVRTC compilation
+    /// for `SourcePixelFormat::Rgba8` SDR H.264 recording.
+    VerifiedRgba8 {
+        _module: Arc<Module>,
+        fn_luma: Function,
+        fn_uv_row: Function,
+    },
+    /// Runtime NVRTC conversion kernel for `Bgra8` (R/B swap), `ScrgbF16`, or `LinearRgbaF32`.
+    Nvrtc { kernel: CudaKernel, swap_rb: u32 },
+}
+
 /// Hardware MP4 video recorder using `nvenc` and zero-copy GPU color conversion kernels.
 ///
 /// Supports both iPhone-compatible 8-bit H.264 SDR (`avc1`, BT.709) and 10-bit HEVC HDR10
@@ -1401,7 +1414,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<()
 pub struct VideoRecorder {
     cuda: Arc<CudaContext>,
     stream: Arc<Stream>,
-    kernel: CudaKernel,
+    converter: YuvConverter,
     // Drop order invariant: `yuv_res` and `bitstream` must drop before `yuv_buf` and `session`.
     yuv_res: RegisteredResource,
     bitstream: OutputBitstream,
@@ -1412,7 +1425,6 @@ pub struct VideoRecorder {
     height: u32,
     /// Row stride in elements (`u8` for NV12, `u16` for P010).
     yuv_pitch_elems: u32,
-    swap_rb: u32,
     frame_idx: u32,
 }
 
@@ -1440,56 +1452,81 @@ impl VideoRecorder {
         cuda.bind_to_thread()
             .map_err(|e| format!("CUDA bind failed: {e}"))?;
 
-        let (kernel, codec, buf_fmt, bitrate, swap_rb) = match (profile, src_fmt) {
-            (VideoProfile::SdrH264, SourcePixelFormat::Rgba8) => (
-                CudaKernel::compile(cuda, RGBA8_TO_NV12_CU, "rgba8_to_nv12.cu", "rgba8_to_nv12")?,
-                Codec::H264,
-                BufferFormat::Nv12,
-                16_000_000u32,
-                0u32,
-            ),
+        let (converter, codec, buf_fmt, bitrate) = match (profile, src_fmt) {
+            (VideoProfile::SdrH264, SourcePixelFormat::Rgba8) => {
+                let module = crate::verified_ptx::load_verified_module(cuda)?;
+                let fn_luma = module.load_function("rgba8_to_luma_bt709").map_err(|e| {
+                    format!("load_function verified rgba8_to_luma_bt709 failed: {e}")
+                })?;
+                let fn_uv_row = module.load_function("rgba8_to_nv12_uv_row").map_err(|e| {
+                    format!("load_function verified rgba8_to_nv12_uv_row failed: {e}")
+                })?;
+                (
+                    YuvConverter::VerifiedRgba8 {
+                        _module: module,
+                        fn_luma,
+                        fn_uv_row,
+                    },
+                    Codec::H264,
+                    BufferFormat::Nv12,
+                    16_000_000u32,
+                )
+            }
             (VideoProfile::SdrH264, SourcePixelFormat::Bgra8) => (
-                CudaKernel::compile(cuda, RGBA8_TO_NV12_CU, "rgba8_to_nv12.cu", "rgba8_to_nv12")?,
+                YuvConverter::Nvrtc {
+                    kernel: CudaKernel::compile(
+                        cuda,
+                        RGBA8_TO_NV12_CU,
+                        "rgba8_to_nv12.cu",
+                        "rgba8_to_nv12",
+                    )?,
+                    swap_rb: 1,
+                },
                 Codec::H264,
                 BufferFormat::Nv12,
                 16_000_000u32,
-                1u32,
             ),
             (VideoProfile::SdrH264, SourcePixelFormat::ScrgbF16) => (
-                CudaKernel::compile(
-                    cuda,
-                    SCRGB_F16_TO_NV12_CU,
-                    "scrgb_f16_to_nv12.cu",
-                    "scrgb_f16_to_nv12",
-                )?,
+                YuvConverter::Nvrtc {
+                    kernel: CudaKernel::compile(
+                        cuda,
+                        SCRGB_F16_TO_NV12_CU,
+                        "scrgb_f16_to_nv12.cu",
+                        "scrgb_f16_to_nv12",
+                    )?,
+                    swap_rb: 0,
+                },
                 Codec::H264,
                 BufferFormat::Nv12,
                 16_000_000u32,
-                0u32,
             ),
             (VideoProfile::Hdr10Pq, SourcePixelFormat::ScrgbF16) => (
-                CudaKernel::compile(
-                    cuda,
-                    P010_PQ_KERNELS_CU,
-                    "p010_pq_kernels.cu",
-                    "scrgb_f16_to_p010_pq",
-                )?,
+                YuvConverter::Nvrtc {
+                    kernel: CudaKernel::compile(
+                        cuda,
+                        P010_PQ_KERNELS_CU,
+                        "p010_pq_kernels.cu",
+                        "scrgb_f16_to_p010_pq",
+                    )?,
+                    swap_rb: 0,
+                },
                 Codec::Hevc,
                 BufferFormat::Yuv420_10Bit,
                 24_000_000u32,
-                0u32,
             ),
             (VideoProfile::Hdr10Pq, SourcePixelFormat::LinearRgbaF32) => (
-                CudaKernel::compile(
-                    cuda,
-                    P010_PQ_KERNELS_CU,
-                    "p010_pq_kernels.cu",
-                    "linear_f32_to_p010_pq",
-                )?,
+                YuvConverter::Nvrtc {
+                    kernel: CudaKernel::compile(
+                        cuda,
+                        P010_PQ_KERNELS_CU,
+                        "p010_pq_kernels.cu",
+                        "linear_f32_to_p010_pq",
+                    )?,
+                    swap_rb: 0,
+                },
                 Codec::Hevc,
                 BufferFormat::Yuv420_10Bit,
                 24_000_000u32,
-                0u32,
             ),
             (VideoProfile::SdrH264, SourcePixelFormat::LinearRgbaF32) => {
                 return Err("SDR H.264 recording requires Rgba8, Bgra8, or ScrgbF16".to_string());
@@ -1579,7 +1616,7 @@ impl VideoRecorder {
         Ok(Self {
             cuda: cuda.clone(),
             stream,
-            kernel,
+            converter,
             yuv_res,
             bitstream,
             yuv_buf,
@@ -1588,7 +1625,6 @@ impl VideoRecorder {
             width: w,
             height: h,
             yuv_pitch_elems,
-            swap_rb,
             frame_idx: 0,
         })
     }
@@ -1628,40 +1664,171 @@ impl VideoRecorder {
             .bind_to_thread()
             .map_err(|e| format!("CUDA bind failed: {e}"))?;
 
-        let gx = self.width.div_ceil(16);
-        let gy = self.height.div_ceil(16);
-        let mut src_ptr = src_dev_ptr;
-        let mut dst_ptr = self.yuv_buf.cu_deviceptr();
-        let mut w = self.width;
-        let mut h = self.height;
-        let mut src_pitch = src_pitch_px;
-        let mut dst_pitch = self.yuv_pitch_elems;
-        let mut swap_rb = self.swap_rb;
-        let mut args: [*mut c_void; 7] = [
-            (&raw mut src_ptr).cast(),
-            (&raw mut dst_ptr).cast(),
-            (&raw mut w).cast(),
-            (&raw mut h).cast(),
-            (&raw mut src_pitch).cast(),
-            (&raw mut dst_pitch).cast(),
-            (&raw mut swap_rb).cast(),
-        ];
-        // SAFETY: All four conversion kernels (`rgba8_to_nv12`, `scrgb_f16_to_nv12`,
-        // `scrgb_f16_to_p010_pq`, `linear_f32_to_p010_pq`) share the exact 7-argument ABI
-        // `(const ptr*, dst ptr*, u32 w, u32 h, u32 src_pitch_px, u32 dst_pitch_elems, u32 swap_rb)`.
-        // Caller guarantees `src_dev_ptr` validity/alignment/extent; `self.stream.synchronize()`
-        // completes before NVENC maps `yuv_buf`.
-        unsafe {
-            launch_kernel_on_stream(
-                &self.kernel.func,
-                (gx, gy, 1),
-                (16, 16, 1),
-                0,
-                &self.stream,
-                &mut args,
-            )
+        match &self.converter {
+            YuvConverter::VerifiedRgba8 {
+                fn_luma, fn_uv_row, ..
+            } => {
+                let dst_base = self.yuv_buf.cu_deviceptr();
+                let src_row_bytes = u64::from(src_pitch_px) * 4;
+                let dst_row_bytes = u64::from(self.yuv_pitch_elems);
+                if src_pitch_px == self.width && self.yuv_pitch_elems == self.width {
+                    // Tightly packed fast path: convert entire Y plane in one verified 1D launch.
+                    let n_pixels = self
+                        .width
+                        .checked_mul(self.height)
+                        .ok_or_else(|| "video pixel count overflow".to_string())?;
+                    let rgba_len = (n_pixels as usize)
+                        .checked_mul(4)
+                        .ok_or_else(|| "video RGBA byte length overflow".to_string())?;
+                    crate::verified_ptx::check_rgba8_to_luma_contract(
+                        rgba_len,
+                        n_pixels as usize,
+                        n_pixels,
+                    )?;
+                    let mut src_ptr = src_dev_ptr;
+                    let mut src_len = rgba_len as u64;
+                    let mut dst_ptr = dst_base;
+                    let mut dst_len = u64::from(n_pixels);
+                    let mut n_px = n_pixels;
+                    let mut args: [*mut c_void; 5] = [
+                        (&raw mut src_ptr).cast(),
+                        (&raw mut src_len).cast(),
+                        (&raw mut dst_ptr).cast(),
+                        (&raw mut dst_len).cast(),
+                        (&raw mut n_px).cast(),
+                    ];
+                    // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` (block
+                    // 256x1x1) verified above; buffers stay live until `self.stream.synchronize()`.
+                    unsafe {
+                        launch_kernel_on_stream(
+                            fn_luma,
+                            (n_pixels.div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                    }
+                    .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
+                } else {
+                    // Pitched path: launch one verified luma kernel per scanline.
+                    let row_rgba_len = (self.width as usize) * 4;
+                    let row_luma_len = self.width as usize;
+                    crate::verified_ptx::check_rgba8_to_luma_contract(
+                        row_rgba_len,
+                        row_luma_len,
+                        self.width,
+                    )?;
+                    let mut src_len = row_rgba_len as u64;
+                    let mut dst_len = row_luma_len as u64;
+                    let mut n_px = self.width;
+                    let grid = (self.width.div_ceil(256), 1, 1);
+                    for y in 0..u64::from(self.height) {
+                        let mut src_ptr = src_dev_ptr + y * src_row_bytes;
+                        let mut dst_ptr = dst_base + y * dst_row_bytes;
+                        let mut args: [*mut c_void; 5] = [
+                            (&raw mut src_ptr).cast(),
+                            (&raw mut src_len).cast(),
+                            (&raw mut dst_ptr).cast(),
+                            (&raw mut dst_len).cast(),
+                            (&raw mut n_px).cast(),
+                        ];
+                        // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` verified
+                        // above for each scanline row within `0..height`.
+                        unsafe {
+                            launch_kernel_on_stream(
+                                fn_luma,
+                                grid,
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut args,
+                            )
+                        }
+                        .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
+                    }
+                }
+
+                // Subsampled 4:2:0 UV plane using Lean 4 verified `rgba8_to_nv12_uv_row`.
+                let n_pairs = self.width / 2;
+                let row_u8_len = (self.width as usize) * 4;
+                let uv_row_u8_len = self.width as usize;
+                crate::verified_ptx::check_rgba8_to_nv12_uv_row_contract(
+                    row_u8_len,
+                    row_u8_len,
+                    uv_row_u8_len,
+                    n_pairs,
+                )?;
+                let uv_base = dst_base + u64::from(self.height) * dst_row_bytes;
+                let mut r0_len = row_u8_len as u64;
+                let mut r1_len = row_u8_len as u64;
+                let mut uv_len = uv_row_u8_len as u64;
+                let mut pairs = n_pairs;
+                let uv_grid = (n_pairs.div_ceil(256), 1, 1);
+                for pair_y in 0..u64::from(self.height / 2) {
+                    let mut r0_ptr = src_dev_ptr + (2 * pair_y) * src_row_bytes;
+                    let mut r1_ptr = src_dev_ptr + (2 * pair_y + 1) * src_row_bytes;
+                    let mut uv_ptr = uv_base + pair_y * dst_row_bytes;
+                    let mut args: [*mut c_void; 7] = [
+                        (&raw mut r0_ptr).cast(),
+                        (&raw mut r0_len).cast(),
+                        (&raw mut r1_ptr).cast(),
+                        (&raw mut r1_len).cast(),
+                        (&raw mut uv_ptr).cast(),
+                        (&raw mut uv_len).cast(),
+                        (&raw mut pairs).cast(),
+                    ];
+                    // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_nv12_uv_row` (block
+                    // 256x1x1) verified above; `height` is even so `2*pair_y + 1 < height`.
+                    unsafe {
+                        launch_kernel_on_stream(
+                            fn_uv_row,
+                            uv_grid,
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut args,
+                        )
+                    }
+                    .map_err(|e| format!("verified rgba8_to_nv12_uv_row launch failed: {e}"))?;
+                }
+            }
+            YuvConverter::Nvrtc { kernel, swap_rb } => {
+                let gx = self.width.div_ceil(16);
+                let gy = self.height.div_ceil(16);
+                let mut src_ptr = src_dev_ptr;
+                let mut dst_ptr = self.yuv_buf.cu_deviceptr();
+                let mut w = self.width;
+                let mut h = self.height;
+                let mut src_pitch = src_pitch_px;
+                let mut dst_pitch = self.yuv_pitch_elems;
+                let mut swap = *swap_rb;
+                let mut args: [*mut c_void; 7] = [
+                    (&raw mut src_ptr).cast(),
+                    (&raw mut dst_ptr).cast(),
+                    (&raw mut w).cast(),
+                    (&raw mut h).cast(),
+                    (&raw mut src_pitch).cast(),
+                    (&raw mut dst_pitch).cast(),
+                    (&raw mut swap).cast(),
+                ];
+                // SAFETY: All four NVRTC conversion kernels share the exact 7-argument ABI
+                // `(const ptr*, dst ptr*, u32 w, u32 h, u32 src_pitch_px, u32 dst_pitch_elems,
+                // u32 swap_rb)`. Caller guarantees `src_dev_ptr` validity/alignment/extent;
+                // `self.stream.synchronize()` completes before NVENC maps `yuv_buf`.
+                unsafe {
+                    launch_kernel_on_stream(
+                        &kernel.func,
+                        (gx, gy, 1),
+                        (16, 16, 1),
+                        0,
+                        &self.stream,
+                        &mut args,
+                    )
+                }
+                .map_err(|e| format!("YUV conversion launch failed: {e}"))?;
+            }
         }
-        .map_err(|e| format!("YUV conversion launch failed: {e}"))?;
 
         self.stream
             .synchronize()
@@ -1983,5 +2150,56 @@ mod tests {
             e1.tmp_path, e2.tmp_path,
             "concurrent calls must use distinct temp files to avoid multi-thread rename races"
         );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA + NVENC GPU runtime"]
+    fn video_recorder_verified_rgba8_to_nv12_encodes_valid_mp4() {
+        let cuda = CudaContext::new(0).expect("CUDA device 0");
+        let stream = cuda.default_stream();
+        let (w, h) = (256u32, 256u32);
+        let out_path =
+            std::env::temp_dir().join(format!("nv-kit-verified-nv12-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&out_path);
+
+        let mut rec = VideoRecorder::start_with_format(
+            &cuda,
+            w,
+            h,
+            30,
+            VideoProfile::SdrH264,
+            SourcePixelFormat::Rgba8,
+            &out_path,
+        )
+        .expect("VideoRecorder::start_with_format using verified PTX");
+
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                frame[i] = x as u8;
+                frame[i + 1] = y as u8;
+                frame[i + 2] = 160;
+                frame[i + 3] = 255;
+            }
+        }
+        let dev = DeviceBuffer::from_host(&stream, &frame).expect("upload RGBA8 frame");
+        for _ in 0..3 {
+            // SAFETY: `dev` holds `w * h * 4` RGBA8 bytes on `cuda` and outlives `push_frame`.
+            unsafe {
+                rec.push_frame(dev.cu_deviceptr(), w, 1.0 / 30.0)
+                    .expect("encode RGBA8 frame via verified PTX");
+            }
+        }
+        let frames = rec.finish().expect("finalize MP4");
+        assert_eq!(frames, 3);
+        let bytes = std::fs::read(&out_path).expect("read MP4");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(
+            bytes.len() > 256,
+            "MP4 output unexpectedly small: {}",
+            bytes.len()
+        );
+        assert_eq!(&bytes[4..8], b"ftyp", "MP4 missing ISO BMFF ftyp box");
     }
 }

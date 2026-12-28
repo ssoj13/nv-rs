@@ -1,0 +1,47 @@
+[
+  {
+    "test": "gpu_cublaslt_matmul_and_budget_rejection",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti",
+    "driver": "621.24",
+    "platform": "Windows x86_64",
+    "commit": "3a24df0",
+    "date": "2026-12-28",
+    "passed": true
+  },
+  {
+    "test": "gpu_cublaslt_algo_ids_init_check_and_stream_heuristic",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti",
+    "driver": "621.24",
+    "platform": "Windows x86_64",
+    "commit": "3a24df0",
+    "date": "2026-12-28",
+    "passed": true
+  },
+  {
+    "test": "gpu_cublaslt_version_cache_and_transform",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti",
+    "driver": "621.24",
+    "platform": "Windows x86_64",
+    "commit": "3a24df0",
+    "date": "2026-12-28",
+    "passed": true
+  },
+  {
+    "test": "gpu_matmul_desc_retains_emulation_desc",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti",
+    "driver": "621.24",
+    "platform": "Windows x86_64",
+    "commit": "3a24df0",
+    "date": "2026-12-28",
+    "passed": true
+  },
+  {
+    "test": "gpu_layout_raw_setters_cannot_desync_typed_checks",
+    "gpu": "NVIDIA GeForce RTX 3080 Ti",
+    "driver": "621.24",
+    "platform": "Windows x86_64",
+    "commit": "3a24df0",
+    "date": "2026-12-28",
+    "passed": true
+  }
+]

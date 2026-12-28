@@ -21,7 +21,7 @@ use crate::{
     DeviceContext, Error, LOG_BYTES, Module, ModuleOptions, PipelineOptions, Result, check, entry,
     log_text, sys,
 };
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Where a task-based compile stands (`OptixModuleCompileState`).
@@ -93,7 +93,7 @@ impl Drop for LogBuf {
 struct Shared {
     module: Arc<Module>,
     gate: RwLock<()>,
-    failure: AtomicI32,
+    failure: AtomicU32,
     log: LogBuf,
     _code: Box<[u8]>,
     _opts: CompileOpts,
@@ -103,10 +103,9 @@ impl Shared {
     /// Remembers the first failure code (later ones are consequences).
     fn fail(&self, code: sys::OptixResult) {
         // A lost exchange means an earlier failure is already recorded, which is the one to keep.
-        #[allow(clippy::unnecessary_cast)]
         let _first_kept = self.failure.compare_exchange(
-            sys::OptixResult_OPTIX_SUCCESS as i32,
-            code as i32,
+            u32::from_ne_bytes(sys::OptixResult_OPTIX_SUCCESS.to_ne_bytes()),
+            u32::from_ne_bytes(code.to_ne_bytes()),
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -184,8 +183,9 @@ impl Module {
         let shared = Arc::new(Shared {
             module,
             gate: RwLock::new(()),
-            #[allow(clippy::unnecessary_cast)]
-            failure: AtomicI32::new(sys::OptixResult_OPTIX_SUCCESS as i32),
+            failure: AtomicU32::new(u32::from_ne_bytes(
+                sys::OptixResult_OPTIX_SUCCESS.to_ne_bytes(),
+            )),
             log,
             _code: code,
             _opts: opts,
@@ -272,11 +272,10 @@ impl PendingModule {
         match self.state()? {
             CompileState::Completed => Ok((self.shared.module.clone(), self.log()?)),
             CompileState::Failed | CompileState::ImpendingFailure => {
-                #[allow(clippy::unnecessary_cast)]
                 let code = match self.shared.failure.load(Ordering::Acquire) {
                     // No task reported an error, so the context-wide cancel stopped it.
                     0 => sys::OptixResult_OPTIX_ERROR_CREATION_CANCELED,
-                    c => c as sys::OptixResult,
+                    c => sys::OptixResult::from_ne_bytes(c.to_ne_bytes()),
                 };
                 Err(Error::Optix {
                     call: "optixModuleCreateWithTasks",

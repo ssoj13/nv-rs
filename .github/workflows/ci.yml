@@ -48,6 +48,9 @@ jobs:
       - name: Check crates.io publish plan and metadata
         run: cargo run -p xtask -- publish-plan --check
 
+      - name: Check coverage matrix
+        run: cargo run -p xtask -- coverage check
+
       - name: Python stub sync test
         run: python -m unittest python/nv-py/tests/test_stub_sync.py -v
 

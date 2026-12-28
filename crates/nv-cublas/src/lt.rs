@@ -15,6 +15,7 @@ use crate::{
     ComputeType, DataType, Error, Operation, PointerMode, Result, Scratch, Status, lt_sys,
 };
 use cuda_core::{Context, DeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
 use nv_cuda_ext::{same_context, same_stream};
 use std::ffi::{CString, c_void};
 use std::path::Path;
@@ -526,29 +527,39 @@ impl LtHandle {
         }
         let ws_bytes = heuristic.workspace_size();
         let (ws_ptr, _) = scratch.reserve(stream, ws_bytes, Some(budget))?;
-        self.cuda.bind_to_thread()?;
-        // SAFETY: caller guarantees `alpha`/`beta` and matrix buffer extents match the descriptors;
-        // `ws_ptr` has at least `ws_bytes` on `stream`.
-        check_lt("cublasLtMatmul", unsafe {
-            lt_sys::cublasLtMatmul(
-                self.raw,
-                desc.raw,
-                alpha,
-                a.cu_deviceptr() as usize as *const c_void,
-                a_desc.raw,
-                b.cu_deviceptr() as usize as *const c_void,
-                b_desc.raw,
-                beta,
-                c.cu_deviceptr() as usize as *const c_void,
-                c_desc.raw,
-                d.cu_deviceptr() as usize as *mut c_void,
-                d_desc.raw,
-                &heuristic.raw.algo,
-                ws_ptr as usize as *mut c_void,
-                ws_bytes,
-                stream.cu_stream(),
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Read),
+                (d.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: caller guarantees `alpha`/`beta` and matrix buffer extents match the descriptors;
+                // `ws_ptr` has at least `ws_bytes` on `stream`.
+                check_lt("cublasLtMatmul", unsafe {
+                    lt_sys::cublasLtMatmul(
+                        self.raw,
+                        desc.raw,
+                        alpha,
+                        a.cu_deviceptr() as usize as *const c_void,
+                        a_desc.raw,
+                        b.cu_deviceptr() as usize as *const c_void,
+                        b_desc.raw,
+                        beta,
+                        c.cu_deviceptr() as usize as *const c_void,
+                        c_desc.raw,
+                        d.cu_deviceptr() as usize as *mut c_void,
+                        d_desc.raw,
+                        &heuristic.raw.algo,
+                        ws_ptr as usize as *mut c_void,
+                        ws_bytes,
+                        stream.cu_stream(),
+                    )
+                })
+            },
+        )
     }
 
     /// Convenience `f32` matmul with host scalars `alpha` and `beta` and caller-owned [`Scratch`].
@@ -606,29 +617,39 @@ impl LtHandle {
         d_desc.check_output_batch()?;
         let ws_bytes = heuristic.workspace_size();
         let (ws_ptr, _) = scratch.reserve(stream, ws_bytes, Some(budget))?;
-        self.cuda.bind_to_thread()?;
-        // SAFETY: `alpha` and `beta` are valid host `f32` scalars; descriptors and `f32` device
-        // buffers are owned and live on `stream`.
-        check_lt("cublasLtMatmul", unsafe {
-            lt_sys::cublasLtMatmul(
-                self.raw,
-                desc.raw,
-                (&raw const alpha).cast(),
-                a.cu_deviceptr() as usize as *const c_void,
-                a_desc.raw,
-                b.cu_deviceptr() as usize as *const c_void,
-                b_desc.raw,
-                (&raw const beta).cast(),
-                c.cu_deviceptr() as usize as *const c_void,
-                c_desc.raw,
-                d.cu_deviceptr() as usize as *mut c_void,
-                d_desc.raw,
-                &heuristic.raw.algo,
-                ws_ptr as usize as *mut c_void,
-                ws_bytes,
-                stream.cu_stream(),
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Read),
+                (d.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: `alpha` and `beta` are valid host `f32` scalars; descriptors and `f32` device
+                // buffers are owned and live on `stream`.
+                check_lt("cublasLtMatmul", unsafe {
+                    lt_sys::cublasLtMatmul(
+                        self.raw,
+                        desc.raw,
+                        (&raw const alpha).cast(),
+                        a.cu_deviceptr() as usize as *const c_void,
+                        a_desc.raw,
+                        b.cu_deviceptr() as usize as *const c_void,
+                        b_desc.raw,
+                        (&raw const beta).cast(),
+                        c.cu_deviceptr() as usize as *const c_void,
+                        c_desc.raw,
+                        d.cu_deviceptr() as usize as *mut c_void,
+                        d_desc.raw,
+                        &heuristic.raw.algo,
+                        ws_ptr as usize as *mut c_void,
+                        ws_bytes,
+                        stream.cu_stream(),
+                    )
+                })
+            },
+        )
     }
 
     /// Queries the single best heuristic algorithm for a specific CUDA stream
@@ -876,23 +897,41 @@ impl LtHandle {
             Some((buf, layout)) => (buf.cu_deviceptr() as usize as *const c_void, layout.raw),
             None => (std::ptr::null(), std::ptr::null_mut()),
         };
-        self.cuda.bind_to_thread()?;
-        // SAFETY: caller guarantees `alpha`/`beta` and matrix buffer extents match the descriptors.
-        check_lt("cublasLtMatrixTransform", unsafe {
-            lt_sys::cublasLtMatrixTransform(
-                self.raw,
-                desc.raw,
-                alpha,
-                a.cu_deviceptr() as usize as *const c_void,
-                a_desc.raw,
-                beta,
-                b_ptr,
-                b_raw_desc,
-                c.cu_deviceptr() as usize as *mut c_void,
-                c_desc.raw,
-                stream.cu_stream(),
+        let enqueue = || {
+            // SAFETY: caller guarantees `alpha`/`beta` and matrix buffer extents match the descriptors.
+            check_lt("cublasLtMatrixTransform", unsafe {
+                lt_sys::cublasLtMatrixTransform(
+                    self.raw,
+                    desc.raw,
+                    alpha,
+                    a.cu_deviceptr() as usize as *const c_void,
+                    a_desc.raw,
+                    beta,
+                    b_ptr,
+                    b_raw_desc,
+                    c.cu_deviceptr() as usize as *mut c_void,
+                    c_desc.raw,
+                    stream.cu_stream(),
+                )
+            })
+        };
+        if let Some((buf, _)) = b {
+            enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Read),
+                    (buf.storage(), Access::Read),
+                    (c.storage(), Access::Write),
+                ],
+                enqueue,
             )
-        })
+        } else {
+            enqueue_leased(
+                stream,
+                [(a.storage(), Access::Read), (c.storage(), Access::Write)],
+                enqueue,
+            )
+        }
     }
 
     /// Convenience `f32` matrix transform `C = alpha * op(A) + beta * op(B)` with host scalars.
@@ -945,24 +984,42 @@ impl LtHandle {
             }
             None => (std::ptr::null(), std::ptr::null_mut()),
         };
-        self.cuda.bind_to_thread()?;
-        // SAFETY: `alpha` and `beta` are valid host `f32` scalars; descriptors and `f32` device
-        // buffers are owned and live on `stream`.
-        check_lt("cublasLtMatrixTransform", unsafe {
-            lt_sys::cublasLtMatrixTransform(
-                self.raw,
-                desc.raw,
-                (&raw const alpha).cast(),
-                a.cu_deviceptr() as usize as *const c_void,
-                a_desc.raw,
-                (&raw const beta).cast(),
-                b_ptr,
-                b_raw_desc,
-                c.cu_deviceptr() as usize as *mut c_void,
-                c_desc.raw,
-                stream.cu_stream(),
+        let enqueue = || {
+            // SAFETY: `alpha` and `beta` are valid host `f32` scalars; descriptors and `f32` device
+            // buffers are owned and live on `stream`.
+            check_lt("cublasLtMatrixTransform", unsafe {
+                lt_sys::cublasLtMatrixTransform(
+                    self.raw,
+                    desc.raw,
+                    (&raw const alpha).cast(),
+                    a.cu_deviceptr() as usize as *const c_void,
+                    a_desc.raw,
+                    (&raw const beta).cast(),
+                    b_ptr,
+                    b_raw_desc,
+                    c.cu_deviceptr() as usize as *mut c_void,
+                    c_desc.raw,
+                    stream.cu_stream(),
+                )
+            })
+        };
+        if let Some((buf, _)) = b {
+            enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Read),
+                    (buf.storage(), Access::Read),
+                    (c.storage(), Access::Write),
+                ],
+                enqueue,
             )
-        })
+        } else {
+            enqueue_leased(
+                stream,
+                [(a.storage(), Access::Read), (c.storage(), Access::Write)],
+                enqueue,
+            )
+        }
     }
 }
 

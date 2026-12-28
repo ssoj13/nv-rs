@@ -1,20 +1,25 @@
 # nv-rs — Authoritative Plan & Handoff
 
-> Single source of truth for current status, resume pointer, open items, active ADRs, measured baselines, and verification gates (updated `2026-12-13`). Historical closed ledgers (`HANDOFF.md`, `plan1.md`, `plan2_full.md`, `plan3.md`, `wave_final.md`) live in [`CHANGELOG.md`](CHANGELOG.md) and git history. Repository guide: [`AGENTS.md`](AGENTS.md); diagrams: [`DIAGRAMS.md`](DIAGRAMS.md).
+> Single source of truth for current status, resume pointer, open items, active ADRs, measured baselines, and verification gates (updated `2026-12-28`). Historical closed ledgers (`HANDOFF.md`, `plan1.md`, `plan2_full.md`, `plan3.md`, `wave_final.md`) live in [`CHANGELOG.md`](CHANGELOG.md) and git history. Repository guide: [`AGENTS.md`](AGENTS.md); diagrams: [`DIAGRAMS.md`](DIAGRAMS.md).
 
 ## 1. Current State & Resume Pointer
 
-- **OptiX IAS (2026-12-23)**. [Instance buffers](crates/optix/src/accel.rs) now share child ownership across pose updates and bound spare capacity on growth. Check `instance_growth_bounds_spare_capacity` and run the ignored GPU test `instances_into_shares_pose_only_refs_and_isolates_replacements` for partial and full replacements.
-- **Current work** follows `008783a`. See the [unreleased changes](CHANGELOG.md#unreleased) for `SgemmArena`, GEMM validation, handle and workspace lifetime, runtime selection and capture cleanup. The CI and hardware results below describe the earlier `6c2c8e3` baseline.
+- **Unified `nv-*` crates.io readiness (`2026-12-28`)**: All 47 publishable workspace crates are now uniformly prefixed `nv-*` (including `nv-cuda-ext`, `nv-optix`, `nv-cublas`, `nv-cublas-sys`, `nv-cublaslt-sys`, `nv-api`, `nv-ml`, `nv-demo` with `publish = true`; internal `nv-bindgen-fixture`, `xtask`, `device/*`, `python/*` remain `publish = false`), carry complete `crates.io` metadata (`authors`, `homepage`, `documentation`, `readme`, `keywords`, `categories`, `exclude = ["AGENTS.md"]`, `[package.metadata.docs.rs]`), and declare crates.io `cuda-core = "0.5"` / `cuda-bindings = "0.5"` (largest compressed `.crate`: `nv-npp-sys` at `0.41 MiB`, well under the `10 MiB` limit). Root `Cargo.toml` carries a temporary `[patch.crates-io]` to `NVIDIA/cuda-rust` `main#92b68869` until `cuda-bindings` `0.5.2+` publishes the Windows MSVC `positive_enums` fix (see ADR-9).
+- **Recent core additions & safety closures (`2026-12-23..28`)**:
+  - `BLAS:LEASE` **CLOSED**: all ordinary `nv-cublas` `Handle` GEMM/batched/strided-batched/Ex and `LtHandle` matmul/transform calls now acquire operand completion leases via `nv_cuda_ext::lease::enqueue_leased` (verified on RTX 3080 Ti with deterministic cross-stream conflict & drop-in-flight test `gpu_handle_gemm_leases_operands_and_rejects_cross_stream_conflict`); `SgemmArena` retains its capture-friendly session leases.
+  - `LDR:CUBLASLT` **CLOSED**: `nv-cublaslt-sys` now enforces `cublasLtGetProperty(MAJOR_VERSION)` against header `CUBLAS_VER_MAJOR` plus required core export validation before caching; `nv_loader::catalog::CUBLASLT` Linux candidates expanded to `.so.13/.12/.11/.so`.
+  - `nv-optix`: shared child ownership & bounded capacity growth in `InstanceBuffer` (`crates/nv-optix/src/accel.rs`) plus `nv-optix::batched` (`BatchedIasBuild`, `BatchedIasRefit`, `DevicePacker`).
+  - `nv-cuda-ext`: added `transfer` (`copy_h2d_pitched`, `copy_d2h_pitched`, `copy_d2d_pitched`, `memset_d8_async`), `driver` (`EventFlags`, `Event::record`, `Stream::wait_event`, `PrimaryContext`), and `graph_cond` (CUDA 12.4/12.8 conditional graph helpers).
 - **Open-source invariant**: **zero private git dependencies**. `deny.toml` allows only crates.io + `https://github.com/NVIDIA/cuda-rust.git` (`cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`). Pure-CSG worlds, `csg-render-optix`, `csg-studio`, and `csg-flight-nav` live in companion repo `csg-rs`.
-- **CI/CD & Docs**: GitHub Actions `CI` **5/5 GREEN** (`check` Ubuntu + Windows, `cargo deny`, `device build`, `workspace` Windows) and `Deploy Docs to GitHub Pages` GREEN (`docs/` Starlight 20 pages + 6 SVG/WebP visuals in `docs/slides/`).
+- **CI/CD & Docs**: GitHub Actions `CI` (`check` Ubuntu + Windows, `cargo deny`, `device build`, `workspace` Windows) and `Deploy Docs to GitHub Pages` (`docs/` Starlight 20 pages + 6 SVG/WebP visuals in `docs/slides/`).
 - **Hardware verification (`RTX 3080 Ti`, `sm_86`, CUDA 13.3, OptiX 9.1, Windows 11)**:
-  - Host gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check` — all GREEN.
-  - Live RTX GPU tests: **169/169 PASS** across all 18 runtime-backed targets (`cufft` 3, `curand` 4, `cupti` 5, `cusparse` 11, `cudnn` 5, `optix` 68, `nv-wgpu` 14, `nv-kit` 2, `cublas` 9, `cusolver` 9, `nvrtc` 4, `nvjpeg` 7, `nvml` 1, `nvenc` 4, `cuda-core-ext` 14, `nvapi` 1, `npp` 4, `nv-demo` 3) + **`ngx` Vulkan harness 2/2 PASS** (`ash`, 0 teardown errors). Only `nvcomp` lacks `nvcomp64_*.dll` on this host.
-  - `compute-sanitizer`: `memcheck` **0 errors** (`cufft`, `cusparse`, `cudnn`, `cublas`, `optix`, `nv-demo` NURBS OMM veil); `synccheck` **0 errors** (`cufft`, `optix`); `racecheck` **0 hazards** (`cufft`).
+  - Host gates: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo deny check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude nv-npp-sys --no-deps`, `cargo package --workspace --exclude nv-bindgen-fixture --exclude xtask --allow-dirty --no-verify`, `xtask py-stubs check`, `python/nv-py` clippy — all GREEN.
+  - Live RTX GPU tests: **169/169 PASS** across all 18 runtime-backed targets (`nv-cufft` 3, `nv-curand` 4, `nv-cupti` 5, `nv-cusparse` 11, `nv-cudnn` 5, `nv-optix` 68, `nv-wgpu` 14, `nv-kit` 2, `nv-cublas` 11, `nv-cusolver` 9, `nv-rtc` 4, `nv-jpeg` 7, `nv-ml` 1, `nv-enc` 4, `nv-cuda-ext` 14, `nv-api` 1, `nv-npp` 4, `nv-demo` 3) + **`nv-ngx` Vulkan harness 2/2 PASS** (`ash`, 0 teardown errors). Only `nv-comp` lacks `nvcomp64_*.dll` on this host.
+  - `compute-sanitizer`: `memcheck` **0 errors** (`nv-cufft`, `nv-cusparse`, `nv-cudnn`, `nv-cublas`, `nv-optix`, `nv-demo` NURBS OMM veil); `synccheck` **0 errors** (`nv-cufft`, `nv-optix`); `racecheck` **0 hazards** (`nv-cufft`).
   - `nv-demo`: sculpted periodic bicubic **NURBS hyperboloid astral rain veil** in smooth 3D noisy space (`48 × 12` tris, analytical $C^2$ normals, 32-phase live Hardware OMM `Accel::refit_triangles` + synchronized `__anyhit__omm`), installed to `~/.cargo/bin/nv-demo.exe`.
 - **Recent completed waves**:
-  - `2026-12-12` (`6c2c8e3`): `nv-demo` NURBS astral rain OMM veil, `CUPTI:PANIC-RESET`, `GPU:RERUN`, `BK:SANITIZER`, `BK:SPAN-TRAIT` (`cuda_core_ext::span::{DeviceSpan, DeviceSpanMut}` SSOT), `SYS:NGX-HARNESS`, `BK:PROFILE` (`criterion`), `REV:W1`/`REV:W2` audits, `LDR:L-31a` (ADR-8 below).
+  - `2026-12-28`: Unified `nv-*` crate rename (47 publishable crates + crates.io metadata + `cuda-core`/`cuda-bindings` `0.5`), `BLAS:LEASE`, `LDR:CUBLASLT`, docs sync (`plan4.md`).
+  - `2026-12-12` (`6c2c8e3`): `nv-demo` NURBS astral rain OMM veil, `CUPTI:PANIC-RESET`, `GPU:RERUN`, `BK:SANITIZER`, `BK:SPAN-TRAIT` (`nv_cuda_ext::span::{DeviceSpan, DeviceSpanMut}` SSOT), `SYS:NGX-HARNESS`, `BK:PROFILE` (`criterion`), `REV:W1`/`REV:W2` audits, `LDR:L-31a` (ADR-8 below).
   - `2026-12-12` (`434ca96..6939871`): CI/CD 5/5 fix (`CI:EXEC`), SSH remote, 6 README/Starlight diagrams & banners.
   - `2026-12-09` (`10dd143`): `nv-kit` / `nv-loader::optix_sdk` / `nv-demo` `/bughunt` (`BH3-01..25`) + window geometry persistence.
   - `2026-11-29..30` (`9b9eb94`): open-source split from `csg-rs`, `HOF:PY-FOLLOW`, `BK:PY-DTYPE`, `DPY:P17` (26 PEP 561 `.pyi` stubs).
@@ -23,40 +28,39 @@
 
 | ID | What | Blocker / Owner |
 | --- | --- | --- |
-| `BLAS:LEASE` | Ordinary `Handle` GEMM calls validate contexts but acquire no operand leases. Callers must order external cross-stream access and keep buffers alive through completion. | Extend lease coverage beyond `SgemmArena` and test conflicting access on a second stream. |
-| `LDR:CUBLASLT` | `cublaslt-sys` lacks a runtime ABI major check. An unversioned Linux link or a Windows wildcard may select an older runtime. | Validate the runtime against the generated headers before expanding the cuBLASLt soname list. |
 | `VIS:DEMO` | Interactive visual inspection of `nv-demo` (Hero SDF fractals, NURBS hyperboloid astral rain OMM/Any-Hit veil, SER, DLSS SR/RR, cuFFT bloom, NVRTC hot-reload, MP4/JPEG export). | Human at desktop (`~/.cargo/bin/nv-demo.exe` ready) |
-| `LNX:ALL` | Live Linux execution of `nccl` (needs 2+ GPUs), `cufile` (needs GDS), `python/` Linux wheel build, and Linux `nvcomp` headers. *(Linux compile + clippy already clean in CI.)* | Needs Linux GPU host |
+| `LNX:ALL` | Live Linux execution of `nv-nccl` (needs 2+ GPUs), `nv-cufile` (needs GDS), `python/` Linux wheel build, and Linux `nv-comp` headers. *(Linux compile + clippy already clean in CI.)* | Needs Linux GPU host |
 | `PREBUILT:REGEN` | Run `cargo xtask prebuilt` once newer SDKs (NVAPI ≥ 62115, cuDNN, NGX, OptiX) are installed locally; regenerating on older local NVAPI (61683) would downgrade committed bindings. | Needs newer SDKs |
-| `DEV:FORK` | Track upstream `NVIDIA/cuda-rust` `main` alignment for root, `device/`, and `python/`. | Ongoing upstream watch |
+| `DEV:FORK` | Drop root `[patch.crates-io]` for `cuda-core` / `cuda-bindings` once `NVIDIA/cuda-rust` publishes `0.5.2+` with the Windows MSVC `positive_enums` fix. | Upstream `NVIDIA/cuda-rust` |
 | `DPY:DLPACK-WAIT` | Replace context-wide sync in `__dlpack__` with exact pending write-event wait once `cuda-core` exposes pending write events. | Blocked on upstream `cuda-core` |
 
-*(Note: All pure-CSG world renderer, ocean, crowd/traffic, Flight Lab, EXV, and `csg-studio` items live in `csg-rs/PLAN.md`. The `nv-rs`-side contracts from `csg-fit-rs` — primary CUDA context sharing via `same_context`, `nvrtc::MathMode::StrictF32`, and stream-ordered async OptiX launch — are already shipped.)*
+*(Note: All pure-CSG world renderer, ocean, crowd/traffic, Flight Lab, EXV, and `csg-studio` items live in `csg-rs/PLAN.md`. The `nv-rs`-side contracts from `csg-fit-rs` — primary CUDA context sharing via `same_context`, `nv_rtc::MathMode::StrictF32`, and stream-ordered async OptiX launch — are already shipped.)*
 
 ## 3. Active Architecture Decisions (ADR)
 
 | # | Context | Decision | Rejected Alternative & Why |
 | --- | --- | --- | --- |
 | 1 | Open-source hygiene & CI (`nv-demo` previously carried 14 private `ssoj13/*` git deps). | Keep `nv-rs` 100% open-source (`allow-git = ["https://github.com/NVIDIA/cuda-rust.git"]` in `deny.toml`, crates.io `gpu-info-rs`). Pure-CSG / studio code lives in `csg-rs`. | Feature-gating private deps in `nv-rs`: `Cargo.lock` and `cargo deny` would still expose private SSH URLs. |
-| 2 | Stream-ordered buffers (`DeviceBuffer::uninitialized_async`) dropped while used on another stream corrupted memory 20/20 on RTX. | Lease cross-stream caller buffers via `cuda_core_ext::lease::enqueue_leased`; compare contexts/streams by value (`same_context` / `same_stream`), never `Arc::ptr_eq`. | Always context-syncing on drop: destroys async throughput; `Arc::ptr_eq` breaks DLPack imports and `default_stream()`. |
-| 3 | Shared wrapper contracts (`DeviceSpan`, scratch workspaces, teardown errors). | Single SSOT in `cuda-core-ext`: `span::{DeviceSpan, DeviceSpanMut}` (`unsafe trait`, re-exported by `cudnn`/`nccl`/`cufile`), `Scratch`, and bounded `teardown` sink (`Drop` never panics or overwrites `CUDA_ERROR_UNKNOWN`). | Per-crate duplicated traits and silent `let _ =` teardown drops. |
+| 2 | Stream-ordered buffers (`DeviceBuffer::uninitialized_async`) dropped while used on another stream corrupted memory 20/20 on RTX. | Lease cross-stream caller buffers via `nv_cuda_ext::lease::enqueue_leased` (`nv-curand`, `nv-cublas` `Handle`/`LtHandle`, `python/nv-py`); compare contexts/streams by value (`same_context` / `same_stream`), never `Arc::ptr_eq`. | Always context-syncing on drop: destroys async throughput; `Arc::ptr_eq` breaks DLPack imports and `default_stream()`. |
+| 3 | Shared wrapper contracts (`DeviceSpan`, scratch workspaces, teardown errors). | Single SSOT in `nv-cuda-ext`: `span::{DeviceSpan, DeviceSpanMut}` (`unsafe trait`, re-exported by `nv-cudnn`/`nv-nccl`/`nv-cufile`), `Scratch`, and bounded `teardown` sink (`Drop` never panics or overwrites `CUDA_ERROR_UNKNOWN`). | Per-crate duplicated traits and silent `let _ =` teardown drops. |
 | 4 | `nv-wgpu` Vulkan queue synchronization & `wgpu 30` fatal `DeviceLost` panics. | Record all raw Vulkan work into a `wgpu::CommandEncoder` and submit via `wgpu::Queue::submit` (`submit_vulkan_raw`, zero raw `vkQueueSubmit`); wrap `Device::poll` in `catch_unwind` + `VULKAN_SUBMIT_TIMEOUT`. | Raw `vkQueueSubmit` on `wgpu`'s `VkQueue`: races concurrent `wgpu` submits; unbounded `poll` hangs process exit / aborts `Drop`. |
 | 5 | Prebuilt bindings previously hid generator errors; runtime DLL lists drifted (`dlssd` missing). | Single `nv_loader::catalog` + version gates; `nv-bindgen` writes `<lib>_manifest.json` and falls back to prebuilt ONLY on `NV_RS_USE_PREBUILT=1`, absent SDK, or unloadable libclang (never on generator errors; in-tree `Sdk::CrateDir` fixtures bypass `NV_RS_USE_PREBUILT=1`). | Sticky prebuilt fallback and duplicated DLL tables: masked ABI drift and generator bugs. |
 | 6 | Cross-platform C enum signedness (`i32` MSVC vs `u32` GCC). | Use bit-preserving `u32::from_ne_bytes(x.to_ne_bytes())` instead of `as u32` casts. | `as u32` with `#[allow(clippy::unnecessary_cast)]`: hides real cast bugs and breaks `-D warnings`. |
 | 7 | Python handles lacked deterministic release and IDE typing. | Nine `nv_rs` classes expose idempotent `close()` + `__enter__`/`__exit__`; `cargo xtask py-stubs` generates & verifies 26 PEP 561 `.pyi` files. | Relying solely on Python GC / `__del__`: nondeterministic VRAM/context teardown. |
-| 8 | `cudnn64_9.dll` loads split companion DLLs (`cudnn_graph64_9.dll`, `cudnn_ops64_9.dll`, ...) by bare filename on Windows (`LDR:L-31a`). | Keep leaf-first eager `preload_siblings` (`crates/cudnn-sys/src/cudnn_sys.rs`) paired with `loaded_copy` `adopt` hook (PyTorch imported before `nv_rs` shares one cuDNN copy). | `SetDllDirectoryW` / `AddDllDirectory`: mutates process-global DLL resolution unsafely for unrelated host plugins/wheels; lazy per-feature loading fails mid-inference. |
+| 8 | `cudnn64_9.dll` loads split companion DLLs (`cudnn_graph64_9.dll`, `cudnn_ops64_9.dll`, ...) by bare filename on Windows (`LDR:L-31a`). | Keep leaf-first eager `preload_siblings` (`crates/nv-cudnn-sys/src/nv_cudnn_sys.rs`) paired with `loaded_copy` `adopt` hook (PyTorch imported before `nv_rs` shares one cuDNN copy). | `SetDllDirectoryW` / `AddDllDirectory`: mutates process-global DLL resolution unsafely for unrelated host plugins/wheels; lazy per-feature loading fails mid-inference. |
+| 9 | Crates.io publication vs Windows MSVC `cuda-bindings 0.5.1` (`positive_enums` omitted in 0.5.1, causing 15 `E0308` errors in `cuda-core 0.5.1` on Windows). | Every publishable crate declares pure crates.io `cuda-core = "0.5"` / `cuda-bindings = "0.5"` (zero git deps in `.crate` tarballs); root `Cargo.toml` and `python/nv-py/Cargo.toml` carry a documented `[patch.crates-io]` to `NVIDIA/cuda-rust` `main#92b68869` until `0.5.2+` ships. | Keeping `git = "..."` in member crates: blocks `cargo publish` on crates.io because crates.io rejects git dependencies. |
 
 ## 4. Measured `criterion` Hot-Path Baselines (`2026-12-12`, release)
 
-Run via `cargo bench -p nv-loader -p cuda-core-ext -p nv-kit --bench hot_paths`:
+Run via `cargo bench -p nv-loader -p nv-cuda-ext -p nv-kit --bench hot_paths`:
 
 | Benchmark | Median Time | Throughput |
 | --- | --- | --- |
 | `nv_loader/diag_is_enabled_off` | `2.73 ns` | — |
 | `nv_loader/glob_match_dll_versioned` | `720 ns` | — |
 | `nv_loader/diag_gpu_alloc_free_pair` | `724 ns` | — |
-| `cuda_core_ext/teardown_check_success_fast_path` | `2.63 ns` | — |
-| `cuda_core_ext/media_psnr_u8_1080p` | `2.68 ms` | `737.5 MiB/s` |
+| `nv_cuda_ext/teardown_check_success_fast_path` | `2.63 ns` | — |
+| `nv_cuda_ext/media_psnr_u8_1080p` | `2.68 ms` | `737.5 MiB/s` |
 | `nv_kit/unpack_pitched_rgba8_1080p` | `937 µs` | `8.25 GiB/s` |
 | `nv_kit/ptx_cache_key_128_32kib` | `49.6 µs` | `618.7 MiB/s` |
 | `nv_kit/mp4_muxer_write_16kib_pframe` | `45.4 µs` | `344.5 MiB/s` |

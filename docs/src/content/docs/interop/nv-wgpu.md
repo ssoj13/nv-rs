@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-`nv-wgpu` (`crates/nv-wgpu`) bridges `wgpu` 30 rendering and compute pipelines (Vulkan on Windows and Linux, Direct3D 12 on Windows) with `cuda-core` and `cuda-core-ext`, allowing GPU buffers and textures to live in device-local VRAM with zero host copies and GPU-side timeline synchronization.
+`nv-wgpu` (`crates/nv-wgpu`) bridges `wgpu` 30 rendering and compute pipelines (Vulkan on Windows and Linux, Direct3D 12 on Windows) with `cuda-core` and `nv-cuda-ext`, allowing GPU buffers and textures to live in device-local VRAM with zero host copies and GPU-side timeline synchronization.
 
 ![Zero-Copy CUDA to wgpu Interop in VRAM](../../../../slides/nv-wgpu-interop.svg)
 
@@ -37,9 +37,9 @@ Every `InteropContext` constructor registers `wgpu::Device::set_device_lost_call
 
 ## Shared Textures and Formats (`texture`, `format`)
 
-`InteropContext::create_texture(&SharedTextureDescriptor)` (or `SharedTexture::create`) creates a `wgpu::Texture` backed by exportable memory and imports it into CUDA as a `cuda_core_ext::MipmappedArray`:
+`InteropContext::create_texture(&SharedTextureDescriptor)` (or `SharedTexture::create`) creates a `wgpu::Texture` backed by exportable memory and imports it into CUDA as a `nv_cuda_ext::MipmappedArray`:
 
-- Accessors: `wgpu_texture()`, `cuda_mipmapped_array()`, `cuda_level(level)`, `cuda_texture_object(tex_desc)` -> `TextureObject`, and `cuda_surface_object(level)` -> `cuda_core_ext::SurfaceObject` (built with `SurfaceObject::from_level`, keeps the mipmapped array alive).
+- Accessors: `wgpu_texture()`, `cuda_mipmapped_array()`, `cuda_level(level)`, `cuda_texture_object(tex_desc)` -> `TextureObject`, and `cuda_surface_object(level)` -> `nv_cuda_ext::SurfaceObject` (built with `SurfaceObject::from_level`, keeps the mipmapped array alive).
 - Ownership handoff helpers: `release_to_cuda` and `acquire_from_cuda`.
 - `format` provides an explicit `wgpu::TextureFormat` <-> CUDA/Vulkan/DXGI mapping table (`SUPPORTED_FORMATS`, `format_mapping`, `build_cuda_array_desc`) and 256-byte (`COPY_BYTES_PER_ROW_ALIGNMENT`) staging layout helpers (`aligned_row_pitch`, `aligned_staging_bytes`, `validate_copy_layout`).
 

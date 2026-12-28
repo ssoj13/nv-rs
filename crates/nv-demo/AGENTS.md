@@ -7,7 +7,7 @@
 
 ## Callers & Dependencies
 - **Callers**: standalone desktop binary (`cargo run -p nv-demo --release`).
-- **Workspace crates**: `nv-kit` (`features = ["wgpu"]`, optional `ngx`), `nv-loader` (`optix_sdk`), `optix`, `nv-wgpu`, `nvrtc`, `nvml`, `cuda-core-ext`, optional `ngx` (`default = ["ngx"]`).
+- **Workspace crates**: `nv-kit` (`features = ["wgpu"]`, optional `ngx`), `nv-loader` (`optix_sdk`), `nv-optix`, `nv-wgpu`, `nv-rtc`, `nv-ml`, `nv-cuda-ext`, optional `nv-ngx` (`default = ["ngx"]`).
 - **Public upstream / crates.io dependencies only**: `cuda-core`, `cuda-bindings` (`NVIDIA/cuda-rust`), `wgpu`, `winit`, `egui`, `egui-wgpu`, `egui-winit`, `egui_dock`, `egui-phosphor`, `glam`, `bytemuck`, `png`, `cc`. Zero private `ssoj13/*` git dependencies.
 
 ## Module Layout

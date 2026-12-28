@@ -1,6 +1,6 @@
 # Architecture and runtime flows
 
-Doc sync 2026-11-30 (zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams live in `csg-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), and the [single plan](PLAN.md) (status, open items, decisions).
+Doc sync 2026-12-28 (unified `nv-*` crates, zero-private-dep open-source `nv-rs`; full pure-CSG renderer & studio diagrams live in `csg-rs/DIAGRAMS.md`). See [repository guidance](AGENTS.md), [crate codepaths](crates/AGENTS.md), and the [single plan](PLAN.md) (status, open items, decisions).
 
 ## Build architecture
 
@@ -60,7 +60,7 @@ flowchart LR
   Verify --> Context["InteropContext"]
   Context --> Shared["SharedBuffer / SharedTexture"]
   Shared --> Export["Export Vulkan or DX12 handle"]
-  Export --> Import["cuda-core-ext import"]
+  Export --> Import["nv-cuda-ext import"]
   Import --> Work["CUDA device access"]
   Context --> Semaphore["InteropSemaphore"]
   Semaphore --> Work
@@ -82,7 +82,7 @@ flowchart TD
   Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / NVENC MP4 / nvJPEG & PNG"]
 ```
 
-The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`optix`, `nv-kit`, `nv-loader`, `nv-wgpu`, `nvrtc`, `nvml`, `ngx`, `cuda-core-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-rs/DIAGRAMS.md`.
+The slim `nv-demo` showcase exercises the `nv-rs` wrapper stack (`nv-optix`, `nv-kit`, `nv-loader`, `nv-wgpu`, `nv-rtc`, `nv-ml`, `nv-ngx`, `nv-cuda-ext`) using only public crates.io dependencies plus public `NVIDIA/cuda-rust`. For the analytical pure-CSG world renderer, GPU `FramePlan` pipelines, and `csg-studio` architecture, see `csg-rs/DIAGRAMS.md`.
 
 ## Shared headless RTX utility layer (`nv-kit` + `nv-loader::optix_sdk` SSOT)
 

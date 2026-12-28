@@ -19,7 +19,10 @@ pub struct CublasLtApi {
         ::libloading::Error,
     >,
     pub cublasLtGetVersion: Result<unsafe extern "C" fn() -> usize, ::libloading::Error>,
-    pub cublasLtGetCudartVersion: Result<unsafe extern "C" fn() -> usize, ::libloading::Error>,
+    pub cublasLtGetCudartVersion: Result<
+        unsafe extern "C" fn() -> usize,
+        ::libloading::Error,
+    >,
     pub cublasLtGetProperty: Result<
         unsafe extern "C" fn(
             type_: libraryPropertyType,
@@ -27,10 +30,14 @@ pub struct CublasLtApi {
         ) -> cublasStatus_t,
         ::libloading::Error,
     >,
-    pub cublasLtHeuristicsCacheGetCapacity:
-        Result<unsafe extern "C" fn(capacity: *mut usize) -> cublasStatus_t, ::libloading::Error>,
-    pub cublasLtHeuristicsCacheSetCapacity:
-        Result<unsafe extern "C" fn(capacity: usize) -> cublasStatus_t, ::libloading::Error>,
+    pub cublasLtHeuristicsCacheGetCapacity: Result<
+        unsafe extern "C" fn(capacity: *mut usize) -> cublasStatus_t,
+        ::libloading::Error,
+    >,
+    pub cublasLtHeuristicsCacheSetCapacity: Result<
+        unsafe extern "C" fn(capacity: usize) -> cublasStatus_t,
+        ::libloading::Error,
+    >,
     pub cublasLtDisableCpuInstructionsSetMask: Result<
         unsafe extern "C" fn(mask: ::std::os::raw::c_uint) -> ::std::os::raw::c_uint,
         ::libloading::Error,
@@ -195,7 +202,9 @@ pub struct CublasLtApi {
         ::libloading::Error,
     >,
     pub cublasLtMatrixTransformDescDestroy: Result<
-        unsafe extern "C" fn(transformDesc: cublasLtMatrixTransformDesc_t) -> cublasStatus_t,
+        unsafe extern "C" fn(
+            transformDesc: cublasLtMatrixTransformDesc_t,
+        ) -> cublasStatus_t,
         ::libloading::Error,
     >,
     pub cublasLtMatrixTransformDescSetAttribute: Result<
@@ -218,11 +227,16 @@ pub struct CublasLtApi {
         ::libloading::Error,
     >,
     pub cublasLtEmulationDescInit_internal: Result<
-        unsafe extern "C" fn(emulationDesc: cublasLtEmulationDesc_t, size: usize) -> cublasStatus_t,
+        unsafe extern "C" fn(
+            emulationDesc: cublasLtEmulationDesc_t,
+            size: usize,
+        ) -> cublasStatus_t,
         ::libloading::Error,
     >,
     pub cublasLtEmulationDescCreate: Result<
-        unsafe extern "C" fn(emulationDesc: *mut cublasLtEmulationDesc_t) -> cublasStatus_t,
+        unsafe extern "C" fn(
+            emulationDesc: *mut cublasLtEmulationDesc_t,
+        ) -> cublasStatus_t,
         ::libloading::Error,
     >,
     pub cublasLtEmulationDescDestroy: Result<
@@ -249,7 +263,10 @@ pub struct CublasLtApi {
         ::libloading::Error,
     >,
     pub cublasLtMatmulPreferenceInit_internal: Result<
-        unsafe extern "C" fn(pref: cublasLtMatmulPreference_t, size: usize) -> cublasStatus_t,
+        unsafe extern "C" fn(
+            pref: cublasLtMatmulPreference_t,
+            size: usize,
+        ) -> cublasStatus_t,
         ::libloading::Error,
     >,
     pub cublasLtMatmulPreferenceCreate: Result<
@@ -399,8 +416,10 @@ pub struct CublasLtApi {
         unsafe extern "C" fn(callback: cublasLtLoggerCallback_t) -> cublasStatus_t,
         ::libloading::Error,
     >,
-    pub cublasLtLoggerSetFile:
-        Result<unsafe extern "C" fn(file: *mut FILE) -> cublasStatus_t, ::libloading::Error>,
+    pub cublasLtLoggerSetFile: Result<
+        unsafe extern "C" fn(file: *mut FILE) -> cublasStatus_t,
+        ::libloading::Error,
+    >,
     pub cublasLtLoggerOpenFile: Result<
         unsafe extern "C" fn(logFile: *const ::std::os::raw::c_char) -> cublasStatus_t,
         ::libloading::Error,
@@ -413,8 +432,10 @@ pub struct CublasLtApi {
         unsafe extern "C" fn(mask: ::std::os::raw::c_int) -> cublasStatus_t,
         ::libloading::Error,
     >,
-    pub cublasLtLoggerForceDisable:
-        Result<unsafe extern "C" fn() -> cublasStatus_t, ::libloading::Error>,
+    pub cublasLtLoggerForceDisable: Result<
+        unsafe extern "C" fn() -> cublasStatus_t,
+        ::libloading::Error,
+    >,
 }
 impl CublasLtApi {
     pub unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
@@ -429,110 +450,206 @@ impl CublasLtApi {
         L: Into<::libloading::Library>,
     {
         let __library = library.into();
-        let cublasLtCreate = unsafe { __library.get(b"cublasLtCreate\0") }.map(|sym| *sym);
-        let cublasLtDestroy = unsafe { __library.get(b"cublasLtDestroy\0") }.map(|sym| *sym);
-        let cublasLtGetStatusName =
-            unsafe { __library.get(b"cublasLtGetStatusName\0") }.map(|sym| *sym);
-        let cublasLtGetStatusString =
-            unsafe { __library.get(b"cublasLtGetStatusString\0") }.map(|sym| *sym);
-        let cublasLtGetVersion = unsafe { __library.get(b"cublasLtGetVersion\0") }.map(|sym| *sym);
-        let cublasLtGetCudartVersion =
-            unsafe { __library.get(b"cublasLtGetCudartVersion\0") }.map(|sym| *sym);
-        let cublasLtGetProperty =
-            unsafe { __library.get(b"cublasLtGetProperty\0") }.map(|sym| *sym);
-        let cublasLtHeuristicsCacheGetCapacity =
-            unsafe { __library.get(b"cublasLtHeuristicsCacheGetCapacity\0") }.map(|sym| *sym);
-        let cublasLtHeuristicsCacheSetCapacity =
-            unsafe { __library.get(b"cublasLtHeuristicsCacheSetCapacity\0") }.map(|sym| *sym);
-        let cublasLtDisableCpuInstructionsSetMask =
-            unsafe { __library.get(b"cublasLtDisableCpuInstructionsSetMask\0") }.map(|sym| *sym);
-        let cublasLtMatmul = unsafe { __library.get(b"cublasLtMatmul\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransform =
-            unsafe { __library.get(b"cublasLtMatrixTransform\0") }.map(|sym| *sym);
-        let cublasLtMatrixLayoutInit_internal =
-            unsafe { __library.get(b"cublasLtMatrixLayoutInit_internal\0") }.map(|sym| *sym);
-        let cublasLtGroupedMatrixLayoutInit_internal =
-            unsafe { __library.get(b"cublasLtGroupedMatrixLayoutInit_internal\0") }.map(|sym| *sym);
-        let cublasLtMatrixLayoutCreate =
-            unsafe { __library.get(b"cublasLtMatrixLayoutCreate\0") }.map(|sym| *sym);
-        let cublasLtGroupedMatrixLayoutCreate =
-            unsafe { __library.get(b"cublasLtGroupedMatrixLayoutCreate\0") }.map(|sym| *sym);
-        let cublasLtMatrixLayoutDestroy =
-            unsafe { __library.get(b"cublasLtMatrixLayoutDestroy\0") }.map(|sym| *sym);
-        let cublasLtMatrixLayoutSetAttribute =
-            unsafe { __library.get(b"cublasLtMatrixLayoutSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatrixLayoutGetAttribute =
-            unsafe { __library.get(b"cublasLtMatrixLayoutGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulDescInit_internal =
-            unsafe { __library.get(b"cublasLtMatmulDescInit_internal\0") }.map(|sym| *sym);
-        let cublasLtMatmulDescCreate =
-            unsafe { __library.get(b"cublasLtMatmulDescCreate\0") }.map(|sym| *sym);
-        let cublasLtMatmulDescDestroy =
-            unsafe { __library.get(b"cublasLtMatmulDescDestroy\0") }.map(|sym| *sym);
-        let cublasLtMatmulDescSetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulDescSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulDescGetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulDescGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransformDescInit_internal =
-            unsafe { __library.get(b"cublasLtMatrixTransformDescInit_internal\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransformDescCreate =
-            unsafe { __library.get(b"cublasLtMatrixTransformDescCreate\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransformDescDestroy =
-            unsafe { __library.get(b"cublasLtMatrixTransformDescDestroy\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransformDescSetAttribute =
-            unsafe { __library.get(b"cublasLtMatrixTransformDescSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatrixTransformDescGetAttribute =
-            unsafe { __library.get(b"cublasLtMatrixTransformDescGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtEmulationDescInit_internal =
-            unsafe { __library.get(b"cublasLtEmulationDescInit_internal\0") }.map(|sym| *sym);
-        let cublasLtEmulationDescCreate =
-            unsafe { __library.get(b"cublasLtEmulationDescCreate\0") }.map(|sym| *sym);
-        let cublasLtEmulationDescDestroy =
-            unsafe { __library.get(b"cublasLtEmulationDescDestroy\0") }.map(|sym| *sym);
-        let cublasLtEmulationDescSetAttribute =
-            unsafe { __library.get(b"cublasLtEmulationDescSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtEmulationDescGetAttribute =
-            unsafe { __library.get(b"cublasLtEmulationDescGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulPreferenceInit_internal =
-            unsafe { __library.get(b"cublasLtMatmulPreferenceInit_internal\0") }.map(|sym| *sym);
-        let cublasLtMatmulPreferenceCreate =
-            unsafe { __library.get(b"cublasLtMatmulPreferenceCreate\0") }.map(|sym| *sym);
-        let cublasLtMatmulPreferenceDestroy =
-            unsafe { __library.get(b"cublasLtMatmulPreferenceDestroy\0") }.map(|sym| *sym);
-        let cublasLtMatmulPreferenceSetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulPreferenceSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulPreferenceGetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulPreferenceGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoGetHeuristic =
-            unsafe { __library.get(b"cublasLtMatmulAlgoGetHeuristic\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoGetHeuristicForStream =
-            unsafe { __library.get(b"cublasLtMatmulAlgoGetHeuristicForStream\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoGetIds =
-            unsafe { __library.get(b"cublasLtMatmulAlgoGetIds\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoInit =
-            unsafe { __library.get(b"cublasLtMatmulAlgoInit\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoCheck =
-            unsafe { __library.get(b"cublasLtMatmulAlgoCheck\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoCheckForStream =
-            unsafe { __library.get(b"cublasLtMatmulAlgoCheckForStream\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoCapGetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulAlgoCapGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoConfigSetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulAlgoConfigSetAttribute\0") }.map(|sym| *sym);
-        let cublasLtMatmulAlgoConfigGetAttribute =
-            unsafe { __library.get(b"cublasLtMatmulAlgoConfigGetAttribute\0") }.map(|sym| *sym);
-        let cublasLtLoggerSetCallback =
-            unsafe { __library.get(b"cublasLtLoggerSetCallback\0") }.map(|sym| *sym);
-        let cublasLtLoggerSetFile =
-            unsafe { __library.get(b"cublasLtLoggerSetFile\0") }.map(|sym| *sym);
-        let cublasLtLoggerOpenFile =
-            unsafe { __library.get(b"cublasLtLoggerOpenFile\0") }.map(|sym| *sym);
-        let cublasLtLoggerSetLevel =
-            unsafe { __library.get(b"cublasLtLoggerSetLevel\0") }.map(|sym| *sym);
-        let cublasLtLoggerSetMask =
-            unsafe { __library.get(b"cublasLtLoggerSetMask\0") }.map(|sym| *sym);
-        let cublasLtLoggerForceDisable =
-            unsafe { __library.get(b"cublasLtLoggerForceDisable\0") }.map(|sym| *sym);
+        let cublasLtCreate = unsafe { __library.get(b"cublasLtCreate\0") }
+            .map(|sym| *sym);
+        let cublasLtDestroy = unsafe { __library.get(b"cublasLtDestroy\0") }
+            .map(|sym| *sym);
+        let cublasLtGetStatusName = unsafe { __library.get(b"cublasLtGetStatusName\0") }
+            .map(|sym| *sym);
+        let cublasLtGetStatusString = unsafe {
+            __library.get(b"cublasLtGetStatusString\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtGetVersion = unsafe { __library.get(b"cublasLtGetVersion\0") }
+            .map(|sym| *sym);
+        let cublasLtGetCudartVersion = unsafe {
+            __library.get(b"cublasLtGetCudartVersion\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtGetProperty = unsafe { __library.get(b"cublasLtGetProperty\0") }
+            .map(|sym| *sym);
+        let cublasLtHeuristicsCacheGetCapacity = unsafe {
+            __library.get(b"cublasLtHeuristicsCacheGetCapacity\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtHeuristicsCacheSetCapacity = unsafe {
+            __library.get(b"cublasLtHeuristicsCacheSetCapacity\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtDisableCpuInstructionsSetMask = unsafe {
+            __library.get(b"cublasLtDisableCpuInstructionsSetMask\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmul = unsafe { __library.get(b"cublasLtMatmul\0") }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransform = unsafe {
+            __library.get(b"cublasLtMatrixTransform\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixLayoutInit_internal = unsafe {
+            __library.get(b"cublasLtMatrixLayoutInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtGroupedMatrixLayoutInit_internal = unsafe {
+            __library.get(b"cublasLtGroupedMatrixLayoutInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixLayoutCreate = unsafe {
+            __library.get(b"cublasLtMatrixLayoutCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtGroupedMatrixLayoutCreate = unsafe {
+            __library.get(b"cublasLtGroupedMatrixLayoutCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixLayoutDestroy = unsafe {
+            __library.get(b"cublasLtMatrixLayoutDestroy\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixLayoutSetAttribute = unsafe {
+            __library.get(b"cublasLtMatrixLayoutSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixLayoutGetAttribute = unsafe {
+            __library.get(b"cublasLtMatrixLayoutGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulDescInit_internal = unsafe {
+            __library.get(b"cublasLtMatmulDescInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulDescCreate = unsafe {
+            __library.get(b"cublasLtMatmulDescCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulDescDestroy = unsafe {
+            __library.get(b"cublasLtMatmulDescDestroy\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulDescSetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulDescSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulDescGetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulDescGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransformDescInit_internal = unsafe {
+            __library.get(b"cublasLtMatrixTransformDescInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransformDescCreate = unsafe {
+            __library.get(b"cublasLtMatrixTransformDescCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransformDescDestroy = unsafe {
+            __library.get(b"cublasLtMatrixTransformDescDestroy\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransformDescSetAttribute = unsafe {
+            __library.get(b"cublasLtMatrixTransformDescSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatrixTransformDescGetAttribute = unsafe {
+            __library.get(b"cublasLtMatrixTransformDescGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtEmulationDescInit_internal = unsafe {
+            __library.get(b"cublasLtEmulationDescInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtEmulationDescCreate = unsafe {
+            __library.get(b"cublasLtEmulationDescCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtEmulationDescDestroy = unsafe {
+            __library.get(b"cublasLtEmulationDescDestroy\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtEmulationDescSetAttribute = unsafe {
+            __library.get(b"cublasLtEmulationDescSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtEmulationDescGetAttribute = unsafe {
+            __library.get(b"cublasLtEmulationDescGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulPreferenceInit_internal = unsafe {
+            __library.get(b"cublasLtMatmulPreferenceInit_internal\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulPreferenceCreate = unsafe {
+            __library.get(b"cublasLtMatmulPreferenceCreate\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulPreferenceDestroy = unsafe {
+            __library.get(b"cublasLtMatmulPreferenceDestroy\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulPreferenceSetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulPreferenceSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulPreferenceGetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulPreferenceGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoGetHeuristic = unsafe {
+            __library.get(b"cublasLtMatmulAlgoGetHeuristic\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoGetHeuristicForStream = unsafe {
+            __library.get(b"cublasLtMatmulAlgoGetHeuristicForStream\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoGetIds = unsafe {
+            __library.get(b"cublasLtMatmulAlgoGetIds\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoInit = unsafe {
+            __library.get(b"cublasLtMatmulAlgoInit\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoCheck = unsafe {
+            __library.get(b"cublasLtMatmulAlgoCheck\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoCheckForStream = unsafe {
+            __library.get(b"cublasLtMatmulAlgoCheckForStream\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoCapGetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulAlgoCapGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoConfigSetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulAlgoConfigSetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtMatmulAlgoConfigGetAttribute = unsafe {
+            __library.get(b"cublasLtMatmulAlgoConfigGetAttribute\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtLoggerSetCallback = unsafe {
+            __library.get(b"cublasLtLoggerSetCallback\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtLoggerSetFile = unsafe { __library.get(b"cublasLtLoggerSetFile\0") }
+            .map(|sym| *sym);
+        let cublasLtLoggerOpenFile = unsafe {
+            __library.get(b"cublasLtLoggerOpenFile\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtLoggerSetLevel = unsafe {
+            __library.get(b"cublasLtLoggerSetLevel\0")
+        }
+            .map(|sym| *sym);
+        let cublasLtLoggerSetMask = unsafe { __library.get(b"cublasLtLoggerSetMask\0") }
+            .map(|sym| *sym);
+        let cublasLtLoggerForceDisable = unsafe {
+            __library.get(b"cublasLtLoggerForceDisable\0")
+        }
+            .map(|sym| *sym);
         Ok(CublasLtApi {
             __library,
             cublasLtCreate,
@@ -591,7 +708,10 @@ impl CublasLtApi {
             cublasLtLoggerForceDisable,
         })
     }
-    pub unsafe fn cublasLtCreate(&self, lightHandle: *mut cublasLtHandle_t) -> cublasStatus_t {
+    pub unsafe fn cublasLtCreate(
+        &self,
+        lightHandle: *mut cublasLtHandle_t,
+    ) -> cublasStatus_t {
         unsafe {
             (self
                 .cublasLtCreate
@@ -599,7 +719,10 @@ impl CublasLtApi {
                 .expect("Expected function, got error."))(lightHandle)
         }
     }
-    pub unsafe fn cublasLtDestroy(&self, lightHandle: cublasLtHandle_t) -> cublasStatus_t {
+    pub unsafe fn cublasLtDestroy(
+        &self,
+        lightHandle: cublasLtHandle_t,
+    ) -> cublasStatus_t {
         unsafe {
             (self
                 .cublasLtDestroy
@@ -631,10 +754,7 @@ impl CublasLtApi {
     }
     pub unsafe fn cublasLtGetVersion(&self) -> usize {
         unsafe {
-            (self
-                .cublasLtGetVersion
-                .as_ref()
-                .expect("Expected function, got error."))()
+            (self.cublasLtGetVersion.as_ref().expect("Expected function, got error."))()
         }
     }
     pub unsafe fn cublasLtGetCudartVersion(&self) -> usize {
@@ -668,7 +788,10 @@ impl CublasLtApi {
                 .expect("Expected function, got error."))(capacity)
         }
     }
-    pub unsafe fn cublasLtHeuristicsCacheSetCapacity(&self, capacity: usize) -> cublasStatus_t {
+    pub unsafe fn cublasLtHeuristicsCacheSetCapacity(
+        &self,
+        capacity: usize,
+    ) -> cublasStatus_t {
         unsafe {
             (self
                 .cublasLtHeuristicsCacheSetCapacity
@@ -710,7 +833,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmul
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 computeDesc,
                 alpha,
@@ -748,7 +873,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixTransform
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 transformDesc,
                 alpha,
@@ -776,9 +903,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixLayoutInit_internal
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout, size, type_, rows, cols, ld
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, size, type_, rows, cols, ld)
         }
     }
     pub unsafe fn cublasLtGroupedMatrixLayoutInit_internal(
@@ -795,9 +922,9 @@ impl CublasLtApi {
             (self
                 .cublasLtGroupedMatrixLayoutInit_internal
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout, size, type_, groupCount, rows_array, cols_array, ld_array,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, size, type_, groupCount, rows_array, cols_array, ld_array)
         }
     }
     pub unsafe fn cublasLtMatrixLayoutCreate(
@@ -812,9 +939,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixLayoutCreate
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout, type_, rows, cols, ld
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, type_, rows, cols, ld)
         }
     }
     pub unsafe fn cublasLtGroupedMatrixLayoutCreate(
@@ -830,9 +957,9 @@ impl CublasLtApi {
             (self
                 .cublasLtGroupedMatrixLayoutCreate
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout, type_, groupCount, rows_array, cols_array, ld_array,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, type_, groupCount, rows_array, cols_array, ld_array)
         }
     }
     pub unsafe fn cublasLtMatrixLayoutDestroy(
@@ -857,9 +984,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixLayoutSetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout, attr, buf, sizeInBytes
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, attr, buf, sizeInBytes)
         }
     }
     pub unsafe fn cublasLtMatrixLayoutGetAttribute(
@@ -874,13 +1001,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixLayoutGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matLayout,
-                attr,
-                buf,
-                sizeInBytes,
-                sizeWritten,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matLayout, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtMatmulDescInit_internal(
@@ -894,9 +1017,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulDescInit_internal
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matmulDesc, size, computeType, scaleType
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matmulDesc, size, computeType, scaleType)
         }
     }
     pub unsafe fn cublasLtMatmulDescCreate(
@@ -909,9 +1032,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulDescCreate
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matmulDesc, computeType, scaleType
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matmulDesc, computeType, scaleType)
         }
     }
     pub unsafe fn cublasLtMatmulDescDestroy(
@@ -936,9 +1059,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulDescSetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matmulDesc, attr, buf, sizeInBytes
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matmulDesc, attr, buf, sizeInBytes)
         }
     }
     pub unsafe fn cublasLtMatmulDescGetAttribute(
@@ -953,13 +1076,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulDescGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                matmulDesc,
-                attr,
-                buf,
-                sizeInBytes,
-                sizeWritten,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(matmulDesc, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtMatrixTransformDescInit_internal(
@@ -1009,9 +1128,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixTransformDescSetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                transformDesc, attr, buf, sizeInBytes
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(transformDesc, attr, buf, sizeInBytes)
         }
     }
     pub unsafe fn cublasLtMatrixTransformDescGetAttribute(
@@ -1026,13 +1145,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatrixTransformDescGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                transformDesc,
-                attr,
-                buf,
-                sizeInBytes,
-                sizeWritten,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(transformDesc, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtEmulationDescInit_internal(
@@ -1080,9 +1195,9 @@ impl CublasLtApi {
             (self
                 .cublasLtEmulationDescSetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                emulationDesc, attr, buf, sizeInBytes
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(emulationDesc, attr, buf, sizeInBytes)
         }
     }
     pub unsafe fn cublasLtEmulationDescGetAttribute(
@@ -1097,13 +1212,9 @@ impl CublasLtApi {
             (self
                 .cublasLtEmulationDescGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                emulationDesc,
-                attr,
-                buf,
-                sizeInBytes,
-                sizeWritten,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(emulationDesc, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtMatmulPreferenceInit_internal(
@@ -1166,9 +1277,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulPreferenceGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                pref, attr, buf, sizeInBytes, sizeWritten
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(pref, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtMatmulAlgoGetHeuristic(
@@ -1188,7 +1299,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoGetHeuristic
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 operationDesc,
                 Adesc,
@@ -1220,7 +1333,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoGetHeuristicForStream
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 operationDesc,
                 Adesc,
@@ -1252,7 +1367,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoGetIds
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 computeType,
                 scaleType,
@@ -1282,7 +1399,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoInit
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 computeType,
                 scaleType,
@@ -1310,16 +1429,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoCheck
                 .as_ref()
-                .expect("Expected function, got error."))(
-                lightHandle,
-                operationDesc,
-                Adesc,
-                Bdesc,
-                Cdesc,
-                Ddesc,
-                algo,
-                result,
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(lightHandle, operationDesc, Adesc, Bdesc, Cdesc, Ddesc, algo, result)
         }
     }
     pub unsafe fn cublasLtMatmulAlgoCheckForStream(
@@ -1338,7 +1450,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoCheckForStream
                 .as_ref()
-                .expect("Expected function, got error."))(
+                .expect(
+                    "Expected function, got error.",
+                ))(
                 lightHandle,
                 operationDesc,
                 Adesc,
@@ -1363,9 +1477,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoCapGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                algo, attr, buf, sizeInBytes, sizeWritten
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(algo, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtMatmulAlgoConfigSetAttribute(
@@ -1394,9 +1508,9 @@ impl CublasLtApi {
             (self
                 .cublasLtMatmulAlgoConfigGetAttribute
                 .as_ref()
-                .expect("Expected function, got error."))(
-                algo, attr, buf, sizeInBytes, sizeWritten
-            )
+                .expect(
+                    "Expected function, got error.",
+                ))(algo, attr, buf, sizeInBytes, sizeWritten)
         }
     }
     pub unsafe fn cublasLtLoggerSetCallback(
@@ -1429,7 +1543,10 @@ impl CublasLtApi {
                 .expect("Expected function, got error."))(logFile)
         }
     }
-    pub unsafe fn cublasLtLoggerSetLevel(&self, level: ::std::os::raw::c_int) -> cublasStatus_t {
+    pub unsafe fn cublasLtLoggerSetLevel(
+        &self,
+        level: ::std::os::raw::c_int,
+    ) -> cublasStatus_t {
         unsafe {
             (self
                 .cublasLtLoggerSetLevel
@@ -1437,7 +1554,10 @@ impl CublasLtApi {
                 .expect("Expected function, got error."))(level)
         }
     }
-    pub unsafe fn cublasLtLoggerSetMask(&self, mask: ::std::os::raw::c_int) -> cublasStatus_t {
+    pub unsafe fn cublasLtLoggerSetMask(
+        &self,
+        mask: ::std::os::raw::c_int,
+    ) -> cublasStatus_t {
         unsafe {
             (self
                 .cublasLtLoggerSetMask

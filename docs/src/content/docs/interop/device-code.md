@@ -14,7 +14,7 @@ The `device` workspace contains four members:
 - `device/optix-device` — OptiX device API (`#![no_std]`) for Rust ray-tracing programs.
 - `device/optix-device-macros` — proc-macro crate providing `direct_call!` and `continuation_call!` as inline PTX indirect calls.
 - `device/cuda-tex-device` — bindless CUDA texture fetches and surface reads/writes (`#![no_std]`).
-- `device/optix-device-tests` — GPU integration tests driving `optix-device` and `cuda-tex-device` programs through the host `optix` and `cuda-core-ext` crates.
+- `device/optix-device-tests` — GPU integration tests driving `optix-device` and `cuda-tex-device` programs through the host `nv-optix` and `nv-cuda-ext` crates.
 
 ## `optix-device`
 
@@ -30,7 +30,7 @@ Any crate whose OptiX programs use `optix-device` must disable short pointers (`
 
 ## `cuda-tex-device`
 
-`cuda-tex-device` (`#![no_std]`) implements the device half of CUDA's bindless textures and surfaces using `cuda_device::ptx_asm!`. Host handles come from `cuda_core_ext::TextureObject::handle` (`TexObject = u64`) and `cuda_core_ext::SurfaceObject::handle` (`SurfObject = u64`).
+`cuda-tex-device` (`#![no_std]`) implements the device half of CUDA's bindless textures and surfaces using `cuda_device::ptx_asm!`. Host handles come from `nv_cuda_ext::TextureObject::handle` (`TexObject = u64`) and `nv_cuda_ext::SurfaceObject::handle` (`SurfObject = u64`).
 
 - **Texture fetches (`TexElem`)**: covers `tex1D` through `texCubemapLayeredGrad`, `tex1Dfetch`, `tex2Dgather` (`tld4.{r,g,b,a}.2d`), and sparse-residency `*_sparse` overloads returning `(value, bool)` via predicate + `selp.u16`. Generic over `f32`, `i32`, and `u32` (scalar, `[T; 2]`, or `[T; 4]`).
 - **Surface reads and writes (`SurfElem`, `Boundary`)**: covers `surf*read` and `surf*write` (`suld.b.*` / `sust.b.*`) across `i8`/`u8`, `i16`/`u16`, `i32`/`u32`/`f32` (1, 2, or 4 components), and `i64`/`u64`/`f64` (1 or 2 components), with `Boundary::Trap` (default), `Boundary::Clamp`, and `Boundary::Zero`.

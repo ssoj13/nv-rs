@@ -48,7 +48,7 @@ Every library in `nv-rs` follows the same two-phase lifecycle:
                                     ▼
   RUN TIME (your app)
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  Safe wrapper (e.g. cublas, optix, nvenc)                           │
+  │  Safe wrapper (e.g. nv-cublas, nv-optix, nv-enc)                    │
   │       │  RAII handles, lifetimes, typed errors                      │
   │       ▼                                                             │
   │  *-sys crate (exports_sys! / split_exports_sys! / query_interface)  │
@@ -68,7 +68,7 @@ Every library in `nv-rs` follows the same two-phase lifecycle:
 
 - Instead of forcing the OS dynamic linker to resolve every vendor DLL/SO when your executable starts, `*-sys` crates load libraries on demand through [`nv-loader`](/nv-rs/core/nv-loader/).
 - If a DLL or `.so` is missing on the user's machine (for example, `nvenc` on a headless node without video drivers, or `nvapi` on a non-NVIDIA GPU), you get a clean, typed `Err` you can handle gracefully — never an unhandled startup crash or panic.
-- **Intentional exception:** `ngx-sys` (DLSS / NGX) is statically linked against the NGX SDK library where required by the NGX integration model, while still exposing safe DLSS-SR / DLSS-RR wrappers.
+- **Intentional exception:** `nv-ngx-sys` (DLSS / NGX) is statically linked against the NGX SDK library where required by the NGX integration model, while still exposing safe DLSS-SR / DLSS-RR wrappers.
 
 ---
 
@@ -79,9 +79,9 @@ You never have to swallow the whole workspace at once. Pick the layer that match
 | Layer | Purpose | Crates |
 |---|---|---|
 | **0. Core Engine** | Shared runtime loader & declarative `bindgen` pipeline | [`nv-loader`](/nv-rs/core/nv-loader/), [`nv-bindgen`](/nv-rs/core/nv-bindgen/), `nv-bindgen-fixture` |
-| **1. Raw FFI (`*-sys`)** | Generated C-ABI types, shims, and `nv-loader` dispatch tables | `cublas-sys`, `cudnn-sys`, `optix-sys`, `nvenc-sys`, `nvml-sys`, etc. |
+| **1. Raw FFI (`*-sys`)** | Generated C-ABI types, shims, and `nv-loader` dispatch tables | `nv-cublas-sys`, `nv-cudnn-sys`, `nv-optix-sys`, `nv-enc-sys`, `nv-ml-sys`, etc. |
 | **2. Safe Wrappers** | Idiomatic Rust types, RAII lifetimes, and typed errors | [Math](/nv-rs/crates/math/), [Graphics & Video](/nv-rs/crates/graphics-video/), [AI, Storage & Mgmt](/nv-rs/crates/ai-storage-mgmt/) |
-| **3. Interop, Kit & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, shared RTX app kit, Rust GPU kernels | [`cuda-core-ext`](/nv-rs/interop/cuda-core-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), `nv-kit`, [`device/*`](/nv-rs/interop/device-code/) |
+| **3. Interop, Kit & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, shared RTX app kit, Rust GPU kernels | [`nv-cuda-ext`](/nv-rs/interop/nv-cuda-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), `nv-kit`, [`device/*`](/nv-rs/interop/device-code/) |
 | **4. Tooling** | SDK provisioning, coverage tracking, and prebuilt staging | `bootstrap.py`, `xtask` (`coverage`, `prebuilt`) |
 
 ---

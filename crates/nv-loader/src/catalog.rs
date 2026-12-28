@@ -149,7 +149,7 @@ pub const OPTIX: CatalogEntry = entry(
 
 // CUDA Toolkit.
 
-/// cuBLAS (`cublas-sys`).
+/// cuBLAS (`nv-cublas-sys`).
 pub const CUBLAS: CatalogEntry = entry(
     "cublas",
     Group::Toolkit,
@@ -161,12 +161,17 @@ pub const CUBLAS: CatalogEntry = entry(
         "libcublas.so",
     ],
 );
-/// cuBLASLt (`cublaslt-sys`).
+/// cuBLASLt (`nv-cublaslt-sys`).
 pub const CUBLASLT: CatalogEntry = entry(
     "cublaslt",
     Group::Toolkit,
     &["cublasLt64_*"],
-    &["libcublasLt.so.13", "libcublasLt.so"],
+    &[
+        "libcublasLt.so.13",
+        "libcublasLt.so.12",
+        "libcublasLt.so.11",
+        "libcublasLt.so",
+    ],
 );
 /// cuFFT (`cufft-sys`).
 pub const CUFFT: CatalogEntry = entry(

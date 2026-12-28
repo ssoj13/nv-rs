@@ -23,7 +23,7 @@ Instead of wrapping one API in isolation, `nv-rs` covers the full NVIDIA ecosyst
 * **AI & Compute:** cuDNN, NVRTC, NCCL
 * **Imaging & Video:** NPP, nvJPEG, NVENC, NVDEC, Optical Flow (NVOFA)
 * **Storage, Compression & Telemetry:** nvCOMP, cuFile, NVML, CUPTI, NVAPI
-* **Graphics Interop & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores via `nv-wgpu` and `cuda-core-ext`), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
+* **Graphics Interop & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores via `nv-wgpu` and `nv-cuda-ext`), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
 
 ---
 
@@ -34,7 +34,7 @@ Most Rust bindings to C/C++ GPU libraries stop at `bindgen` output. That works f
 ![One Context & VRAM Spine Across 20+ NVIDIA SDKs](docs/slides/architecture-spine.svg)
 
 ### 1. One CUDA Context and Stream Across the Entire Stack
-Standalone `*-sys` crates almost always define their own incompatible context and stream handles. In `nv-rs`, everything sits on top of `cuda-core` (from `NVIDIA/cuda-rust`) and `cuda-core-ext`. Buffers and streams move between OptiX, cuBLAS, NVENC, and `wgpu` without copies, unsafe handle transmutes, or type conflicts.
+Standalone `*-sys` crates almost always define their own incompatible context and stream handles. In `nv-rs`, everything sits on top of `cuda-core` (from `NVIDIA/cuda-rust`) and `nv-cuda-ext`. Buffers and streams move between `nv-optix`, `nv-cublas`, `nv-enc`, and `nv-wgpu` without copies, unsafe handle transmutes, or type conflicts.
 
 ![Zero-Copy CUDA to wgpu Interop in VRAM](docs/slides/nv-wgpu-interop.svg)
 
@@ -146,6 +146,6 @@ cargo run -p nv-demo --release
 
 - **Author**: Alex Khalyavin <joss13@gmail.com>
 - **License**: Apache-2.0.
-- **NGX / DLSS Notice**: `ngx-sys` and `ngx` only bind the SDK. Applications that redistribute NVIDIA DLSS DLLs (`nvngx_dlss*.dll`) remain responsible for NVIDIA RTX SDK licence compliance and pre-release notification.
+- **NGX / DLSS Notice**: `nv-ngx-sys` and `nv-ngx` only bind the SDK. Applications that redistribute NVIDIA DLSS DLLs (`nvngx_dlss*.dll`) remain responsible for NVIDIA RTX SDK licence compliance and pre-release notification.
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for DCO sign-off (`git commit -s`), CLA requirements, and Windows/WSL2 verification gates.
 - **Security**: See [SECURITY.md](SECURITY.md) for private vulnerability reporting.

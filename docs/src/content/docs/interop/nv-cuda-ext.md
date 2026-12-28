@@ -1,11 +1,11 @@
 ---
-title: cuda-core-ext
-description: Safe Rust wrappers for CUDA driver features beyond cuda-core — external memory/semaphores, arrays, textures/surfaces, and green contexts.
+title: nv-cuda-ext
+description: Safe Rust wrappers for CUDA driver features beyond cuda-core — external memory/semaphores, arrays, textures/surfaces, transfers, conditional graphs, and green contexts.
 sidebar:
   order: 1
 ---
 
-`cuda-core-ext` (`crates/cuda-core-ext`) wraps CUDA driver APIs not yet exposed by `cuda-core`, following `cuda-core` conventions: every handle owns its driver resource and destroys it on `Drop`, recording any teardown error on the owning `cuda_core::Context` (`Context::record_err`) rather than panicking. Fallible operations return `cuda_core::DriverError`.
+`nv-cuda-ext` (`crates/nv-cuda-ext`) wraps CUDA driver APIs not yet exposed by `cuda-core`, following `cuda-core` conventions: every handle owns its driver resource and destroys it on `Drop`, recording any teardown error on the owning `cuda_core::Context` (`Context::record_err`) or in the typed `teardown` sink rather than panicking. Fallible operations return `cuda_core::DriverError`.
 
 ## External Memory and Semaphores (`external`)
 

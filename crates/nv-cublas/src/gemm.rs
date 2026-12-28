@@ -12,6 +12,7 @@
 use crate::error::check;
 use crate::{ComputeType, DataType, Error, GemmAlgo, Handle, Operation, Result, sys};
 use cuda_core::{AllocationLease, DeviceBuffer, RawDeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
 use std::ffi::c_void;
 use std::{ops::Range, sync::Arc};
 
@@ -332,32 +333,38 @@ impl Handle {
         c: &mut DeviceBuffer<f32>,
         ldc: i32,
     ) -> Result<()> {
-        self.submit_sgemm(
-            stream,
-            Sgemm {
-                ops: [transa, transb],
-                shape: [m, n, k],
-                leading: [lda, ldb, ldc],
-                scales: [alpha, beta],
-            },
-            [a.storage(), b.storage(), c.storage()],
-            [0; 3],
-        )
-    }
-
-    fn submit_sgemm(
-        &self,
-        stream: &Stream,
-        params: Sgemm,
-        buffers: [&RawDeviceBuffer; 3],
-        [oa, ob, oc]: [usize; 3],
-    ) -> Result<()> {
-        let Sgemm {
+        let params = Sgemm {
             ops: [transa, transb],
             shape: [m, n, k],
             leading: [lda, ldb, ldc],
             scales: [alpha, beta],
-        } = params;
+        };
+        let buffers = [a.storage(), b.storage(), c.storage()];
+        let ranges = self.prepare_sgemm(stream, &params, buffers, [0; 3])?;
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || self.launch_sgemm(stream, &params, &ranges),
+        )
+    }
+
+    fn prepare_sgemm(
+        &self,
+        stream: &Stream,
+        params: &Sgemm,
+        buffers: [&RawDeviceBuffer; 3],
+        [oa, ob, oc]: [usize; 3],
+    ) -> Result<[Range<u64>; 3]> {
+        let Sgemm {
+            ops: [transa, transb],
+            shape: [m, n, k],
+            leading: [lda, ldb, ldc],
+            ..
+        } = *params;
         let (min_a, min_b, min_c) = validate_gemm_dims(m, n, k, transa, transb, lda, ldb, ldc)?;
         self.require_host_pointer_mode()?;
         check_context(stream, buffers)?;
@@ -366,6 +373,21 @@ impl Handle {
         let b = matrix_range(b.cu_deviceptr(), b.len_bytes(), ob, min_b)?;
         let c = matrix_range(c.cu_deviceptr(), c.len_bytes(), oc, min_c)?;
         check_output(&a, &b, &c)?;
+        Ok([a, b, c])
+    }
+
+    fn launch_sgemm(
+        &self,
+        stream: &Stream,
+        params: &Sgemm,
+        [a, b, c]: &[Range<u64>; 3],
+    ) -> Result<()> {
+        let Sgemm {
+            ops: [transa, transb],
+            shape: [m, n, k],
+            leading: [lda, ldb, ldc],
+            scales: [alpha, beta],
+        } = *params;
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is bound to `stream`, host `alpha`/`beta` are valid for the call,
         // and device pointers are validated against column-major matrix extents.
@@ -387,6 +409,17 @@ impl Handle {
                 ldc,
             )
         })
+    }
+
+    fn submit_sgemm(
+        &self,
+        stream: &Stream,
+        params: Sgemm,
+        buffers: [&RawDeviceBuffer; 3],
+        offsets: [usize; 3],
+    ) -> Result<()> {
+        let ranges = self.prepare_sgemm(stream, &params, buffers, offsets)?;
+        self.launch_sgemm(stream, &params, &ranges)
     }
 
     /// Double-precision matrix multiply: `C = alpha * op(A) * op(B) + beta * C` (column-major).
@@ -419,27 +452,37 @@ impl Handle {
             ));
         }
         check_context(stream, [a.storage(), b.storage(), c.storage()])?;
-        self.set_stream(stream)?;
-        // SAFETY: `self.raw` is bound to `stream`, host `alpha`/`beta` are valid for the call,
-        // and device pointers are validated against column-major matrix extents.
-        check("cublasDgemm_v2", unsafe {
-            sys::cublasDgemm_v2(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                &alpha,
-                a.cu_deviceptr() as usize as *const f64,
-                lda,
-                b.cu_deviceptr() as usize as *const f64,
-                ldb,
-                &beta,
-                c.cu_deviceptr() as usize as *mut f64,
-                ldc,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: `self.raw` is bound to `stream`, host `alpha`/`beta` are valid for the call,
+                // and device pointers are validated against column-major matrix extents.
+                check("cublasDgemm_v2", unsafe {
+                    sys::cublasDgemm_v2(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        &alpha,
+                        a.cu_deviceptr() as usize as *const f64,
+                        lda,
+                        b.cu_deviceptr() as usize as *const f64,
+                        ldb,
+                        &beta,
+                        c.cu_deviceptr() as usize as *mut f64,
+                        ldc,
+                    )
+                })
+            },
+        )
     }
 
     /// Strided-batched single-precision GEMM (column-major).
@@ -486,30 +529,40 @@ impl Handle {
             ));
         }
         check_context(stream, [a.storage(), b.storage(), c.storage()])?;
-        self.set_stream(stream)?;
-        // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
-        check("cublasSgemmStridedBatched", unsafe {
-            sys::cublasSgemmStridedBatched(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                &alpha,
-                a.cu_deviceptr() as usize as *const f32,
-                lda,
-                stride_a,
-                b.cu_deviceptr() as usize as *const f32,
-                ldb,
-                stride_b,
-                &beta,
-                c.cu_deviceptr() as usize as *mut f32,
-                ldc,
-                stride_c,
-                batch_count,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
+                check("cublasSgemmStridedBatched", unsafe {
+                    sys::cublasSgemmStridedBatched(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        &alpha,
+                        a.cu_deviceptr() as usize as *const f32,
+                        lda,
+                        stride_a,
+                        b.cu_deviceptr() as usize as *const f32,
+                        ldb,
+                        stride_b,
+                        &beta,
+                        c.cu_deviceptr() as usize as *mut f32,
+                        ldc,
+                        stride_c,
+                        batch_count,
+                    )
+                })
+            },
+        )
     }
 
     /// Strided-batched double-precision GEMM (column-major).
@@ -556,30 +609,40 @@ impl Handle {
             ));
         }
         check_context(stream, [a.storage(), b.storage(), c.storage()])?;
-        self.set_stream(stream)?;
-        // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
-        check("cublasDgemmStridedBatched", unsafe {
-            sys::cublasDgemmStridedBatched(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                &alpha,
-                a.cu_deviceptr() as usize as *const f64,
-                lda,
-                stride_a,
-                b.cu_deviceptr() as usize as *const f64,
-                ldb,
-                stride_b,
-                &beta,
-                c.cu_deviceptr() as usize as *mut f64,
-                ldc,
-                stride_c,
-                batch_count,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: `self.raw` is bound to `stream` and all strided batch extents are validated.
+                check("cublasDgemmStridedBatched", unsafe {
+                    sys::cublasDgemmStridedBatched(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        &alpha,
+                        a.cu_deviceptr() as usize as *const f64,
+                        lda,
+                        stride_a,
+                        b.cu_deviceptr() as usize as *const f64,
+                        ldb,
+                        stride_b,
+                        &beta,
+                        c.cu_deviceptr() as usize as *mut f64,
+                        ldc,
+                        stride_c,
+                        batch_count,
+                    )
+                })
+            },
+        )
     }
 
     /// Batched single-precision GEMM using device-resident pointer arrays (`a_ptrs`, `b_ptrs`, `c_ptrs`).
@@ -617,28 +680,42 @@ impl Handle {
         if a_ptrs.len() < bc || b_ptrs.len() < bc || c_ptrs.len() < bc {
             return Err(Error::Invalid("pointer array smaller than batch_count"));
         }
-        self.set_stream(stream)?;
-        // SAFETY: caller guarantees each device pointer in the pointer arrays is valid for the
-        // matrix extent and lifetime of the stream operation.
-        check("cublasSgemmBatched", unsafe {
-            sys::cublasSgemmBatched(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                &alpha,
-                a_ptrs.cu_deviceptr() as usize as *const *const f32,
-                lda,
-                b_ptrs.cu_deviceptr() as usize as *const *const f32,
-                ldb,
-                &beta,
-                c_ptrs.cu_deviceptr() as usize as *const *mut f32,
-                ldc,
-                batch_count,
-            )
-        })
+        check_context(
+            stream,
+            [a_ptrs.storage(), b_ptrs.storage(), c_ptrs.storage()],
+        )?;
+        enqueue_leased(
+            stream,
+            [
+                (a_ptrs.storage(), Access::Read),
+                (b_ptrs.storage(), Access::Read),
+                (c_ptrs.storage(), Access::Read),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: caller guarantees each device pointer in the pointer arrays is valid for the
+                // matrix extent and lifetime of the stream operation.
+                check("cublasSgemmBatched", unsafe {
+                    sys::cublasSgemmBatched(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        &alpha,
+                        a_ptrs.cu_deviceptr() as usize as *const *const f32,
+                        lda,
+                        b_ptrs.cu_deviceptr() as usize as *const *const f32,
+                        ldb,
+                        &beta,
+                        c_ptrs.cu_deviceptr() as usize as *const *mut f32,
+                        ldc,
+                        batch_count,
+                    )
+                })
+            },
+        )
     }
 
     /// Batched double-precision GEMM using device-resident pointer arrays.
@@ -674,27 +751,41 @@ impl Handle {
         if a_ptrs.len() < bc || b_ptrs.len() < bc || c_ptrs.len() < bc {
             return Err(Error::Invalid("pointer array smaller than batch_count"));
         }
-        self.set_stream(stream)?;
-        // SAFETY: caller guarantees each device pointer in the pointer arrays is valid.
-        check("cublasDgemmBatched", unsafe {
-            sys::cublasDgemmBatched(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                &alpha,
-                a_ptrs.cu_deviceptr() as usize as *const *const f64,
-                lda,
-                b_ptrs.cu_deviceptr() as usize as *const *const f64,
-                ldb,
-                &beta,
-                c_ptrs.cu_deviceptr() as usize as *const *mut f64,
-                ldc,
-                batch_count,
-            )
-        })
+        check_context(
+            stream,
+            [a_ptrs.storage(), b_ptrs.storage(), c_ptrs.storage()],
+        )?;
+        enqueue_leased(
+            stream,
+            [
+                (a_ptrs.storage(), Access::Read),
+                (b_ptrs.storage(), Access::Read),
+                (c_ptrs.storage(), Access::Read),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: caller guarantees each device pointer in the pointer arrays is valid.
+                check("cublasDgemmBatched", unsafe {
+                    sys::cublasDgemmBatched(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        &alpha,
+                        a_ptrs.cu_deviceptr() as usize as *const *const f64,
+                        lda,
+                        b_ptrs.cu_deviceptr() as usize as *const *const f64,
+                        ldb,
+                        &beta,
+                        c_ptrs.cu_deviceptr() as usize as *const *mut f64,
+                        ldc,
+                        batch_count,
+                    )
+                })
+            },
+        )
     }
 
     /// Mixed-precision `cublasGemmEx` on raw byte buffers.
@@ -742,32 +833,43 @@ impl Handle {
         if alpha.is_null() || beta.is_null() {
             return Err(Error::Invalid("alpha and beta pointers must be non-null"));
         }
-        self.set_stream(stream)?;
-        // SAFETY: caller guarantees `alpha`/`beta` match pointer mode and scale type; buffer byte
-        // sizes are validated above.
-        check("cublasGemmEx", unsafe {
-            sys::cublasGemmEx(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                alpha,
-                a.cu_deviceptr() as usize as *const c_void,
-                a_type.raw(),
-                lda,
-                b.cu_deviceptr() as usize as *const c_void,
-                b_type.raw(),
-                ldb,
-                beta,
-                c.cu_deviceptr() as usize as *mut c_void,
-                c_type.raw(),
-                ldc,
-                compute_type.raw(),
-                algo.raw(),
-            )
-        })
+        check_context(stream, [a.storage(), b.storage(), c.storage()])?;
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: caller guarantees `alpha`/`beta` match pointer mode and scale type; buffer byte
+                // sizes are validated above.
+                check("cublasGemmEx", unsafe {
+                    sys::cublasGemmEx(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        alpha,
+                        a.cu_deviceptr() as usize as *const c_void,
+                        a_type.raw(),
+                        lda,
+                        b.cu_deviceptr() as usize as *const c_void,
+                        b_type.raw(),
+                        ldb,
+                        beta,
+                        c.cu_deviceptr() as usize as *mut c_void,
+                        c_type.raw(),
+                        ldc,
+                        compute_type.raw(),
+                        algo.raw(),
+                    )
+                })
+            },
+        )
     }
 
     /// Mixed-precision `cublasGemmStridedBatchedEx` on raw byte buffers.
@@ -827,36 +929,47 @@ impl Handle {
         if alpha.is_null() || beta.is_null() {
             return Err(Error::Invalid("alpha and beta pointers must be non-null"));
         }
-        self.set_stream(stream)?;
-        // SAFETY: caller guarantees `alpha`/`beta` match pointer mode and scale type; buffer byte
-        // sizes are validated above.
-        check("cublasGemmStridedBatchedEx", unsafe {
-            sys::cublasGemmStridedBatchedEx(
-                self.raw(),
-                transa.raw(),
-                transb.raw(),
-                m,
-                n,
-                k,
-                alpha,
-                a.cu_deviceptr() as usize as *const c_void,
-                a_type.raw(),
-                lda,
-                stride_a,
-                b.cu_deviceptr() as usize as *const c_void,
-                b_type.raw(),
-                ldb,
-                stride_b,
-                beta,
-                c.cu_deviceptr() as usize as *mut c_void,
-                c_type.raw(),
-                ldc,
-                stride_c,
-                batch_count,
-                compute_type.raw(),
-                algo.raw(),
-            )
-        })
+        check_context(stream, [a.storage(), b.storage(), c.storage()])?;
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (c.storage(), Access::Write),
+            ],
+            || {
+                self.set_stream(stream)?;
+                // SAFETY: caller guarantees `alpha`/`beta` match pointer mode and scale type; buffer byte
+                // sizes are validated above.
+                check("cublasGemmStridedBatchedEx", unsafe {
+                    sys::cublasGemmStridedBatchedEx(
+                        self.raw(),
+                        transa.raw(),
+                        transb.raw(),
+                        m,
+                        n,
+                        k,
+                        alpha,
+                        a.cu_deviceptr() as usize as *const c_void,
+                        a_type.raw(),
+                        lda,
+                        stride_a,
+                        b.cu_deviceptr() as usize as *const c_void,
+                        b_type.raw(),
+                        ldb,
+                        stride_b,
+                        beta,
+                        c.cu_deviceptr() as usize as *mut c_void,
+                        c_type.raw(),
+                        ldc,
+                        stride_c,
+                        batch_count,
+                        compute_type.raw(),
+                        algo.raw(),
+                    )
+                })
+            },
+        )
     }
 
     /// Zero-overhead mixed-precision `cublasGemmEx` on raw device pointers using the stream
@@ -1083,6 +1196,143 @@ mod tests {
         bc.storage()
             .acquire(&other, true, false)
             .expect("release after drain");
+        handle.close().unwrap();
+    }
+
+    #[test]
+    #[ignore = "GPU: needs CUDA driver and cuBLAS"]
+    fn gpu_handle_gemm_leases_operands_and_rejects_cross_stream_conflict() {
+        let ctx = cuda_core::Context::new(0).unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let other = ctx.new_stream().unwrap();
+        let handle = Handle::new(&ctx).unwrap();
+
+        let a = DeviceBuffer::from_host(&stream, &[1.0f32, 2.0, 3.0, 4.0]).unwrap();
+        let b = DeviceBuffer::from_host(&stream, &[5.0f32, 6.0, 7.0, 8.0]).unwrap();
+        let mut c = DeviceBuffer::zeroed(&stream, 4).unwrap();
+        stream.synchronize().unwrap();
+
+        // A read lease held on `other` for `c` must block `Handle::sgemm` writing `c` on `stream`.
+        let c_read_lease = c.storage().acquire(&other, false, false).unwrap();
+        let conflict = handle.sgemm(
+            &stream,
+            Operation::N,
+            Operation::N,
+            2,
+            2,
+            2,
+            1.0,
+            &a,
+            2,
+            &b,
+            2,
+            0.0,
+            &mut c,
+            2,
+        );
+        assert!(
+            matches!(
+                conflict,
+                Err(Error::Driver(cuda_core::DriverError(
+                    cuda_core::sys::cudaError_enum_CUDA_ERROR_NOT_READY
+                )))
+            ),
+            "expected CUDA_ERROR_NOT_READY for conflicting write on C, got {conflict:?}"
+        );
+        drop(c_read_lease);
+
+        // A write lease held on `other` for `a` must block `Handle::sgemm` reading `a` on `stream`.
+        let a_write_lease = a.storage().acquire(&other, true, false).unwrap();
+        let read_conflict = handle.sgemm_strided_batched(
+            &stream,
+            Operation::N,
+            Operation::N,
+            2,
+            2,
+            2,
+            1.0,
+            &a,
+            2,
+            4,
+            &b,
+            2,
+            4,
+            0.0,
+            &mut c,
+            2,
+            4,
+            1,
+        );
+        assert!(
+            matches!(
+                read_conflict,
+                Err(Error::Driver(cuda_core::DriverError(
+                    cuda_core::sys::cudaError_enum_CUDA_ERROR_NOT_READY
+                )))
+            ),
+            "expected CUDA_ERROR_NOT_READY for conflicting read on A, got {read_conflict:?}"
+        );
+        drop(a_write_lease);
+
+        // Concurrent read lease on `other` for `a` is compatible with `Handle::sgemm` reading `a`.
+        let a_read_lease = a.storage().acquire(&other, false, false).unwrap();
+        handle
+            .sgemm(
+                &stream,
+                Operation::N,
+                Operation::N,
+                2,
+                2,
+                2,
+                1.0,
+                &a,
+                2,
+                &b,
+                2,
+                0.0,
+                &mut c,
+                2,
+            )
+            .unwrap();
+        // Dropping `a` and `b` immediately without synchronizing must remain safe via retained leases.
+        drop(a_read_lease);
+        drop(a);
+        drop(b);
+
+        let out = c.to_host_vec(&stream).unwrap();
+        // Column-major [1 3; 2 4] * [5 7; 6 8] = [23 31; 34 46].
+        assert_eq!(out, vec![23.0, 34.0, 31.0, 46.0]);
+
+        // Also check `dgemm` rejects a conflicting cross-stream lease on C.
+        let ad = DeviceBuffer::from_host(&stream, &[1.0f64, 2.0, 3.0, 4.0]).unwrap();
+        let bd = DeviceBuffer::from_host(&stream, &[5.0f64, 6.0, 7.0, 8.0]).unwrap();
+        let mut cd = DeviceBuffer::zeroed(&stream, 4).unwrap();
+        stream.synchronize().unwrap();
+        let cd_lease = cd.storage().acquire(&other, false, false).unwrap();
+        let d_conflict = handle.dgemm(
+            &stream,
+            Operation::N,
+            Operation::N,
+            2,
+            2,
+            2,
+            1.0,
+            &ad,
+            2,
+            &bd,
+            2,
+            0.0,
+            &mut cd,
+            2,
+        );
+        assert!(matches!(
+            d_conflict,
+            Err(Error::Driver(cuda_core::DriverError(
+                cuda_core::sys::cudaError_enum_CUDA_ERROR_NOT_READY
+            )))
+        ));
+        drop(cd_lease);
+
         handle.close().unwrap();
     }
 }

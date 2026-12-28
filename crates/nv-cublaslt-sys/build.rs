@@ -7,7 +7,7 @@ const SPEC: LibSpec = LibSpec {
     sdks: &[Sdk::CudaToolkit],
     allow_fn: &["^cublasLt.*"],
     allow_type: &["^cublasLt.*"],
-    allow_var: &["^CUBLASLT_.*"],
+    allow_var: &["^CUBLASLT_.*", "^CUBLAS_VER_MAJOR$"],
     reuse_cuda_types: &["CUstream_st"],
     positive_enums: &["cublasStatus_t"],
     clang_args: &[],

@@ -14,7 +14,11 @@
 use super::common::{Ctx, Gpu, R, close, opts};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use nv_optix::{Accel, BuildOptions, BuiltinIs, CurveType, Curves, GeometryFlags, HitGroup, Indices, Instance, Keys, LinkOptions, Module, Primitive, ProgramGroup, Radii, SbtRecord, Scratch, ShaderBindingTable, Spheres, TriangleMesh, sys};
+use nv_optix::{
+    Accel, BuildOptions, BuiltinIs, CurveType, Curves, GeometryFlags, HitGroup, Indices, Instance,
+    Keys, LinkOptions, Module, Primitive, ProgramGroup, Radii, SbtRecord, Scratch,
+    ShaderBindingTable, Spheres, TriangleMesh, sys,
+};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{geometry, state, trace};
 
@@ -94,7 +98,16 @@ mod kernels {
                 | u32::from(geometry::is_triangle_hit()) << 4
                 | u32::from(geometry::is_front_face(hk)) << 5
                 | u32::from(state::is_back_face(hk)) << 6;
-            put(r, 0, [kind, geometry::hit_primitive_type() as f32, bits as f32, state::primitive_index() as f32]);
+            put(
+                r,
+                0,
+                [
+                    kind,
+                    geometry::hit_primitive_type() as f32,
+                    bits as f32,
+                    state::primitive_index() as f32,
+                ],
+            );
             *r.add(38) = state::sbt_gas_index() as f32;
         }
     }
@@ -137,9 +150,17 @@ mod kernels {
             let [x, y, z] = state::launch_index();
             let p = PARAMS.get();
             let s = if z == 0 { 1.0 } else { -1.0 };
-            let origin = [(x as f32 + 0.5) / p.width as f32, (y as f32 + 0.5) / p.height as f32, -s];
+            let origin = [
+                (x as f32 + 0.5) / p.width as f32,
+                (y as f32 + 0.5) / p.height as f32,
+                -s,
+            ];
             *rec() = -1.0;
-            trace::trace_no_payload(p.handle, &Ray::new(origin, [0.0, 0.0, s], 0.0, 1.0e16), &TraceOptions::default());
+            trace::trace_no_payload(
+                p.handle,
+                &Ray::new(origin, [0.0, 0.0, s], 0.0, 1.0e16),
+                &TraceOptions::default(),
+            );
         }
     }
 
@@ -155,7 +176,12 @@ mod kernels {
         unsafe {
             let r = rec();
             header(r, 1.0);
-            let (gas, prim, sbt, t) = (state::gas_traversable_handle(), state::primitive_index(), state::sbt_gas_index(), state::ray_time());
+            let (gas, prim, sbt, t) = (
+                state::gas_traversable_handle(),
+                state::primitive_index(),
+                state::sbt_gas_index(),
+                state::ray_time(),
+            );
             let h = geometry::triangle_vertices_from_handle(gas, prim, sbt, t);
             let d = geometry::triangle_vertices_from(gas, prim, sbt, t);
             put_rows(r, 4, geometry::triangle_vertices());
@@ -170,7 +196,12 @@ mod kernels {
         unsafe {
             let r = rec();
             header(r, 2.0);
-            let (gas, prim, sbt, t) = (state::gas_traversable_handle(), state::primitive_index(), state::sbt_gas_index(), state::ray_time());
+            let (gas, prim, sbt, t) = (
+                state::gas_traversable_handle(),
+                state::primitive_index(),
+                state::sbt_gas_index(),
+                state::ray_time(),
+            );
             let h = geometry::sphere_data_from_handle(gas, prim, sbt, t);
             put(r, 4, geometry::sphere_data());
             put(r, 20, h);
@@ -184,7 +215,12 @@ mod kernels {
         unsafe {
             let r = rec();
             header(r, 3.0);
-            let (gas, prim, sbt, t) = (state::gas_traversable_handle(), state::primitive_index(), state::sbt_gas_index(), state::ray_time());
+            let (gas, prim, sbt, t) = (
+                state::gas_traversable_handle(),
+                state::primitive_index(),
+                state::sbt_gas_index(),
+                state::ray_time(),
+            );
             let h = geometry::cubic_bspline_vertices_from_handle(gas, prim, sbt, t);
             let d = geometry::cubic_bspline_vertices_from(gas, prim, sbt, t);
             put_rows(r, 4, geometry::cubic_bspline_vertices());
@@ -198,7 +234,12 @@ mod kernels {
 /// Instance translation of the triangle GAS.
 const TRI_DX: f32 = 0.1;
 /// Object-space quad: world x in [0.0625, 0.3125], y in [0.125, 0.875].
-const QUAD: [[f32; 3]; 4] = [[-0.0375, 0.125, 0.0], [0.2125, 0.125, 0.0], [0.2125, 0.875, 0.0], [-0.0375, 0.875, 0.0]];
+const QUAD: [[f32; 3]; 4] = [
+    [-0.0375, 0.125, 0.0],
+    [0.2125, 0.125, 0.0],
+    [0.2125, 0.875, 0.0],
+    [-0.0375, 0.875, 0.0],
+];
 /// Triangle 0 is counter-clockwise seen from +z (normal +z), triangle 1 clockwise.
 const TRIS: [[u32; 3]; 2] = [[0, 1, 2], [0, 3, 2]];
 const SPHERE: [f32; 4] = [0.5, 0.5, 0.0, 0.15];
@@ -230,8 +271,17 @@ fn expected(x: u32, y: u32, z: u32) -> Option<[f32; REC]> {
         let prim = if s < 0.0 { 0 } else { 1 };
         // Triangle 0's normal is +z: a +z ray (layer 0) sees its back.
         let front = (prim == 0) == (z == 1);
-        let bits = if front { 1 | 4 | 16 | 32 } else { 2 | 8 | 16 | 64 };
-        r[..4].copy_from_slice(&[1.0, hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_TRIANGLE as u32), bits as f32, prim as f32]);
+        let bits = if front {
+            1 | 4 | 16 | 32
+        } else {
+            2 | 8 | 16 | 64
+        };
+        r[..4].copy_from_slice(&[
+            1.0,
+            hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_TRIANGLE as u32),
+            bits as f32,
+            prim as f32,
+        ]);
         let v: Vec<f32> = TRIS[prim].iter().flat_map(|i| QUAD[*i as usize]).collect();
         r[4..13].copy_from_slice(&v);
         r[20..29].copy_from_slice(&v);
@@ -243,7 +293,12 @@ fn expected(x: u32, y: u32, z: u32) -> Option<[f32; REC]> {
         return None;
     }
     if ds > 0.0 {
-        r[..4].copy_from_slice(&[2.0, hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_SPHERE as u32), 33.0, 0.0]);
+        r[..4].copy_from_slice(&[
+            2.0,
+            hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_SPHERE as u32),
+            33.0,
+            0.0,
+        ]);
         r[4..8].copy_from_slice(&SPHERE);
         r[20..24].copy_from_slice(&SPHERE);
         r[36] = 1.0;
@@ -252,7 +307,10 @@ fn expected(x: u32, y: u32, z: u32) -> Option<[f32; REC]> {
     // Curve: segment k spans y in [CURVE_Y[k + 1], CURVE_Y[k + 2]] (uniform collinear points).
     let dx = CURVE_R - (px - CURVE_X).abs();
     let (ylo, yhi) = (CURVE_Y[1], CURVE_Y[4]);
-    if dx.abs() < MARGIN || (dx > 0.0 && ((py - ylo).abs() < CURVE_R + MARGIN || (py - yhi).abs() < CURVE_R + MARGIN)) {
+    if dx.abs() < MARGIN
+        || (dx > 0.0
+            && ((py - ylo).abs() < CURVE_R + MARGIN || (py - yhi).abs() < CURVE_R + MARGIN))
+    {
         return None;
     }
     if dx > 0.0 && py > ylo && py < yhi {
@@ -260,8 +318,15 @@ fn expected(x: u32, y: u32, z: u32) -> Option<[f32; REC]> {
         if (py - CURVE_Y[k + 1]).abs() < 0.01 || (py - CURVE_Y[k + 2]).abs() < 0.01 {
             return None;
         }
-        r[..4].copy_from_slice(&[3.0, hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE as u32), 33.0, k as f32]);
-        let v: Vec<f32> = (k..k + 4).flat_map(|i| [CURVE_X, CURVE_Y[i], 0.0, CURVE_R]).collect();
+        r[..4].copy_from_slice(&[
+            3.0,
+            hit_type(sys::OptixPrimitiveType_OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE as u32),
+            33.0,
+            k as f32,
+        ]);
+        let v: Vec<f32> = (k..k + 4)
+            .flat_map(|i| [CURVE_X, CURVE_Y[i], 0.0, CURVE_R])
+            .collect();
         r[4..20].copy_from_slice(&v);
         r[20..36].copy_from_slice(&v);
         r[36] = 1.0;
@@ -294,41 +359,112 @@ fn checked(kind: f32) -> Vec<(usize, f32)> {
 /// `OptixBuildFlags` of `BuildOptions { random_vertex_access: true, ..Default::default() }`,
 /// which the built-in intersection modules must be compiled for.
 fn build_flags() -> u32 {
-    (sys::OptixBuildFlags_OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_COMPACTION | sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS) as u32
+    (sys::OptixBuildFlags_OPTIX_BUILD_FLAG_PREFER_FAST_TRACE
+        | sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_COMPACTION
+        | sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS) as u32
 }
 
 /// The programs this case links.
-const ENTRIES: &[&str] = &["__raygen__geo", "__miss__geo", "__closesthit__geo_tri", "__closesthit__geo_sphere", "__closesthit__geo_curve"];
+const ENTRIES: &[&str] = &[
+    "__raygen__geo",
+    "__miss__geo",
+    "__closesthit__geo_tri",
+    "__closesthit__geo_sphere",
+    "__closesthit__geo_curve",
+];
 
 /// Runs the case.
 pub fn run(g: &Gpu) -> R {
     let mut o = opts("params_geo", size_of::<Params>())?;
     o.primitive_types = (sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE
         | sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
-        | sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE) as u32;
+        | sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE)
+        as u32;
     let module = g.module(&Default::default(), &o, ENTRIES)?;
-    let is = |primitive| Module::builtin_intersection(&g.ctx, &Default::default(), &o, BuiltinIs { primitive, motion_blur: false, build_flags: build_flags(), endcaps: false });
+    let is = |primitive| {
+        Module::builtin_intersection(
+            &g.ctx,
+            &Default::default(),
+            &o,
+            BuiltinIs {
+                primitive,
+                motion_blur: false,
+                build_flags: build_flags(),
+                endcaps: false,
+            },
+        )
+    };
     let sphere_is = is(Primitive::Sphere).ctx("sphere intersector")?;
     let curve_is = is(Primitive::RoundCubicBspline).ctx("curve intersector")?;
     let raygen = ProgramGroup::raygen(&module, "__raygen__geo").ctx("raygen")?;
     let miss = ProgramGroup::miss(&module, "__miss__geo").ctx("miss")?;
-    let tri = ProgramGroup::hit_group(&g.ctx, HitGroup { closest_hit: Some((&module, "__closesthit__geo_tri")), ..Default::default() }).ctx("triangle hit group")?;
-    let sph = ProgramGroup::hit_group(&g.ctx, HitGroup::builtin(Some((&module, "__closesthit__geo_sphere")), &sphere_is)).ctx("sphere hit group")?;
-    let crv = ProgramGroup::hit_group(&g.ctx, HitGroup::builtin(Some((&module, "__closesthit__geo_curve")), &curve_is)).ctx("curve hit group")?;
-    let pipeline = g.pipeline(&o, LinkOptions::default(), &[raygen.clone(), miss.clone(), tri.clone(), sph.clone(), crv.clone()])?;
-    let hits = [SbtRecord::new(&tri, 0u32), SbtRecord::new(&sph, 0u32), SbtRecord::new(&crv, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("hit records")?;
-    let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("raygen record")?, &[SbtRecord::new(&miss, 0u32).ctx("miss record")?], &hits).ctx("SBT")?;
+    let tri = ProgramGroup::hit_group(
+        &g.ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__geo_tri")),
+            ..Default::default()
+        },
+    )
+    .ctx("triangle hit group")?;
+    let sph = ProgramGroup::hit_group(
+        &g.ctx,
+        HitGroup::builtin(Some((&module, "__closesthit__geo_sphere")), &sphere_is),
+    )
+    .ctx("sphere hit group")?;
+    let crv = ProgramGroup::hit_group(
+        &g.ctx,
+        HitGroup::builtin(Some((&module, "__closesthit__geo_curve")), &curve_is),
+    )
+    .ctx("curve hit group")?;
+    let pipeline = g.pipeline(
+        &o,
+        LinkOptions::default(),
+        &[
+            raygen.clone(),
+            miss.clone(),
+            tri.clone(),
+            sph.clone(),
+            crv.clone(),
+        ],
+    )?;
+    let hits = [
+        SbtRecord::new(&tri, 0u32),
+        SbtRecord::new(&sph, 0u32),
+        SbtRecord::new(&crv, 0u32),
+    ]
+    .into_iter()
+    .collect::<nv_optix::Result<Vec<_>>>()
+    .ctx("hit records")?;
+    let sbt = ShaderBindingTable::new(
+        &g.stream,
+        &SbtRecord::new(&raygen, 0u32).ctx("raygen record")?,
+        &[SbtRecord::new(&miss, 0u32).ctx("miss record")?],
+        &hits,
+    )
+    .ctx("SBT")?;
 
-    let bo = BuildOptions { random_vertex_access: true, ..Default::default() };
+    let bo = BuildOptions {
+        random_vertex_access: true,
+        ..Default::default()
+    };
     let mut scratch = Scratch::new(&g.stream);
     let verts = g.up(&QUAD)?;
     let index = g.up(&TRIS)?;
-    let mesh = TriangleMesh { indices: Some(Indices::U32(&index)), flags: &[GeometryFlags::DISABLE_ANYHIT], ..TriangleMesh::new(&verts) };
-    let tri_gas = Accel::triangles(&g.ctx, &g.stream, &mut scratch, &[mesh], bo).ctx("triangle GAS")?;
+    let mesh = TriangleMesh {
+        indices: Some(Indices::U32(&index)),
+        flags: &[GeometryFlags::DISABLE_ANYHIT],
+        ..TriangleMesh::new(&verts)
+    };
+    let tri_gas =
+        Accel::triangles(&g.ctx, &g.stream, &mut scratch, &[mesh], bo).ctx("triangle GAS")?;
     let centers = g.up(&[[SPHERE[0], SPHERE[1], SPHERE[2]]])?;
     let radius = g.up(&[SPHERE[3]])?;
-    let spheres = Spheres { flags: &[GeometryFlags::DISABLE_ANYHIT], ..Spheres::new(&centers, Radii::Single(Keys::One(&radius))) };
-    let sph_gas = Accel::spheres(&g.ctx, &g.stream, &mut scratch, &[spheres], bo).ctx("sphere GAS")?;
+    let spheres = Spheres {
+        flags: &[GeometryFlags::DISABLE_ANYHIT],
+        ..Spheres::new(&centers, Radii::Single(Keys::One(&radius)))
+    };
+    let sph_gas =
+        Accel::spheres(&g.ctx, &g.stream, &mut scratch, &[spheres], bo).ctx("sphere GAS")?;
     let cps = g.up(&CURVE_Y.map(|y| [CURVE_X, y, 0.0]))?;
     let widths = g.up(&[CURVE_R; 6])?;
     let segs = g.up(&[0u32, 1, 2])?;
@@ -345,12 +481,34 @@ pub fn run(g: &Gpu) -> R {
     let crv_gas = Accel::curves(&g.ctx, &g.stream, &mut scratch, &[curves], bo).ctx("curve GAS")?;
     let mut ti = Instance::new(&tri_gas);
     ti.transform[3] = TRI_DX;
-    let insts = [ti, Instance { sbt_offset: 1, ..Instance::new(&sph_gas) }, Instance { sbt_offset: 2, ..Instance::new(&crv_gas) }];
-    let ias = Accel::instances(&g.ctx, &g.stream, &mut scratch, &insts, BuildOptions::default()).ctx("IAS")?;
+    let insts = [
+        ti,
+        Instance {
+            sbt_offset: 1,
+            ..Instance::new(&sph_gas)
+        },
+        Instance {
+            sbt_offset: 2,
+            ..Instance::new(&crv_gas)
+        },
+    ];
+    let ias = Accel::instances(
+        &g.ctx,
+        &g.stream,
+        &mut scratch,
+        &insts,
+        BuildOptions::default(),
+    )
+    .ctx("IAS")?;
 
     let n = (W * H * 2) as usize;
     let out = g.zeros::<f32>(n * REC)?;
-    let params = Params { out: out.cu_deviceptr(), handle: ias.handle(), width: W, height: H };
+    let params = Params {
+        out: out.cu_deviceptr(),
+        handle: ias.handle(),
+        width: W,
+        height: H,
+    };
     // SAFETY: `params` matches the device struct; no program reads SBT data; `out` holds `REC`
     // floats per launch index; everything outlives the launch (it synchronizes).
     unsafe { g.launch(&pipeline, &sbt, &params, [W, H, 2]) }?;
@@ -361,7 +519,9 @@ pub fn run(g: &Gpu) -> R {
     for z in 0..2 {
         for y in 0..H {
             for x in 0..W {
-                let Some(want) = expected(x, y, z) else { continue };
+                let Some(want) = expected(x, y, z) else {
+                    continue;
+                };
                 let base = (((z * H + y) * W + x) as usize) * REC;
                 kinds[want[0] as usize] += 1;
                 for (slot, tol) in checked(want[0]) {
@@ -378,7 +538,9 @@ pub fn run(g: &Gpu) -> R {
     close("geometry records", &gv, &wv, 0.0, |i| labels[i].clone())?;
     // Every kind must actually have been checked on both layers.
     if kinds.iter().any(|k| *k < 8) {
-        return Err(format!("too few checked pixels per kind (miss, tri, sphere, curve): {kinds:?}"));
+        return Err(format!(
+            "too few checked pixels per kind (miss, tri, sphere, curve): {kinds:?}"
+        ));
     }
     println!("geometry: checked pixels (miss, triangle, sphere, curve) = {kinds:?}");
     Ok(())

@@ -95,7 +95,8 @@ pub trait CoopElem: Copy + sealed::Sealed {
 
 impl sealed::Sealed for i8 {}
 impl CoopElem for i8 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_INT8;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_INT8;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         // Zero-extends the byte, as the header reads it through `unsigned char`.
@@ -109,7 +110,8 @@ impl CoopElem for i8 {
 
 impl sealed::Sealed for u8 {}
 impl CoopElem for u8 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UINT8;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UINT8;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         u32::from(self)
@@ -122,7 +124,8 @@ impl CoopElem for u8 {
 
 impl sealed::Sealed for i32 {}
 impl CoopElem for i32 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_INT32;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_INT32;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         self as u32
@@ -135,7 +138,8 @@ impl CoopElem for i32 {
 
 impl sealed::Sealed for u32 {}
 impl CoopElem for u32 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UINT32;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UINT32;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         self
@@ -148,7 +152,8 @@ impl CoopElem for u32 {
 
 impl sealed::Sealed for f32 {}
 impl CoopElem for f32 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT32;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT32;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         self.to_bits()
@@ -161,7 +166,8 @@ impl CoopElem for f32 {
 
 impl sealed::Sealed for F16 {}
 impl CoopElem for F16 {
-    const ELEM: OptixCoopVecElemType = crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT16;
+    const ELEM: OptixCoopVecElemType =
+        crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT16;
     #[inline(always)]
     fn to_reg(self) -> u32 {
         u32::from(self.0)
@@ -319,7 +325,16 @@ unsafe fn op2<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI
         // SAFETY: caller's contract; operands are live for the call and OptiX writes all `NO`
         // result elements before returning, so `out` is initialized.
         unsafe {
-            raw::vector_op2_ptr(OP, oe, no, ie, ni, a.addr(), b.addr(), out.as_mut_ptr() as u64);
+            raw::vector_op2_ptr(
+                OP,
+                oe,
+                no,
+                ie,
+                ni,
+                a.addr(),
+                b.addr(),
+                out.as_mut_ptr() as u64,
+            );
             CoopVec(out.assume_init())
         }
     } else if NO <= 16 && NI <= 16 {
@@ -352,7 +367,17 @@ unsafe fn op3<const OP: u32, O: CoopElem, const NO: usize, I: CoopElem, const NI
         // SAFETY: caller's contract; operands are live for the call and OptiX writes all `NO`
         // result elements before returning, so `out` is initialized.
         unsafe {
-            raw::vector_op3_ptr(OP, oe, no, ie, ni, a.addr(), b.addr(), c.addr(), out.as_mut_ptr() as u64);
+            raw::vector_op3_ptr(
+                OP,
+                oe,
+                no,
+                ie,
+                ni,
+                a.addr(),
+                b.addr(),
+                c.addr(),
+                out.as_mut_ptr() as u64,
+            );
             CoopVec(out.assume_init())
         }
     } else if NO <= 16 && NI <= 16 {
@@ -463,7 +488,10 @@ pub unsafe fn cvt<O: CoopElem, const NO: usize, I: CoopElem, const NI: usize>(
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn min<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn min<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::MIN }, T, N, T, N>(a, b) }
 }
@@ -485,7 +513,10 @@ pub unsafe fn min_scalar<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: T) -
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn max<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn max<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::MAX }, T, N, T, N>(a, b) }
 }
@@ -507,7 +538,10 @@ pub unsafe fn max_scalar<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: T) -
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn mul<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn mul<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::MUL }, T, N, T, N>(a, b) }
 }
@@ -518,7 +552,10 @@ pub unsafe fn mul<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T,
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn add<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn add<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::ADD }, T, N, T, N>(a, b) }
 }
@@ -529,7 +566,10 @@ pub unsafe fn add<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T,
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn sub<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn sub<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::SUB }, T, N, T, N>(a, b) }
 }
@@ -540,7 +580,10 @@ pub unsafe fn sub<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T,
 ///
 /// As [`exp2`].
 #[inline(always)]
-pub unsafe fn step<T: CoopElem, const N: usize>(a: &CoopVec<T, N>, b: &CoopVec<T, N>) -> CoopVec<T, N> {
+pub unsafe fn step<T: CoopElem, const N: usize>(
+    a: &CoopVec<T, N>,
+    b: &CoopVec<T, N>,
+) -> CoopVec<T, N> {
     // SAFETY: forwarded contract.
     unsafe { op2::<{ op::STEP }, T, N, T, N>(a, b) }
 }
@@ -593,8 +636,24 @@ unsafe fn matvec<
         // elements before returning, so `out` is initialized.
         unsafe {
             raw::matvecmul_ptr(
-                oe, no, ie, ni, interp, no, ni, mat, mat_off, stride, layout, tr, me, bias, bias_off, be,
-                v.addr(), out.as_mut_ptr() as u64,
+                oe,
+                no,
+                ie,
+                ni,
+                interp,
+                no,
+                ni,
+                mat,
+                mat_off,
+                stride,
+                layout,
+                tr,
+                me,
+                bias,
+                bias_off,
+                be,
+                v.addr(),
+                out.as_mut_ptr() as u64,
             );
             CoopVec(out.assume_init())
         }
@@ -659,7 +718,11 @@ pub unsafe fn matmul_bias<
     stride: u32,
 ) -> CoopVec<O, N> {
     // SAFETY: forwarded contract.
-    unsafe { matvec::<O, I, INTERP, LAYOUT, TRANSPOSE, N, K, MAT, BIAS>(v, mat, mat_off, stride, bias, bias_off) }
+    unsafe {
+        matvec::<O, I, INTERP, LAYOUT, TRANSPOSE, N, K, MAT, BIAS>(
+            v, mat, mat_off, stride, bias, bias_off,
+        )
+    }
 }
 
 /// Matrix-vector multiply without bias: `matrix[N x K] * v[K]` (`optixCoopVecMatMul` without the
@@ -689,9 +752,17 @@ pub unsafe fn matmul<
 ) -> CoopVec<O, N> {
     // SAFETY: forwarded contract.
     unsafe {
-        matvec::<O, I, INTERP, LAYOUT, TRANSPOSE, N, K, MAT, { crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UNKNOWN }>(
-            v, mat, mat_off, stride, 0, 0,
-        )
+        matvec::<
+            O,
+            I,
+            INTERP,
+            LAYOUT,
+            TRANSPOSE,
+            N,
+            K,
+            MAT,
+            { crate::sys::OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_UNKNOWN },
+        >(v, mat, mat_off, stride, 0, 0)
     }
 }
 
@@ -747,15 +818,32 @@ pub unsafe fn outer_product_acc<
     let (ae, an, be, bn, layout) = (A::ELEM, NA as u32, B::ELEM, NB as u32, LAYOUT);
     if by_ptr::<A>(NA) || by_ptr::<B>(NB) {
         // SAFETY: forwarded contract; both operands are live for the call.
-        unsafe { raw::outer_product_accumulate_ptr(ae, an, be, bn, out, off, layout, stride, a.addr(), b.addr()) }
+        unsafe {
+            raw::outer_product_accumulate_ptr(
+                ae,
+                an,
+                be,
+                bn,
+                out,
+                off,
+                layout,
+                stride,
+                a.addr(),
+                b.addr(),
+            )
+        }
     } else if NB <= 16 && NA <= 16 {
         let (ia, ib): ([u32; 16], [u32; 16]) = (pack(a), pack(b));
         // SAFETY: forwarded contract.
-        unsafe { regs16!(raw::outer_product_accumulate_16xi32; ae, an, be, bn, out, off, layout, stride; ia, ib) }
+        unsafe {
+            regs16!(raw::outer_product_accumulate_16xi32; ae, an, be, bn, out, off, layout, stride; ia, ib)
+        }
     } else {
         let (ia, ib): ([u32; 64], [u32; 64]) = (pack(a), pack(b));
         // SAFETY: forwarded contract.
-        unsafe { regs64!(raw::outer_product_accumulate_64xi32; ae, an, be, bn, out, off, layout, stride; ia, ib) }
+        unsafe {
+            regs64!(raw::outer_product_accumulate_64xi32; ae, an, be, bn, out, off, layout, stride; ia, ib)
+        }
     }
 }
 

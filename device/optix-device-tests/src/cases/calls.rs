@@ -18,7 +18,8 @@ use super::common::{Ctx, Gpu, R, close, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, device, kernel};
 use nv_optix::{
-    Accel, BuildOptions, GeometryFlags, HitGroup, LinkOptions, ModuleOptions, PayloadSemantics, PayloadType, ProgramGroup, Programs, SbtRecord, Scratch, ShaderBindingTable, StackSizes,
+    Accel, BuildOptions, GeometryFlags, HitGroup, LinkOptions, ModuleOptions, PayloadSemantics,
+    PayloadType, ProgramGroup, Programs, SbtRecord, Scratch, ShaderBindingTable, StackSizes,
     TriangleMesh,
 };
 use optix_device::sys as dsys;
@@ -43,7 +44,12 @@ unsafe impl cuda_device::ConstantMemoryValue for Params {}
 /// Ray `x` of either case: the even ones hit the triangle.
 fn ray(x: u32) -> Ray {
     let ox = if x.is_multiple_of(2) { 0.25 } else { 2.0 };
-    Ray::new([ox, 0.25 + x as f32 * 0.01, -1.0], [0.0, 0.0, 1.0], 0.0, 1.0e16)
+    Ray::new(
+        [ox, 0.25 + x as f32 * 0.01, -1.0],
+        [0.0, 0.0, 1.0],
+        0.0,
+        1.0e16,
+    )
 }
 
 const ID0: u32 = dsys::OptixPayloadTypeID_OPTIX_PAYLOAD_TYPE_ID_0;
@@ -93,9 +99,31 @@ mod kernels {
             let x = state::launch_index()[0];
             let p = PT.get();
             let mut a = [x, 0u32];
-            trace::trace(p.handle, &ray(x), &TraceOptions { payload_type: ID0, sbt_offset: 0, sbt_stride: 2, miss_index: 0, ..TraceOptions::default() }, &mut a);
+            trace::trace(
+                p.handle,
+                &ray(x),
+                &TraceOptions {
+                    payload_type: ID0,
+                    sbt_offset: 0,
+                    sbt_stride: 2,
+                    miss_index: 0,
+                    ..TraceOptions::default()
+                },
+                &mut a,
+            );
             let mut b = [x, 0u32, 0, 0];
-            trace::trace(p.handle, &ray(x), &TraceOptions { payload_type: ID1, sbt_offset: 1, sbt_stride: 2, miss_index: 1, ..TraceOptions::default() }, &mut b);
+            trace::trace(
+                p.handle,
+                &ray(x),
+                &TraceOptions {
+                    payload_type: ID1,
+                    sbt_offset: 1,
+                    sbt_stride: 2,
+                    miss_index: 1,
+                    ..TraceOptions::default()
+                },
+                &mut b,
+            );
             let o = (p.out as *mut u32).add(6 * x as usize);
             *o = a[0];
             *o.add(1) = a[1];
@@ -155,10 +183,18 @@ mod kernels {
             let p = CALL.get();
             let o = (p.out as *mut u32).add(5 * x as usize);
             *o = (x as f32 * 0.25).to_bits();
-            let m = optix_device::direct_call!(0, fn(u32, f32, u64, f64) -> f32, (x, 1.5f32, o as u64, 0.125f64 * x as f64));
+            let m = optix_device::direct_call!(
+                0,
+                fn(u32, f32, u64, f64) -> f32,
+                (x, 1.5f32, o as u64, 0.125f64 * x as f64)
+            );
             *o = m.to_bits();
             optix_device::direct_call!(1, fn(u64, u32), (o.add(1) as u64, x + 1));
-            *o.add(4) = u32::from(optix_device::direct_call!(3, fn(u16, i16) -> u16, (0xFFF0 ^ x as u16, -3i16)));
+            *o.add(4) = u32::from(optix_device::direct_call!(
+                3,
+                fn(u16, i16) -> u16,
+                (0xFFF0 ^ x as u16, -3i16)
+            ));
             let mut w = [x, 0u32];
             trace::trace(p.handle, &ray(x), &TraceOptions::default(), &mut w);
             *o.add(2) = w[0];
@@ -186,7 +222,17 @@ mod kernels {
 fn tri_gas(g: &Gpu) -> R<std::sync::Arc<Accel>> {
     let verts = g.up(&[[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])?;
     let mut scratch = Scratch::new(&g.stream);
-    Accel::triangles(&g.ctx, &g.stream, &mut scratch, &[TriangleMesh { flags: &[GeometryFlags::DISABLE_ANYHIT], ..TriangleMesh::new(&verts) }], BuildOptions::default()).ctx("GAS")
+    Accel::triangles(
+        &g.ctx,
+        &g.stream,
+        &mut scratch,
+        &[TriangleMesh {
+            flags: &[GeometryFlags::DISABLE_ANYHIT],
+            ..TriangleMesh::new(&verts)
+        }],
+        BuildOptions::default(),
+    )
+    .ctx("GAS")
 }
 
 /// Runs `payload_types`.
@@ -198,40 +244,148 @@ pub fn payload_types(g: &Gpu) -> R {
     let mut o = opts("params_pt", size_of::<Params>())?;
     o.payload_values = 0;
     o.single_gas = true;
-    let module = g.module(&ModuleOptions { payload_types: &types, ..Default::default() }, &o, &["__raygen__pt", "__closesthit__pt0", "__closesthit__pt1", "__miss__pt0", "__miss__pt1"])?;
-    let raygen = ProgramGroup::new(&g.ctx, Programs::Raygen(&module, "__raygen__pt"), None).ctx("raygen")?;
-    let ms0 = ProgramGroup::new(&g.ctx, Programs::Miss(&module, "__miss__pt0"), Some(pt0)).ctx("miss 0")?;
-    let ms1 = ProgramGroup::new(&g.ctx, Programs::Miss(&module, "__miss__pt1"), Some(pt1)).ctx("miss 1")?;
-    let ch0 = ProgramGroup::new(&g.ctx, Programs::HitGroup(HitGroup { closest_hit: Some((&module, "__closesthit__pt0")), ..Default::default() }), Some(pt0)).ctx("hit 0")?;
-    let ch1 = ProgramGroup::new(&g.ctx, Programs::HitGroup(HitGroup { closest_hit: Some((&module, "__closesthit__pt1")), ..Default::default() }), Some(pt1)).ctx("hit 1")?;
-    let pipeline = g.pipeline(&o, LinkOptions::default(), &[raygen.clone(), ms0.clone(), ms1.clone(), ch0.clone(), ch1.clone()])?;
-    let misses = [SbtRecord::new(&ms0, 0u32), SbtRecord::new(&ms1, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("miss records")?;
-    let hits = [SbtRecord::new(&ch0, 0u32), SbtRecord::new(&ch1, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("hit records")?;
-    let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &misses, &hits).ctx("SBT")?;
+    let module = g.module(
+        &ModuleOptions {
+            payload_types: &types,
+            ..Default::default()
+        },
+        &o,
+        &[
+            "__raygen__pt",
+            "__closesthit__pt0",
+            "__closesthit__pt1",
+            "__miss__pt0",
+            "__miss__pt1",
+        ],
+    )?;
+    let raygen =
+        ProgramGroup::new(&g.ctx, Programs::Raygen(&module, "__raygen__pt"), None).ctx("raygen")?;
+    let ms0 = ProgramGroup::new(&g.ctx, Programs::Miss(&module, "__miss__pt0"), Some(pt0))
+        .ctx("miss 0")?;
+    let ms1 = ProgramGroup::new(&g.ctx, Programs::Miss(&module, "__miss__pt1"), Some(pt1))
+        .ctx("miss 1")?;
+    let ch0 = ProgramGroup::new(
+        &g.ctx,
+        Programs::HitGroup(HitGroup {
+            closest_hit: Some((&module, "__closesthit__pt0")),
+            ..Default::default()
+        }),
+        Some(pt0),
+    )
+    .ctx("hit 0")?;
+    let ch1 = ProgramGroup::new(
+        &g.ctx,
+        Programs::HitGroup(HitGroup {
+            closest_hit: Some((&module, "__closesthit__pt1")),
+            ..Default::default()
+        }),
+        Some(pt1),
+    )
+    .ctx("hit 1")?;
+    let pipeline = g.pipeline(
+        &o,
+        LinkOptions::default(),
+        &[
+            raygen.clone(),
+            ms0.clone(),
+            ms1.clone(),
+            ch0.clone(),
+            ch1.clone(),
+        ],
+    )?;
+    let misses = [SbtRecord::new(&ms0, 0u32), SbtRecord::new(&ms1, 0u32)]
+        .into_iter()
+        .collect::<nv_optix::Result<Vec<_>>>()
+        .ctx("miss records")?;
+    let hits = [SbtRecord::new(&ch0, 0u32), SbtRecord::new(&ch1, 0u32)]
+        .into_iter()
+        .collect::<nv_optix::Result<Vec<_>>>()
+        .ctx("hit records")?;
+    let sbt = ShaderBindingTable::new(
+        &g.stream,
+        &SbtRecord::new(&raygen, 0u32).ctx("rg")?,
+        &misses,
+        &hits,
+    )
+    .ctx("SBT")?;
     let gas = tri_gas(g)?;
     let out = g.zeros::<u32>(6 * N as usize)?;
-    let params = Params { out: out.cu_deviceptr(), handle: gas.handle() };
+    let params = Params {
+        out: out.cu_deviceptr(),
+        handle: gas.handle(),
+    };
     // SAFETY: `params` matches the device struct; `out` holds 6 words per thread; no SBT data.
     unsafe { g.launch(&pipeline, &sbt, &params, [N, 1, 1]) }?;
     let got = g.down(&out)?;
-    let want: Vec<u32> = (0..N).flat_map(|x| if x % 2 == 0 { [x * 2, 0xA0, x * 3, 0xB1, 40, 7] } else { [x + 1000, 0xA9, x + 2000, 0xB9, 0, 9] }).collect();
-    same("payloads of type 0 (2 words) and type 1 (4 words)", &got, &want, |i| format!("ray {} word {}", i / 6, i % 6))
+    let want: Vec<u32> = (0..N)
+        .flat_map(|x| {
+            if x % 2 == 0 {
+                [x * 2, 0xA0, x * 3, 0xB1, 40, 7]
+            } else {
+                [x + 1000, 0xA9, x + 2000, 0xB9, 0, 9]
+            }
+        })
+        .collect();
+    same(
+        "payloads of type 0 (2 words) and type 1 (4 words)",
+        &got,
+        &want,
+        |i| format!("ray {} word {}", i / 6, i % 6),
+    )
 }
 
 /// Runs `callables`.
 pub fn callables(g: &Gpu) -> R {
     let mut o = opts("params_call", size_of::<Params>())?;
     o.single_gas = true;
-    let module = g.module(&Default::default(), &o, &["__raygen__call", "__closesthit__call", "__miss__call", "__direct_callable__mix", "__direct_callable__store", "__continuation_callable__cc", "__direct_callable__narrow"])?;
+    let module = g.module(
+        &Default::default(),
+        &o,
+        &[
+            "__raygen__call",
+            "__closesthit__call",
+            "__miss__call",
+            "__direct_callable__mix",
+            "__direct_callable__store",
+            "__continuation_callable__cc",
+            "__direct_callable__narrow",
+        ],
+    )?;
     let raygen = ProgramGroup::raygen(&module, "__raygen__call").ctx("raygen")?;
     let miss = ProgramGroup::miss(&module, "__miss__call").ctx("miss")?;
-    let hit = ProgramGroup::hit_group(&g.ctx, HitGroup { closest_hit: Some((&module, "__closesthit__call")), ..Default::default() }).ctx("hit group")?;
-    let mix = ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__mix")), None).ctx("dc mix")?;
-    let store = ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__store")), None).ctx("dc store")?;
-    let cc = ProgramGroup::callables(&g.ctx, None, Some((&module, "__continuation_callable__cc"))).ctx("cc")?;
-    let narrow = ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__narrow")), None).ctx("dc narrow")?;
-    let groups = [raygen.clone(), miss.clone(), hit.clone(), mix.clone(), store.clone(), cc.clone(), narrow.clone()];
-    let link = LinkOptions { max_trace_depth: 1, max_cc_depth: 1, max_dc_depth_from_state: 1, max_dc_depth_from_traversal: 0, max_graph_depth: 1 };
+    let hit = ProgramGroup::hit_group(
+        &g.ctx,
+        HitGroup {
+            closest_hit: Some((&module, "__closesthit__call")),
+            ..Default::default()
+        },
+    )
+    .ctx("hit group")?;
+    let mix = ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__mix")), None)
+        .ctx("dc mix")?;
+    let store = ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__store")), None)
+        .ctx("dc store")?;
+    let cc = ProgramGroup::callables(&g.ctx, None, Some((&module, "__continuation_callable__cc")))
+        .ctx("cc")?;
+    let narrow =
+        ProgramGroup::callables(&g.ctx, Some((&module, "__direct_callable__narrow")), None)
+            .ctx("dc narrow")?;
+    let groups = [
+        raygen.clone(),
+        miss.clone(),
+        hit.clone(),
+        mix.clone(),
+        store.clone(),
+        cc.clone(),
+        narrow.clone(),
+    ];
+    let link = LinkOptions {
+        max_trace_depth: 1,
+        max_cc_depth: 1,
+        max_dc_depth_from_state: 1,
+        max_dc_depth_from_traversal: 0,
+        max_graph_depth: 1,
+    };
     let pipeline = g.pipeline(&o, link, &groups)?;
     let mut acc = StackSizes::default();
     for gr in &groups {
@@ -239,12 +393,30 @@ pub fn callables(g: &Gpu) -> R {
     }
     let stack = acc.compute(1, 1, 1).ctx("compute stack")?;
     pipeline.set_stack(stack, 1).ctx("set_stack")?;
-    let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &[SbtRecord::new(&miss, 0u32).ctx("ms")?], &[SbtRecord::new(&hit, 0u32).ctx("hg")?])
-        .and_then(|s| s.with_callables(&g.stream, &[SbtRecord::new(&mix, 0u32)?, SbtRecord::new(&store, 0u32)?, SbtRecord::new(&cc, 0u32)?, SbtRecord::new(&narrow, 0u32)?]))
-        .ctx("SBT")?;
+    let sbt = ShaderBindingTable::new(
+        &g.stream,
+        &SbtRecord::new(&raygen, 0u32).ctx("rg")?,
+        &[SbtRecord::new(&miss, 0u32).ctx("ms")?],
+        &[SbtRecord::new(&hit, 0u32).ctx("hg")?],
+    )
+    .and_then(|s| {
+        s.with_callables(
+            &g.stream,
+            &[
+                SbtRecord::new(&mix, 0u32)?,
+                SbtRecord::new(&store, 0u32)?,
+                SbtRecord::new(&cc, 0u32)?,
+                SbtRecord::new(&narrow, 0u32)?,
+            ],
+        )
+    })
+    .ctx("SBT")?;
     let gas = tri_gas(g)?;
     let out = g.zeros::<u32>(5 * N as usize)?;
-    let params = Params { out: out.cu_deviceptr(), handle: gas.handle() };
+    let params = Params {
+        out: out.cu_deviceptr(),
+        handle: gas.handle(),
+    };
     // SAFETY: `params` matches the device struct; `out` holds 5 words per thread; no SBT data.
     unsafe { g.launch(&pipeline, &sbt, &params, [N, 1, 1]) }?;
     let got = g.down(&out)?;
@@ -252,11 +424,31 @@ pub fn callables(g: &Gpu) -> R {
         let r = &got[5 * x as usize..][..5];
         let f = |w: u32| f32::from_bits(w);
         let mix = x as f32 + 1.5 + x as f32 * 0.25 + (0.125f64 * f64::from(x)) as f32;
-        close(&format!("thread {x} direct callable (u32, f32, u64, f64) -> f32"), &[f(r[0])], &[mix], 1e-5, |_| String::new())?;
-        let cc = if x % 2 == 0 { (x as f32 * 0.5 + 0.75).to_bits() } else { 0xDEAD };
-        same(&format!("thread {x} (void callable store, payload x, continuation result / miss)"), &r[1..4], &[(x + 1) * 3, x, cc], |j| format!("[{j}]"))?;
+        close(
+            &format!("thread {x} direct callable (u32, f32, u64, f64) -> f32"),
+            &[f(r[0])],
+            &[mix],
+            1e-5,
+            |_| String::new(),
+        )?;
+        let cc = if x % 2 == 0 {
+            (x as f32 * 0.5 + 0.75).to_bits()
+        } else {
+            0xDEAD
+        };
+        same(
+            &format!("thread {x} (void callable store, payload x, continuation result / miss)"),
+            &r[1..4],
+            &[(x + 1) * 3, x, cc],
+            |j| format!("[{j}]"),
+        )?;
         let narrow = (0xFFF0 ^ x as u16).wrapping_add(-3i16 as u16);
-        same(&format!("thread {x} direct callable (u16, i16) -> u16"), &r[4..5], &[u32::from(narrow)], |_| String::new())?;
+        same(
+            &format!("thread {x} direct callable (u16, i16) -> u16"),
+            &r[4..5],
+            &[u32::from(narrow)],
+            |_| String::new(),
+        )?;
     }
     println!("callables: {N} threads, stack {stack:?}");
     Ok(())

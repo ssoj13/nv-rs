@@ -14,8 +14,14 @@ use bytemuck::Pod;
 pub trait Payload: Pod {
     /// Number of 32-bit payload registers.
     const WORDS: u32 = {
-        assert!(size_of::<Self>().is_multiple_of(4), "payload size must be a multiple of 4 bytes");
-        assert!(size_of::<Self>() <= 128, "payload is at most 32 words (128 bytes)");
+        assert!(
+            size_of::<Self>().is_multiple_of(4),
+            "payload size must be a multiple of 4 bytes"
+        );
+        assert!(
+            size_of::<Self>() <= 128,
+            "payload is at most 32 words (128 bytes)"
+        );
         (size_of::<Self>() / 4) as u32
     };
 }
@@ -28,7 +34,13 @@ pub(crate) fn to_words<P: Payload>(p: &P) -> [u32; 32] {
     let mut w = [0u32; 32];
     let _ = P::WORDS; // const-evaluates the size checks
     // SAFETY: `P` is Pod and at most 128 bytes (checked by `WORDS`); `w` holds 128 bytes.
-    unsafe { core::ptr::copy_nonoverlapping((p as *const P).cast::<u8>(), w.as_mut_ptr().cast::<u8>(), size_of::<P>()) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (p as *const P).cast::<u8>(),
+            w.as_mut_ptr().cast::<u8>(),
+            size_of::<P>(),
+        )
+    };
     w
 }
 
@@ -42,7 +54,11 @@ pub(crate) fn from_words<P: Payload>(w: &[u32; 32]) -> P {
     // SAFETY: as in `to_words`; all `size_of::<P>()` bytes are written and every bit pattern is a
     // valid `P` (Pod).
     unsafe {
-        core::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), p.as_mut_ptr().cast::<u8>(), size_of::<P>());
+        core::ptr::copy_nonoverlapping(
+            w.as_ptr().cast::<u8>(),
+            p.as_mut_ptr().cast::<u8>(),
+            size_of::<P>(),
+        );
         p.assume_init()
     }
 }

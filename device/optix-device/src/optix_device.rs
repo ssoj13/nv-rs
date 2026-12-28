@@ -61,14 +61,22 @@ pub const INVENTORY: &str = include_str!(concat!(env!("OUT_DIR"), "/optix_device
 
 /// OptiX types and constants (`optix_types.h`, generated, `no_std`): transform structs, enums,
 /// flags — the same definitions the host `optix-sys` crate uses.
-#[expect(missing_docs, non_camel_case_types, non_upper_case_globals, non_snake_case, clippy::all, clippy::undocumented_unsafe_blocks, reason = "bindgen output")]
+#[expect(
+    missing_docs,
+    non_camel_case_types,
+    non_upper_case_globals,
+    non_snake_case,
+    clippy::all,
+    clippy::undocumented_unsafe_blocks,
+    reason = "bindgen output"
+)]
 pub mod sys {
     include!(concat!(env!("OUT_DIR"), "/optix_types.rs"));
 }
 
-/// `direct_call!(sbt_index, fn(T, ...) -> R, (args...))`: calls a direct callable program
-/// (`optixDirectCall`) as an indirect PTX call; use inside `unsafe`.
-pub use optix_device_macros::direct_call;
 /// `continuation_call!(sbt_index, fn(T, ...) -> R, (args...))`: calls a continuation callable
 /// program (`optixContinuationCall`); use inside `unsafe`.
 pub use optix_device_macros::continuation_call;
+/// `direct_call!(sbt_index, fn(T, ...) -> R, (args...))`: calls a direct callable program
+/// (`optixDirectCall`) as an indirect PTX call; use inside `unsafe`.
+pub use optix_device_macros::direct_call;

@@ -25,7 +25,13 @@ pub struct Ray {
 impl Ray {
     /// A ray from `origin` along `direction` over `[tmin, tmax]` at time 0.
     pub const fn new(origin: Float3, direction: Float3, tmin: f32, tmax: f32) -> Self {
-        Self { origin, direction, tmin, tmax, time: 0.0 }
+        Self {
+            origin,
+            direction,
+            tmin,
+            tmax,
+            time: 0.0,
+        }
     }
 }
 
@@ -75,10 +81,55 @@ pub unsafe fn trace<P: Payload>(handle: u64, ray: &Ray, opts: &TraceOptions, pay
     // SAFETY: forwarded contract; argument order is the header's `optixTrace`.
     let r = unsafe {
         raw::trace_typed_32(
-            opts.payload_type, handle, ox, oy, oz, dx, dy, dz, ray.tmin, ray.tmax, ray.time, opts.visibility_mask, opts.ray_flags,
-            opts.sbt_offset, opts.sbt_stride, opts.miss_index, P::WORDS,
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
-            p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24], p[25], p[26], p[27], p[28], p[29], p[30], p[31],
+            opts.payload_type,
+            handle,
+            ox,
+            oy,
+            oz,
+            dx,
+            dy,
+            dz,
+            ray.tmin,
+            ray.tmax,
+            ray.time,
+            opts.visibility_mask,
+            opts.ray_flags,
+            opts.sbt_offset,
+            opts.sbt_stride,
+            opts.miss_index,
+            P::WORDS,
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+            p[6],
+            p[7],
+            p[8],
+            p[9],
+            p[10],
+            p[11],
+            p[12],
+            p[13],
+            p[14],
+            p[15],
+            p[16],
+            p[17],
+            p[18],
+            p[19],
+            p[20],
+            p[21],
+            p[22],
+            p[23],
+            p[24],
+            p[25],
+            p[26],
+            p[27],
+            p[28],
+            p[29],
+            p[30],
+            p[31],
         )
     };
     *payload = from_words(&r);

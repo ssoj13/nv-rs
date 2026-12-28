@@ -66,21 +66,47 @@ pub fn run(g: &Gpu) -> R {
     let raygen = ProgramGroup::raygen(&module, "__raygen__ci").ctx("raygen")?;
     let miss = ProgramGroup::miss(&module, "__miss__ci").ctx("miss")?;
     let hit = ProgramGroup::hit_group(&g.ctx, HitGroup::default()).ctx("empty hit group")?;
-    let pipeline = g.pipeline(&o, LinkOptions { max_trace_depth: 0, ..Default::default() }, &[raygen.clone(), miss.clone(), hit.clone()])?;
-    let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &[SbtRecord::new(&miss, 0u32).ctx("ms")?], &[SbtRecord::new(&hit, 0u32).ctx("hg")?]).ctx("SBT")?;
+    let pipeline = g.pipeline(
+        &o,
+        LinkOptions {
+            max_trace_depth: 0,
+            ..Default::default()
+        },
+        &[raygen.clone(), miss.clone(), hit.clone()],
+    )?;
+    let sbt = ShaderBindingTable::new(
+        &g.stream,
+        &SbtRecord::new(&raygen, 0u32).ctx("rg")?,
+        &[SbtRecord::new(&miss, 0u32).ctx("ms")?],
+        &[SbtRecord::new(&hit, 0u32).ctx("hg")?],
+    )
+    .ctx("SBT")?;
 
     let table = [3u32, 5, 7, 11];
-    pipeline.write_symbol(&g.stream, "odt_ci_table", 0, &table).ctx("write_symbol odt_ci_table")?;
+    pipeline
+        .write_symbol(&g.stream, "odt_ci_table", 0, &table)
+        .ctx("write_symbol odt_ci_table")?;
     let out = g.zeros::<u32>(THREADS)?;
     let scale: [u32; SCALES] = std::array::from_fn(|i| 10 + i as u32);
-    let params = Params { out: out.cu_deviceptr(), scale };
+    let params = Params {
+        out: out.cu_deviceptr(),
+        scale,
+    };
     // SAFETY: `params` matches the device struct; `out` holds `THREADS` words; no SBT data; the
     // launch synchronizes.
     unsafe { g.launch(&pipeline, &sbt, &params, [THREADS as u32, 1, 1]) }?;
-    let want: Vec<u32> = (0..THREADS).map(|x| table[x % 4] * scale[x % SCALES] + x as u32).collect();
-    same("run-time indexed constant arrays", &g.down(&out)?, &want, |i| format!("[{i}]"))?;
+    let want: Vec<u32> = (0..THREADS)
+        .map(|x| table[x % 4] * scale[x % SCALES] + x as u32)
+        .collect();
+    same(
+        "run-time indexed constant arrays",
+        &g.down(&out)?,
+        &want,
+        |i| format!("[{i}]"),
+    )?;
 
-    let body = String::from_utf8(super::common::subset_ptx(&g.ptx, &["__raygen__ci"])?).ctx("subset")?;
+    let body =
+        String::from_utf8(super::common::subset_ptx(&g.ptx, &["__raygen__ci"])?).ctx("subset")?;
     println!(
         "const_index: {THREADS} threads, raygen uses brx.idx: {}, .local depot: {}",
         body.contains("brx.idx"),

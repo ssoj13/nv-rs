@@ -65,7 +65,10 @@ mod kernels {
                 o.add(N + 2).write(c[2]);
                 o.add(N + 3).write(c[3]);
             }
-            (&raw mut ODT_SYM_OUT).cast::<u32>().add(x).write_volatile(2 * v + 1);
+            (&raw mut ODT_SYM_OUT)
+                .cast::<u32>()
+                .add(x)
+                .write_volatile(2 * v + 1);
         }
     }
 
@@ -79,11 +82,22 @@ pub fn run(g: &Gpu) -> R {
     // under exactly those names, the input one with its initializer.
     let (sym_in, sym_out) = ("ODT_SYM_IN", "ODT_SYM_OUT");
     let ptx = String::from_utf8_lossy(&g.ptx).into_owned();
-    let decl = |n: &str| ptx.lines().find(|l| l.trim_start().starts_with(".visible") && l.contains(&format!(" {n}["))).map(str::to_owned);
+    let decl = |n: &str| {
+        ptx.lines()
+            .find(|l| l.trim_start().starts_with(".visible") && l.contains(&format!(" {n}[")))
+            .map(str::to_owned)
+    };
     for n in [sym_in, sym_out] {
-        let d = decl(n).ok_or_else(|| format!("no `.visible` declaration of {n} in the PTX (is #[no_mangle] honoured?)"))?;
-        ensure(d.contains(".global") && d.contains(&format!(" {n}[{}]", 4 * N)), || format!("{n} is not a .global of {} bytes: {d}", 4 * N))?;
-        ensure(n != sym_in || d.contains("= {1, 0, 0, 0, 2"), || format!("{n} lost its initializer: {d}"))?;
+        let d = decl(n).ok_or_else(|| {
+            format!("no `.visible` declaration of {n} in the PTX (is #[no_mangle] honoured?)")
+        })?;
+        ensure(
+            d.contains(".global") && d.contains(&format!(" {n}[{}]", 4 * N)),
+            || format!("{n} is not a .global of {} bytes: {d}", 4 * N),
+        )?;
+        ensure(n != sym_in || d.contains("= {1, 0, 0, 0, 2"), || {
+            format!("{n} lost its initializer: {d}")
+        })?;
     }
     let o = opts("params_sym", size_of::<Params>())?;
     let module = g.module(&Default::default(), &o, &["__raygen__sym", "__miss__sym"])?;
@@ -91,28 +105,75 @@ pub fn run(g: &Gpu) -> R {
     // The SBT needs one miss and one hit-group record even though nothing is traced.
     let miss = ProgramGroup::miss(&module, "__miss__sym").ctx("miss")?;
     let hit = ProgramGroup::hit_group(&g.ctx, HitGroup::default()).ctx("empty hit group")?;
-    let pipeline = g.pipeline(&o, LinkOptions { max_trace_depth: 0, ..Default::default() }, &[raygen.clone(), miss.clone(), hit.clone()])?;
-    let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &[SbtRecord::new(&miss, 0u32).ctx("ms")?], &[SbtRecord::new(&hit, 0u32).ctx("hg")?]).ctx("SBT")?;
+    let pipeline = g.pipeline(
+        &o,
+        LinkOptions {
+            max_trace_depth: 0,
+            ..Default::default()
+        },
+        &[raygen.clone(), miss.clone(), hit.clone()],
+    )?;
+    let sbt = ShaderBindingTable::new(
+        &g.stream,
+        &SbtRecord::new(&raygen, 0u32).ctx("rg")?,
+        &[SbtRecord::new(&miss, 0u32).ctx("ms")?],
+        &[SbtRecord::new(&hit, 0u32).ctx("hg")?],
+    )
+    .ctx("SBT")?;
     let out = g.zeros::<u32>(2 * N)?;
     // A constant-memory static keeps its `export_name`; OptiX copies into `.const` symbols too.
-    pipeline.write_symbol(&g.stream, "odt_sym_const", 0, &[40u32, 41, 42, 43]).ctx("write_symbol into a .const symbol")?;
-    let params = Params { out: out.cu_deviceptr() };
+    pipeline
+        .write_symbol(&g.stream, "odt_sym_const", 0, &[40u32, 41, 42, 43])
+        .ctx("write_symbol into a .const symbol")?;
+    let params = Params {
+        out: out.cu_deviceptr(),
+    };
     let s = &g.stream;
     let label = |i: usize| format!("[{i}]");
 
-    same("initializer via read_symbol", &pipeline.read_symbol::<[u32; N]>(s, sym_in, 0).ctx("read_symbol")?, &[1, 2, 3, 4, 5, 6, 7, 8], label)?;
+    same(
+        "initializer via read_symbol",
+        &pipeline
+            .read_symbol::<[u32; N]>(s, sym_in, 0)
+            .ctx("read_symbol")?,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        label,
+    )?;
     let mut want: [u32; N] = std::array::from_fn(|i| 10 + i as u32);
-    pipeline.write_symbol(s, sym_in, 0, &want).ctx("write_symbol")?;
-    pipeline.write_symbol(s, sym_in, 4 * 5, &99u32).ctx("write_symbol at an offset")?;
+    pipeline
+        .write_symbol(s, sym_in, 0, &want)
+        .ctx("write_symbol")?;
+    pipeline
+        .write_symbol(s, sym_in, 4 * 5, &99u32)
+        .ctx("write_symbol at an offset")?;
     want[5] = 99;
     // SAFETY: `params` matches the device struct; `out` holds 2 N words; no SBT data; the launch
     // synchronizes.
     unsafe { g.launch(&pipeline, &sbt, &params, [N as u32, 1, 1]) }?;
     let o1 = g.down(&out)?;
     same("program read of write_symbol data", &o1[..N], &want, label)?;
-    same("program read of the named .const symbol", &o1[N..], &[40, 41, 42, 43, 0, 0, 0, 0], label)?;
-    same("read_symbol of program writes", &pipeline.read_symbol::<[u32; N]>(s, sym_out, 0).ctx("read_symbol")?, &want.map(|v| 2 * v + 1), label)?;
-    same("read_symbol at an offset", &[pipeline.read_symbol::<u32>(s, sym_out, 4 * 5).ctx("read_symbol at an offset")?], &[2 * 99 + 1], label)?;
+    same(
+        "program read of the named .const symbol",
+        &o1[N..],
+        &[40, 41, 42, 43, 0, 0, 0, 0],
+        label,
+    )?;
+    same(
+        "read_symbol of program writes",
+        &pipeline
+            .read_symbol::<[u32; N]>(s, sym_out, 0)
+            .ctx("read_symbol")?,
+        &want.map(|v| 2 * v + 1),
+        label,
+    )?;
+    same(
+        "read_symbol at an offset",
+        &[pipeline
+            .read_symbol::<u32>(s, sym_out, 4 * 5)
+            .ctx("read_symbol at an offset")?],
+        &[2 * 99 + 1],
+        label,
+    )?;
 
     let src = g.up(&[7u8, 0, 0, 0, 8, 0, 0, 0])?;
     // SAFETY: `src` is alive and unmodified until the synchronization below.
@@ -122,12 +183,27 @@ pub fn run(g: &Gpu) -> R {
     want[3] = 8;
     // SAFETY: as above.
     unsafe { g.launch(&pipeline, &sbt, &params, [N as u32, 1, 1]) }?;
-    same("program read of write_symbol_from data", &g.down(&out)?[..N], &want, label)?;
+    same(
+        "program read of write_symbol_from data",
+        &g.down(&out)?[..N],
+        &want,
+        label,
+    )?;
     let mut dst = DeviceBuffer::<u8>::zeroed(s, 4 * N).ctx("dst")?;
     // SAFETY: `dst` is not accessed before the synchronization below.
     unsafe { pipeline.read_symbol_into(s, sym_out, 0, &mut dst) }.ctx("read_symbol_into")?;
     s.synchronize().ctx("sync")?;
     let bytes = g.down(&dst)?;
-    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    same("read_symbol_into of program writes", &words, &want.map(|v| 2 * v + 1), label)
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    same(
+        "read_symbol_into of program writes",
+        &words,
+        &want.map(|v| 2 * v + 1),
+        label,
+    )
 }

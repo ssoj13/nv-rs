@@ -164,8 +164,18 @@ impl TexInfo {
 /// Valid in every program type (Turing and later). `tex` must be a live texture object over a 2D
 /// resource and `tex_info` must describe it.
 #[inline(always)]
-pub unsafe fn tex_footprint_2d(tex: u64, tex_info: u32, x: f32, y: f32, single_mip_level: &mut u32, out: &mut Footprint2d) {
-    let (s, r) = (single_mip_level as *mut u32 as u64, out as *mut Footprint2d as u64);
+pub unsafe fn tex_footprint_2d(
+    tex: u64,
+    tex_info: u32,
+    x: f32,
+    y: f32,
+    single_mip_level: &mut u32,
+    out: &mut Footprint2d,
+) {
+    let (s, r) = (
+        single_mip_level as *mut u32 as u64,
+        out as *mut Footprint2d as u64,
+    );
     // SAFETY: forwarded contract; the intrinsic stores the 16-byte result to `r` (a whole,
     // 16-byte aligned `Footprint2d`) and the flag to `s`.
     unsafe { raw::tex_footprint_2d_v2(tex, tex_info, x.to_bits(), y.to_bits(), s, r) }
@@ -179,7 +189,10 @@ pub unsafe fn tex_footprint_2d(tex: u64, tex_info: u32, x: f32, y: f32, single_m
 ///
 /// As [`tex_footprint_2d`] (`tex` mipmapped as `tex_info` says).
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "mirrors optixTexFootprint2DGrad's parameter list plus the result")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors optixTexFootprint2DGrad's parameter list plus the result"
+)]
 pub unsafe fn tex_footprint_2d_grad(
     tex: u64,
     tex_info: u32,
@@ -191,7 +204,10 @@ pub unsafe fn tex_footprint_2d_grad(
     single_mip_level: &mut u32,
     out: &mut Footprint2d,
 ) {
-    let (s, r) = (single_mip_level as *mut u32 as u64, out as *mut Footprint2d as u64);
+    let (s, r) = (
+        single_mip_level as *mut u32 as u64,
+        out as *mut Footprint2d as u64,
+    );
     let [dxx, dxy] = dpdx;
     let [dyx, dyy] = dpdy;
     // SAFETY: forwarded contract; the intrinsic stores the 16-byte result to `r` and the flag to `s`.
@@ -219,9 +235,35 @@ pub unsafe fn tex_footprint_2d_grad(
 ///
 /// As [`tex_footprint_2d`] (`tex` mipmapped as `tex_info` says).
 #[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "mirrors optixTexFootprint2DLod's parameter list plus the result")]
-pub unsafe fn tex_footprint_2d_lod(tex: u64, tex_info: u32, x: f32, y: f32, level: f32, coarse: bool, single_mip_level: &mut u32, out: &mut Footprint2d) {
-    let (s, r) = (single_mip_level as *mut u32 as u64, out as *mut Footprint2d as u64);
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors optixTexFootprint2DLod's parameter list plus the result"
+)]
+pub unsafe fn tex_footprint_2d_lod(
+    tex: u64,
+    tex_info: u32,
+    x: f32,
+    y: f32,
+    level: f32,
+    coarse: bool,
+    single_mip_level: &mut u32,
+    out: &mut Footprint2d,
+) {
+    let (s, r) = (
+        single_mip_level as *mut u32 as u64,
+        out as *mut Footprint2d as u64,
+    );
     // SAFETY: forwarded contract; the intrinsic stores the 16-byte result to `r` and the flag to `s`.
-    unsafe { raw::tex_footprint_2d_lod_v2(tex, tex_info, x.to_bits(), y.to_bits(), level.to_bits(), u32::from(coarse), s, r) }
+    unsafe {
+        raw::tex_footprint_2d_lod_v2(
+            tex,
+            tex_info,
+            x.to_bits(),
+            y.to_bits(),
+            level.to_bits(),
+            u32::from(coarse),
+            s,
+            r,
+        )
+    }
 }

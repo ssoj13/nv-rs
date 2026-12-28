@@ -7,7 +7,10 @@
 
 use bytemuck::Pod;
 use cuda_core::{Context, DeviceBuffer, DeviceCopy, Stream};
-use nv_optix::{DeviceContext, LinkOptions, Module, ModuleOptions, Pipeline, PipelineOptions, ProgramGroup, ShaderBindingTable};
+use nv_optix::{
+    DeviceContext, LinkOptions, Module, ModuleOptions, Pipeline, PipelineOptions, ProgramGroup,
+    ShaderBindingTable,
+};
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -50,13 +53,29 @@ impl Gpu {
         let stream = cuda.default_stream();
         // `ODT_VALIDATION=1` turns on OptiX validation mode (every exception enabled, checked launches).
         let validation = std::env::var("ODT_VALIDATION").is_ok_and(|v| v == "1");
-        let ctx = DeviceContext::new(&cuda, Some(Box::new(|l, t, m| eprintln!("[optix {l} {t}] {m}"))), if validation { 4 } else { 2 }, validation).ctx("OptiX context")?;
-        Ok(Self { cuda, stream, ctx, ptx })
+        let ctx = DeviceContext::new(
+            &cuda,
+            Some(Box::new(|l, t, m| eprintln!("[optix {l} {t}] {m}"))),
+            if validation { 4 } else { 2 },
+            validation,
+        )
+        .ctx("OptiX context")?;
+        Ok(Self {
+            cuda,
+            stream,
+            ctx,
+            ptx,
+        })
     }
 
     /// The programs `entries` (and what they call) of the binary's PTX compiled as one module
     /// with `mo` / `opts` (see [`subset_ptx`]).
-    pub fn module(&self, mo: &ModuleOptions<'_>, opts: &PipelineOptions, entries: &[&str]) -> R<Arc<Module>> {
+    pub fn module(
+        &self,
+        mo: &ModuleOptions<'_>,
+        opts: &PipelineOptions,
+        entries: &[&str],
+    ) -> R<Arc<Module>> {
         let ptx = subset_ptx(&self.ptx, entries)?;
         let (m, log) = Module::new(&self.ctx, mo, opts, &ptx).ctx("module")?;
         if !log.is_empty() {
@@ -66,7 +85,12 @@ impl Gpu {
     }
 
     /// Links `groups` into a pipeline.
-    pub fn pipeline(&self, opts: &PipelineOptions, link: LinkOptions, groups: &[Arc<ProgramGroup>]) -> R<Pipeline> {
+    pub fn pipeline(
+        &self,
+        opts: &PipelineOptions,
+        link: LinkOptions,
+        groups: &[Arc<ProgramGroup>],
+    ) -> R<Pipeline> {
         let (p, log) = Pipeline::new(&self.ctx, opts, link, groups).ctx("pipeline")?;
         if !log.is_empty() {
             eprintln!("[pipeline log] {log}");
@@ -95,7 +119,13 @@ impl Gpu {
     ///
     /// As [`Pipeline::launch`]: `P` is the device-side parameter struct, the SBT records hold
     /// what the programs read, every pointer and handle in `params` is live.
-    pub unsafe fn launch<P: Pod>(&self, pipeline: &Pipeline, sbt: &ShaderBindingTable, params: &P, dims: [u32; 3]) -> R {
+    pub unsafe fn launch<P: Pod>(
+        &self,
+        pipeline: &Pipeline,
+        sbt: &ShaderBindingTable,
+        params: &P,
+        dims: [u32; 3],
+    ) -> R {
         let dev = self.up(bytemuck::bytes_of(params))?;
         // SAFETY: forwarded contract; `dev` and `sbt` outlive the synchronization below.
         unsafe { pipeline.launch(&self.stream, &dev, sbt, dims) }.ctx("launch")?;
@@ -115,7 +145,9 @@ fn func_name(header: &str) -> Option<&str> {
         s = &rest[rest.find(')')? + 1..];
     }
     let s = s.trim_start();
-    let end = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).unwrap_or(s.len());
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(s.len());
     (end > 0).then(|| &s[..end])
 }
 
@@ -133,7 +165,16 @@ pub fn subset_ptx(ptx: &[u8], entries: &[&str]) -> R<Vec<u8>> {
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let t = line.trim_start();
-        let is_func = [".visible .entry", ".entry", ".visible .func", ".func", ".weak .func", ".extern .func"].iter().any(|k| t.starts_with(k));
+        let is_func = [
+            ".visible .entry",
+            ".entry",
+            ".visible .func",
+            ".func",
+            ".weak .func",
+            ".extern .func",
+        ]
+        .iter()
+        .any(|k| t.starts_with(k));
         if !is_func {
             items.push((None, format!("{line}\n"), false));
             continue;
@@ -155,21 +196,35 @@ pub fn subset_ptx(ptx: &[u8], entries: &[&str]) -> R<Vec<u8>> {
                 None => return Err("PTX ends inside a function header".into()),
             }
         }
-        let name = func_name(&header).map(str::to_owned).ok_or_else(|| format!("no function name in PTX header {header:?}"))?;
+        let name = func_name(&header)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no function name in PTX header {header:?}"))?;
         if is_def {
             // Count braces outside `//` comments until the body closes (inline asm brings its own
             // balanced braces).
-            let count = |s: &str| s.split("//").next().unwrap_or_default().chars().fold(0i64, |d, c| d + i64::from(c == '{') - i64::from(c == '}'));
+            let count = |s: &str| {
+                s.split("//")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .fold(0i64, |d, c| d + i64::from(c == '{') - i64::from(c == '}'))
+            };
             let mut depth: i64 = header.lines().map(count).sum();
             while depth > 0 {
-                let l = lines.next().ok_or_else(|| format!("PTX ends inside function {name}"))?;
+                let l = lines
+                    .next()
+                    .ok_or_else(|| format!("PTX ends inside function {name}"))?;
                 depth += count(l);
                 header.push_str(&format!("{l}\n"));
             }
         }
         items.push((Some(name), header, is_def));
     }
-    let defined: Vec<&str> = items.iter().filter(|i| i.2).filter_map(|i| i.0.as_deref()).collect();
+    let defined: Vec<&str> = items
+        .iter()
+        .filter(|i| i.2)
+        .filter_map(|i| i.0.as_deref())
+        .collect();
     for e in entries {
         if !defined.contains(e) {
             return Err(format!("entry {e} not found in the PTX"));
@@ -179,15 +234,27 @@ pub fn subset_ptx(ptx: &[u8], entries: &[&str]) -> R<Vec<u8>> {
     let mut keep: Vec<&str> = entries.to_vec();
     let mut i = 0;
     while i < keep.len() {
-        let body = items.iter().find(|it| it.2 && it.0.as_deref() == Some(keep[i])).map(|it| it.1.as_str()).unwrap_or_default();
+        let body = items
+            .iter()
+            .find(|it| it.2 && it.0.as_deref() == Some(keep[i]))
+            .map(|it| it.1.as_str())
+            .unwrap_or_default();
         for name in &defined {
-            if !keep.contains(name) && body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).any(|tok| tok == *name) {
+            if !keep.contains(name)
+                && body
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                    .any(|tok| tok == *name)
+            {
                 keep.push(name);
             }
         }
         i += 1;
     }
-    let out: String = items.iter().filter(|it| it.0.as_deref().is_none_or(|n| keep.contains(&n))).map(|it| it.1.as_str()).collect();
+    let out: String = items
+        .iter()
+        .filter(|it| it.0.as_deref().is_none_or(|n| keep.contains(&n)))
+        .map(|it| it.1.as_str())
+        .collect();
     Ok(out.into_bytes())
 }
 
@@ -201,9 +268,19 @@ pub fn opts(name: &str, size: usize) -> R<PipelineOptions> {
 
 /// `Err` listing the first mismatches when any `got[i]` differs from `want[i]` by more than
 /// `tol` (absolute), labelled by `label(i)`.
-pub fn close(what: &str, got: &[f32], want: &[f32], tol: f32, label: impl Fn(usize) -> String) -> R {
+pub fn close(
+    what: &str,
+    got: &[f32],
+    want: &[f32],
+    tol: f32,
+    label: impl Fn(usize) -> String,
+) -> R {
     if got.len() != want.len() {
-        return Err(format!("{what}: {} values, expected {}", got.len(), want.len()));
+        return Err(format!(
+            "{what}: {} values, expected {}",
+            got.len(),
+            want.len()
+        ));
     }
     let bad: Vec<String> = got
         .iter()
@@ -212,16 +289,47 @@ pub fn close(what: &str, got: &[f32], want: &[f32], tol: f32, label: impl Fn(usi
         .filter(|(_, (g, w))| !((*g - *w).abs() <= tol || (g.is_nan() && w.is_nan())))
         .map(|(i, (g, w))| format!("{}: got {g} want {w}", label(i)))
         .collect();
-    if bad.is_empty() { Ok(()) } else { Err(format!("{what}: {} mismatches (tol {tol}); first: {:?}", bad.len(), &bad[..bad.len().min(6)])) }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what}: {} mismatches (tol {tol}); first: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(6)]
+        ))
+    }
 }
 
 /// `Err` listing the first mismatches when `got != want` element-wise.
-pub fn same<T: PartialEq + std::fmt::Debug>(what: &str, got: &[T], want: &[T], label: impl Fn(usize) -> String) -> R {
+pub fn same<T: PartialEq + std::fmt::Debug>(
+    what: &str,
+    got: &[T],
+    want: &[T],
+    label: impl Fn(usize) -> String,
+) -> R {
     if got.len() != want.len() {
-        return Err(format!("{what}: {} values, expected {}", got.len(), want.len()));
+        return Err(format!(
+            "{what}: {} values, expected {}",
+            got.len(),
+            want.len()
+        ));
     }
-    let bad: Vec<String> = got.iter().zip(want).enumerate().filter(|(_, (g, w))| g != w).map(|(i, (g, w))| format!("{}: got {g:?} want {w:?}", label(i))).collect();
-    if bad.is_empty() { Ok(()) } else { Err(format!("{what}: {} mismatches; first: {:?}", bad.len(), &bad[..bad.len().min(6)])) }
+    let bad: Vec<String> = got
+        .iter()
+        .zip(want)
+        .enumerate()
+        .filter(|(_, (g, w))| g != w)
+        .map(|(i, (g, w))| format!("{}: got {g:?} want {w:?}", label(i)))
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what}: {} mismatches; first: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(6)]
+        ))
+    }
 }
 
 /// `Err(what())` unless `ok`.

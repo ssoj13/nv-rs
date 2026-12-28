@@ -31,7 +31,11 @@ fn q2(a: [f32; 8]) -> [[f32; 4]; 2] {
 }
 
 fn q3(a: [f32; 12]) -> [[f32; 4]; 3] {
-    [[a[0], a[1], a[2], a[3]], [a[4], a[5], a[6], a[7]], [a[8], a[9], a[10], a[11]]]
+    [
+        [a[0], a[1], a[2], a[3]],
+        [a[4], a[5], a[6], a[7]],
+        [a[8], a[9], a[10], a[11]],
+    ]
 }
 
 fn q4(a: [f32; 16]) -> [[f32; 4]; 4] {
@@ -224,7 +228,13 @@ pub unsafe fn hitobject_ribbon_normal(uv: [f32; 2]) -> Float3 {
 /// Valid in every program type; `gas`, `prim` and `sbt_gas_index` must address an existing ribbon
 /// of a GAS built with `OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS`.
 #[inline(always)]
-pub unsafe fn ribbon_normal_from(gas: u64, prim: u32, sbt_gas_index: u32, time: f32, uv: [f32; 2]) -> Float3 {
+pub unsafe fn ribbon_normal_from(
+    gas: u64,
+    prim: u32,
+    sbt_gas_index: u32,
+    time: f32,
+    uv: [f32; 2],
+) -> Float3 {
     // SAFETY: forwarded contract.
     unsafe { raw::get_ribbon_normal(gas, prim, sbt_gas_index, time, uv[0], uv[1]) }
 }
@@ -235,7 +245,13 @@ pub unsafe fn ribbon_normal_from(gas: u64, prim: u32, sbt_gas_index: u32, time: 
 ///
 /// As [`ribbon_normal_from`].
 #[inline(always)]
-pub unsafe fn ribbon_normal_from_handle(gas: u64, prim: u32, sbt_gas_index: u32, time: f32, uv: [f32; 2]) -> Float3 {
+pub unsafe fn ribbon_normal_from_handle(
+    gas: u64,
+    prim: u32,
+    sbt_gas_index: u32,
+    time: f32,
+    uv: [f32; 2],
+) -> Float3 {
     // SAFETY: forwarded contract.
     unsafe { raw::get_ribbon_normal_from_handle(gas, prim, sbt_gas_index, time, uv[0], uv[1]) }
 }

@@ -13,7 +13,13 @@ use crate::{Float3, raw};
 #[inline(always)]
 pub unsafe fn launch_index() -> [u32; 3] {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_launch_index_x(), raw::get_launch_index_y(), raw::get_launch_index_z()] }
+    unsafe {
+        [
+            raw::get_launch_index_x(),
+            raw::get_launch_index_y(),
+            raw::get_launch_index_z(),
+        ]
+    }
 }
 
 /// The launch size `[width, height, depth]`.
@@ -24,7 +30,13 @@ pub unsafe fn launch_index() -> [u32; 3] {
 #[inline(always)]
 pub unsafe fn launch_dimensions() -> [u32; 3] {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_launch_dimension_x(), raw::get_launch_dimension_y(), raw::get_launch_dimension_z()] }
+    unsafe {
+        [
+            raw::get_launch_dimension_x(),
+            raw::get_launch_dimension_y(),
+            raw::get_launch_dimension_z(),
+        ]
+    }
 }
 
 /// The current ray's world-space origin.
@@ -35,7 +47,13 @@ pub unsafe fn launch_dimensions() -> [u32; 3] {
 #[inline(always)]
 pub unsafe fn world_ray_origin() -> Float3 {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_world_ray_origin_x(), raw::get_world_ray_origin_y(), raw::get_world_ray_origin_z()] }
+    unsafe {
+        [
+            raw::get_world_ray_origin_x(),
+            raw::get_world_ray_origin_y(),
+            raw::get_world_ray_origin_z(),
+        ]
+    }
 }
 
 /// The current ray's world-space direction.
@@ -46,7 +64,13 @@ pub unsafe fn world_ray_origin() -> Float3 {
 #[inline(always)]
 pub unsafe fn world_ray_direction() -> Float3 {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_world_ray_direction_x(), raw::get_world_ray_direction_y(), raw::get_world_ray_direction_z()] }
+    unsafe {
+        [
+            raw::get_world_ray_direction_x(),
+            raw::get_world_ray_direction_y(),
+            raw::get_world_ray_direction_z(),
+        ]
+    }
 }
 
 /// The current ray's origin in the space of the geometry being intersected.
@@ -57,7 +81,13 @@ pub unsafe fn world_ray_direction() -> Float3 {
 #[inline(always)]
 pub unsafe fn object_ray_origin() -> Float3 {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_object_ray_origin_x(), raw::get_object_ray_origin_y(), raw::get_object_ray_origin_z()] }
+    unsafe {
+        [
+            raw::get_object_ray_origin_x(),
+            raw::get_object_ray_origin_y(),
+            raw::get_object_ray_origin_z(),
+        ]
+    }
 }
 
 /// The current ray's direction in object space.
@@ -68,7 +98,13 @@ pub unsafe fn object_ray_origin() -> Float3 {
 #[inline(always)]
 pub unsafe fn object_ray_direction() -> Float3 {
     // SAFETY: forwarded contract.
-    unsafe { [raw::get_object_ray_direction_x(), raw::get_object_ray_direction_y(), raw::get_object_ray_direction_z()] }
+    unsafe {
+        [
+            raw::get_object_ray_direction_x(),
+            raw::get_object_ray_direction_y(),
+            raw::get_object_ray_direction_z(),
+        ]
+    }
 }
 
 macro_rules! scalar_getters {
@@ -194,25 +230,50 @@ pub unsafe fn attribute<const I: u32>() -> u32 {
 /// As [`attribute`]; the intersection program must have reported an `A`.
 #[inline(always)]
 pub unsafe fn attributes<A: bytemuck::Pod>() -> A {
-    const { assert!(size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32, "attributes are at most 8 words") };
+    const {
+        assert!(
+            size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32,
+            "attributes are at most 8 words"
+        )
+    };
     let n = size_of::<A>() / 4;
     // SAFETY: forwarded contract; each index is a constant behind a folded guard.
     let w = unsafe {
         let mut w = [0u32; 8];
-        if n > 0 { w[0] = attribute::<0>(); }
-        if n > 1 { w[1] = attribute::<1>(); }
-        if n > 2 { w[2] = attribute::<2>(); }
-        if n > 3 { w[3] = attribute::<3>(); }
-        if n > 4 { w[4] = attribute::<4>(); }
-        if n > 5 { w[5] = attribute::<5>(); }
-        if n > 6 { w[6] = attribute::<6>(); }
-        if n > 7 { w[7] = attribute::<7>(); }
+        if n > 0 {
+            w[0] = attribute::<0>();
+        }
+        if n > 1 {
+            w[1] = attribute::<1>();
+        }
+        if n > 2 {
+            w[2] = attribute::<2>();
+        }
+        if n > 3 {
+            w[3] = attribute::<3>();
+        }
+        if n > 4 {
+            w[4] = attribute::<4>();
+        }
+        if n > 5 {
+            w[5] = attribute::<5>();
+        }
+        if n > 6 {
+            w[6] = attribute::<6>();
+        }
+        if n > 7 {
+            w[7] = attribute::<7>();
+        }
         w
     };
     let mut a = core::mem::MaybeUninit::<A>::uninit();
     // SAFETY: `A` is Pod and at most 32 bytes; all its bytes are written.
     unsafe {
-        core::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), a.as_mut_ptr().cast::<u8>(), size_of::<A>());
+        core::ptr::copy_nonoverlapping(
+            w.as_ptr().cast::<u8>(),
+            a.as_mut_ptr().cast::<u8>(),
+            size_of::<A>(),
+        );
         a.assume_init()
     }
 }
@@ -225,10 +286,21 @@ pub unsafe fn attributes<A: bytemuck::Pod>() -> A {
 /// Valid in intersection programs; `A` must fit the pipeline's `numAttributeValues`.
 #[inline(always)]
 pub unsafe fn report_intersection<A: bytemuck::Pod>(t: f32, hit_kind: u32, attributes: &A) -> bool {
-    const { assert!(size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32, "attributes are at most 8 words") };
+    const {
+        assert!(
+            size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32,
+            "attributes are at most 8 words"
+        )
+    };
     let mut a = [0u32; 8];
     // SAFETY: `A` is Pod and at most 32 bytes.
-    unsafe { core::ptr::copy_nonoverlapping((attributes as *const A).cast::<u8>(), a.as_mut_ptr().cast::<u8>(), size_of::<A>()) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (attributes as *const A).cast::<u8>(),
+            a.as_mut_ptr().cast::<u8>(),
+            size_of::<A>(),
+        )
+    };
     // SAFETY: forwarded contract; the attribute count is a compile-time constant.
     let r = unsafe {
         match size_of::<A>() / 4 {
@@ -240,7 +312,9 @@ pub unsafe fn report_intersection<A: bytemuck::Pod>(t: f32, hit_kind: u32, attri
             5 => raw::report_intersection_5(t, hit_kind, a[0], a[1], a[2], a[3], a[4]),
             6 => raw::report_intersection_6(t, hit_kind, a[0], a[1], a[2], a[3], a[4], a[5]),
             7 => raw::report_intersection_7(t, hit_kind, a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
-            _ => raw::report_intersection_8(t, hit_kind, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+            _ => raw::report_intersection_8(
+                t, hit_kind, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+            ),
         }
     };
     r != 0

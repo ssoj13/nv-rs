@@ -23,7 +23,11 @@ pub fn run(g: &Gpu) -> R {
     let mut bad = Vec::new();
     for line in ptx.lines() {
         let t = line.trim_start();
-        if t.starts_with(".visible .entry") || t.starts_with(".entry") || t.starts_with(".func") || t.starts_with(".visible .func") {
+        if t.starts_with(".visible .entry")
+            || t.starts_with(".entry")
+            || t.starts_with(".func")
+            || t.starts_with(".visible .func")
+        {
             current = t;
         }
         if t.starts_with(".local") && t.contains("__local_depot") {
@@ -33,7 +37,10 @@ pub fn run(g: &Gpu) -> R {
         if t.starts_with("cvt.u32.u64") && t.contains("%SP") {
             bad.push(format!("{current} -> {t}"));
         }
-        if ["ld.local", "st.local", "ld.const"].iter().any(|op| t.starts_with(op)) {
+        if ["ld.local", "st.local", "ld.const"]
+            .iter()
+            .any(|op| t.starts_with(op))
+        {
             accesses += 1;
             if address_is_32_bit(t) {
                 bad.push(format!("{current} -> {t}"));
@@ -41,10 +48,15 @@ pub fn run(g: &Gpu) -> R {
         }
     }
     if !bad.is_empty() {
-        return Err(format!("{} state-space access(es) use 32-bit addresses (built without CUDA_OXIDE_NO_SHORT_PTR?): {bad:?}", bad.len()));
+        return Err(format!(
+            "{} state-space access(es) use 32-bit addresses (built without CUDA_OXIDE_NO_SHORT_PTR?): {bad:?}",
+            bad.len()
+        ));
     }
     if depots == 0 || accesses == 0 {
-        return Err(format!("nothing to check ({depots} depots, {accesses} accesses); the coop_vec N = 80 program should have a depot"));
+        return Err(format!(
+            "nothing to check ({depots} depots, {accesses} accesses); the coop_vec N = 80 program should have a depot"
+        ));
     }
     println!("ptr64: {depots} depot(s), {accesses} ld/st.local and ld.const, all 64-bit addressed");
     Ok(())
@@ -53,6 +65,10 @@ pub fn run(g: &Gpu) -> R {
 /// Whether the `[...]` address of a load or store is a 32-bit register (`%r<n>`; 64-bit ones
 /// are `%rd<n>`, `%SP`, `%SPL`, or a symbol).
 fn address_is_32_bit(instruction: &str) -> bool {
-    let Some(start) = instruction.find('[') else { return false };
-    instruction[start + 1..].strip_prefix("%r").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    let Some(start) = instruction.find('[') else {
+        return false;
+    };
+    instruction[start + 1..]
+        .strip_prefix("%r")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }

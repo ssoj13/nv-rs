@@ -15,7 +15,12 @@ use crate::raw;
 #[inline(always)]
 pub unsafe fn throw<const CODE: i32, const N: usize>(details: [u32; N]) {
     const { assert!(N <= 8, "at most 8 exception details") };
-    const { assert!(CODE >= 0 && CODE < 1 << 30, "user exception codes are 0..=2^30-1") };
+    const {
+        assert!(
+            CODE >= 0 && CODE < 1 << 30,
+            "user exception codes are 0..=2^30-1"
+        )
+    };
     let d = {
         let mut d = [0u32; 8];
         let mut i = 0;

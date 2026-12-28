@@ -22,7 +22,8 @@
 use crate::payload::{Payload, from_words, to_words};
 use crate::trace::{Ray, TraceOptions};
 use crate::transform::{
-    Matrix3x4, object_to_world_from_list, transform_normal, transform_point, transform_vector, world_to_object_from_list,
+    Matrix3x4, object_to_world_from_list, transform_normal, transform_point, transform_vector,
+    world_to_object_from_list,
 };
 use crate::{Float3, raw, sys};
 
@@ -51,10 +52,55 @@ pub unsafe fn traverse<P: Payload>(handle: u64, ray: &Ray, opts: &TraceOptions, 
     // SAFETY: forwarded contract; argument order is the header's `optixTraverse`.
     let r = unsafe {
         raw::hitobject_traverse(
-            opts.payload_type, handle, ox, oy, oz, dx, dy, dz, ray.tmin, ray.tmax, ray.time, opts.visibility_mask, opts.ray_flags,
-            opts.sbt_offset, opts.sbt_stride, opts.miss_index, P::WORDS,
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
-            p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24], p[25], p[26], p[27], p[28], p[29], p[30], p[31],
+            opts.payload_type,
+            handle,
+            ox,
+            oy,
+            oz,
+            dx,
+            dy,
+            dz,
+            ray.tmin,
+            ray.tmax,
+            ray.time,
+            opts.visibility_mask,
+            opts.ray_flags,
+            opts.sbt_offset,
+            opts.sbt_stride,
+            opts.miss_index,
+            P::WORDS,
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+            p[6],
+            p[7],
+            p[8],
+            p[9],
+            p[10],
+            p[11],
+            p[12],
+            p[13],
+            p[14],
+            p[15],
+            p[16],
+            p[17],
+            p[18],
+            p[19],
+            p[20],
+            p[21],
+            p[22],
+            p[23],
+            p[24],
+            p[25],
+            p[26],
+            p[27],
+            p[28],
+            p[29],
+            p[30],
+            p[31],
         )
     };
     *payload = from_words(&r);
@@ -109,9 +155,40 @@ pub unsafe fn invoke_typed<P: Payload>(payload_type: u32, payload: &mut P) {
     // SAFETY: forwarded contract; argument order is the header's `optixInvoke`.
     let r = unsafe {
         raw::hitobject_invoke(
-            payload_type, P::WORDS,
-            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15],
-            p[16], p[17], p[18], p[19], p[20], p[21], p[22], p[23], p[24], p[25], p[26], p[27], p[28], p[29], p[30], p[31],
+            payload_type,
+            P::WORDS,
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5],
+            p[6],
+            p[7],
+            p[8],
+            p[9],
+            p[10],
+            p[11],
+            p[12],
+            p[13],
+            p[14],
+            p[15],
+            p[16],
+            p[17],
+            p[18],
+            p[19],
+            p[20],
+            p[21],
+            p[22],
+            p[23],
+            p[24],
+            p[25],
+            p[26],
+            p[27],
+            p[28],
+            p[29],
+            p[30],
+            p[31],
         )
     };
     *payload = from_words(&r);
@@ -128,7 +205,13 @@ pub unsafe fn invoke_typed<P: Payload>(payload_type: u32, payload: &mut P) {
 /// `transforms` must be that hit's transform list ([`transform_list_handle`]), readable for as
 /// long as this hit object is current.
 #[inline(always)]
-pub unsafe fn make_hit(handle: u64, ray: &Ray, ray_flags: u32, data: &TraverseData, transforms: &[u64]) {
+pub unsafe fn make_hit(
+    handle: u64,
+    ray: &Ray,
+    ray_flags: u32,
+    data: &TraverseData,
+    transforms: &[u64],
+) {
     let [ox, oy, oz] = ray.origin;
     let [dx, dy, dz] = ray.direction;
     let (tmin, time) = (ray.tmin, ray.time);
@@ -138,9 +221,38 @@ pub unsafe fn make_hit(handle: u64, ray: &Ray, ray_flags: u32, data: &TraverseDa
     // SAFETY: forwarded contract; argument order is the header's `optixMakeHitObject`.
     unsafe {
         raw::hitobject_make_with_traverse_data_v2(
-            handle, ox, oy, oz, dx, dy, dz, tmin, time, ray_flags,
-            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19],
-            transforms.as_ptr() as u64, n,
+            handle,
+            ox,
+            oy,
+            oz,
+            dx,
+            dy,
+            dz,
+            tmin,
+            time,
+            ray_flags,
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+            d[8],
+            d[9],
+            d[10],
+            d[11],
+            d[12],
+            d[13],
+            d[14],
+            d[15],
+            d[16],
+            d[17],
+            d[18],
+            d[19],
+            transforms.as_ptr() as u64,
+            n,
         )
     }
 }
@@ -157,7 +269,11 @@ pub unsafe fn make_miss(miss_index: u32, ray: &Ray, ray_flags: u32) {
     let [ox, oy, oz] = ray.origin;
     let [dx, dy, dz] = ray.direction;
     // SAFETY: forwarded contract; argument order is the header's `optixMakeMissHitObject`.
-    unsafe { raw::hitobject_make_miss_v2(miss_index, ox, oy, oz, dx, dy, dz, ray.tmin, ray.tmax, ray.time, ray_flags) }
+    unsafe {
+        raw::hitobject_make_miss_v2(
+            miss_index, ox, oy, oz, dx, dy, dz, ray.tmin, ray.tmax, ray.time, ray_flags,
+        )
+    }
 }
 
 /// Makes a nop the outgoing hit object: [`invoke`] runs nothing and the getters return zeros
@@ -303,7 +419,13 @@ pub unsafe fn transform_list_handle(index: u32) -> u64 {
 #[inline(always)]
 pub unsafe fn world_ray_origin() -> Float3 {
     // SAFETY: forwarded contract.
-    unsafe { [raw::hitobject_get_world_ray_origin_x(), raw::hitobject_get_world_ray_origin_y(), raw::hitobject_get_world_ray_origin_z()] }
+    unsafe {
+        [
+            raw::hitobject_get_world_ray_origin_x(),
+            raw::hitobject_get_world_ray_origin_y(),
+            raw::hitobject_get_world_ray_origin_z(),
+        ]
+    }
 }
 
 /// The ray direction given to [`traverse`], [`make_hit`] or [`make_miss`]
@@ -316,7 +438,11 @@ pub unsafe fn world_ray_origin() -> Float3 {
 pub unsafe fn world_ray_direction() -> Float3 {
     // SAFETY: forwarded contract.
     unsafe {
-        [raw::hitobject_get_world_ray_direction_x(), raw::hitobject_get_world_ray_direction_y(), raw::hitobject_get_world_ray_direction_z()]
+        [
+            raw::hitobject_get_world_ray_direction_x(),
+            raw::hitobject_get_world_ray_direction_y(),
+            raw::hitobject_get_world_ray_direction_z(),
+        ]
     }
 }
 
@@ -340,25 +466,50 @@ pub unsafe fn attribute<const I: u32>() -> u32 {
 /// As [`attribute`]; the hit's intersection program must have reported an `A`.
 #[inline(always)]
 pub unsafe fn attributes<A: bytemuck::Pod>() -> A {
-    const { assert!(size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32, "attributes are at most 8 words") };
+    const {
+        assert!(
+            size_of::<A>().is_multiple_of(4) && size_of::<A>() <= 32,
+            "attributes are at most 8 words"
+        )
+    };
     let n = size_of::<A>() / 4;
     // SAFETY: forwarded contract; each slot is a constant behind a folded guard.
     let w = unsafe {
         let mut w = [0u32; 8];
-        if n > 0 { w[0] = attribute::<0>(); }
-        if n > 1 { w[1] = attribute::<1>(); }
-        if n > 2 { w[2] = attribute::<2>(); }
-        if n > 3 { w[3] = attribute::<3>(); }
-        if n > 4 { w[4] = attribute::<4>(); }
-        if n > 5 { w[5] = attribute::<5>(); }
-        if n > 6 { w[6] = attribute::<6>(); }
-        if n > 7 { w[7] = attribute::<7>(); }
+        if n > 0 {
+            w[0] = attribute::<0>();
+        }
+        if n > 1 {
+            w[1] = attribute::<1>();
+        }
+        if n > 2 {
+            w[2] = attribute::<2>();
+        }
+        if n > 3 {
+            w[3] = attribute::<3>();
+        }
+        if n > 4 {
+            w[4] = attribute::<4>();
+        }
+        if n > 5 {
+            w[5] = attribute::<5>();
+        }
+        if n > 6 {
+            w[6] = attribute::<6>();
+        }
+        if n > 7 {
+            w[7] = attribute::<7>();
+        }
         w
     };
     let mut a = core::mem::MaybeUninit::<A>::uninit();
     // SAFETY: `A` is Pod and at most 32 bytes; all its bytes are written.
     unsafe {
-        core::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), a.as_mut_ptr().cast::<u8>(), size_of::<A>());
+        core::ptr::copy_nonoverlapping(
+            w.as_ptr().cast::<u8>(),
+            a.as_mut_ptr().cast::<u8>(),
+            size_of::<A>(),
+        );
         a.assume_init()
     }
 }

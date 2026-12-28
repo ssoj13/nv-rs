@@ -64,7 +64,12 @@ fn class(ty: &Type) -> syn::Result<(char, u32)> {
         return Ok(('l', 64));
     }
     let name = match ty {
-        Type::Path(p) if p.qself.is_none() => p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default(),
+        Type::Path(p) if p.qself.is_none() => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default(),
         _ => String::new(),
     };
     Ok(match name.as_str() {
@@ -72,7 +77,12 @@ fn class(ty: &Type) -> syn::Result<(char, u32)> {
         "f32" => ('f', 32),
         "u64" | "i64" | "usize" | "isize" => ('l', 64),
         "f64" => ('d', 64),
-        _ => return Err(syn::Error::new_spanned(ty, "callable arguments and results must be integer, float or raw-pointer scalars")),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "callable arguments and results must be integer, float or raw-pointer scalars",
+            ));
+        }
     })
 }
 
@@ -86,9 +96,21 @@ fn expand(input: TokenStream, raw_fn: &str) -> TokenStream {
 
 fn build(call: &Call, raw_fn: &str) -> syn::Result<proc_macro2::TokenStream> {
     if call.sig.inputs.len() != call.args.len() {
-        return Err(syn::Error::new_spanned(&call.sig, format!("signature has {} parameters, {} arguments given", call.sig.inputs.len(), call.args.len())));
+        return Err(syn::Error::new_spanned(
+            &call.sig,
+            format!(
+                "signature has {} parameters, {} arguments given",
+                call.sig.inputs.len(),
+                call.args.len()
+            ),
+        ));
     }
-    let params: Vec<(char, u32)> = call.sig.inputs.iter().map(|a| class(&a.ty)).collect::<syn::Result<_>>()?;
+    let params: Vec<(char, u32)> = call
+        .sig
+        .inputs
+        .iter()
+        .map(|a| class(&a.ty))
+        .collect::<syn::Result<_>>()?;
     let ret = match &call.sig.output {
         ReturnType::Default => None,
         ReturnType::Type(_, t) => Some((class(t)?, t.clone())),
@@ -101,13 +123,25 @@ fn build(call: &Call, raw_fn: &str) -> syn::Result<proc_macro2::TokenStream> {
         ptx += &format!("\t.param .b{bits} nvrs_rv;\n");
     }
     for (i, (_, bits)) in params.iter().enumerate() {
-        ptx += &format!("\t.param .b{bits} nvrs_a{i};\n\tst.param.b{bits} [nvrs_a{i}], %{};\n", fptr + 1 + i);
+        ptx += &format!(
+            "\t.param .b{bits} nvrs_a{i};\n\tst.param.b{bits} [nvrs_a{i}], %{};\n",
+            fptr + 1 + i
+        );
     }
-    let proto_ret = ret.as_ref().map_or(String::new(), |((_, bits), _)| format!("(.param .b{bits} _) "));
-    let proto_params = params.iter().map(|(_, bits)| format!(".param .b{bits} _")).collect::<Vec<_>>().join(", ");
+    let proto_ret = ret.as_ref().map_or(String::new(), |((_, bits), _)| {
+        format!("(.param .b{bits} _) ")
+    });
+    let proto_params = params
+        .iter()
+        .map(|(_, bits)| format!(".param .b{bits} _"))
+        .collect::<Vec<_>>()
+        .join(", ");
     ptx += &format!("\tnvrs_proto: .callprototype {proto_ret}_ ({proto_params});\n");
     let ret_list = if ret.is_some() { "(nvrs_rv), " } else { "" };
-    let arg_list = (0..params.len()).map(|i| format!("nvrs_a{i}")).collect::<Vec<_>>().join(", ");
+    let arg_list = (0..params.len())
+        .map(|i| format!("nvrs_a{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     ptx += &format!("\tcall {ret_list}%{fptr}, ({arg_list}), nvrs_proto;\n");
     if let Some(((_, bits), _)) = &ret {
         ptx += &format!("\tld.param.b{bits} %0, [nvrs_rv];\n");
@@ -134,7 +168,11 @@ fn build(call: &Call, raw_fn: &str) -> syn::Result<proc_macro2::TokenStream> {
         Some(((c, _), ty)) => {
             let c = syn::LitStr::new(&format!("={c}"), Span::call_site());
             // A 16-bit result comes back in a 32-bit register; truncate it to the declared type.
-            let (reg_ty, narrow) = if is_16bit(&ty) { (quote! { u32 }, Some(quote! { as #ty })) } else { (quote! { #ty }, None) };
+            let (reg_ty, narrow) = if is_16bit(&ty) {
+                (quote! { u32 }, Some(quote! { as #ty }))
+            } else {
+                (quote! { #ty }, None)
+            };
             quote! {{
                 let __nvrs_f: u64 = ::optix_device::raw::#raw(#index);
                 let __nvrs_r: #reg_ty;

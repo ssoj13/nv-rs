@@ -29,8 +29,16 @@ fn main() {
     let inventory = format!(
         "{{\"intrinsics\":{},\"names\":[{}],\"headers\":[{}]}}",
         names.len(),
-        names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(","),
-        hashes.iter().map(|(h, s)| format!("{{\"file\":\"{h}\",\"sha256\":\"{s}\"}}")).collect::<Vec<_>>().join(",")
+        names
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(","),
+        hashes
+            .iter()
+            .map(|(h, s)| format!("{{\"file\":\"{h}\",\"sha256\":\"{s}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",")
     );
     std::fs::write(out.join("optix_device_inventory.json"), inventory).expect("write inventory");
 

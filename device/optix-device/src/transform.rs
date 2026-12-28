@@ -23,7 +23,7 @@
 //! `hitobject` (the `*_from_list` functions over an outgoing hit object's transform list).
 
 use crate::sys::{
-    OptixMotionOptions, OptixSRTData, OptixSRTMotionTransform, OptixMatrixMotionTransform,
+    OptixMatrixMotionTransform, OptixMotionOptions, OptixSRTData, OptixSRTMotionTransform,
     OptixStaticTransform, OptixTransformType,
     OptixTransformType_OPTIX_TRANSFORM_TYPE_INSTANCE as TY_INSTANCE,
     OptixTransformType_OPTIX_TRANSFORM_TYPE_MATRIX_MOTION_TRANSFORM as TY_MATRIX_MOTION,
@@ -47,7 +47,9 @@ pub const IDENTITY: Matrix3x4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.
 fn sqrt(x: f32) -> f32 {
     let r: f32;
     // SAFETY: register-only arithmetic, no memory access, valid in every program type.
-    unsafe { ::cuda_device::ptx_asm!("sqrt.rn.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)) };
+    unsafe {
+        ::cuda_device::ptx_asm!("sqrt.rn.f32 %0, %1;", out("=f") r, in("f") x, options(register_only))
+    };
     r
 }
 
@@ -56,7 +58,9 @@ fn sqrt(x: f32) -> f32 {
 fn floor(x: f32) -> f32 {
     let r: f32;
     // SAFETY: register-only arithmetic, no memory access, valid in every program type.
-    unsafe { ::cuda_device::ptx_asm!("cvt.rmi.f32.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)) };
+    unsafe {
+        ::cuda_device::ptx_asm!("cvt.rmi.f32.f32 %0, %1;", out("=f") r, in("f") x, options(register_only))
+    };
     r
 }
 
@@ -65,7 +69,9 @@ fn floor(x: f32) -> f32 {
 fn fdiv(a: f32, b: f32) -> f32 {
     let r: f32;
     // SAFETY: register-only arithmetic, no memory access, valid in every program type.
-    unsafe { ::cuda_device::ptx_asm!("div.approx.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only)) };
+    unsafe {
+        ::cuda_device::ptx_asm!("div.approx.f32 %0, %1, %2;", out("=f") r, in("f") a, in("f") b, options(register_only))
+    };
     r
 }
 
@@ -90,7 +96,9 @@ pub fn mul(a: &Matrix3x4, b: &Matrix3x4) -> Matrix3x4 {
     let r0 = mul_row(a[0], a[1], a[2], a[3], b);
     let r1 = mul_row(a[4], a[5], a[6], a[7], b);
     let r2 = mul_row(a[8], a[9], a[10], a[11], b);
-    [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3]]
+    [
+        r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3],
+    ]
 }
 
 /// `optixInvertMatrix`: inverse of an affine 3x4 via the 3x3 cofactor inverse (no singularity
@@ -101,7 +109,8 @@ pub fn invert(m: &Matrix3x4) -> Matrix3x4 {
     let (m1x, m1y, m1z, m1w) = (m[4], m[5], m[6], m[7]);
     let (m2x, m2y, m2z, m2w) = (m[8], m[9], m[10], m[11]);
 
-    let det3 = m0x * (m1y * m2z - m1z * m2y) - m0y * (m1x * m2z - m1z * m2x) + m0z * (m1x * m2y - m1y * m2x);
+    let det3 = m0x * (m1y * m2z - m1z * m2y) - m0y * (m1x * m2z - m1z * m2x)
+        + m0z * (m1x * m2y - m1y * m2x);
     let inv_det3 = 1.0 / det3;
 
     let i00 = inv_det3 * (m1y * m2z - m2y * m1z);
@@ -118,9 +127,18 @@ pub fn invert(m: &Matrix3x4) -> Matrix3x4 {
 
     let (b0, b1, b2) = (m0w, m1w, m2w);
     [
-        i00, i01, i02, -i00 * b0 - i01 * b1 - i02 * b2,
-        i10, i11, i12, -i10 * b0 - i11 * b1 - i12 * b2,
-        i20, i21, i22, -i20 * b0 - i21 * b1 - i22 * b2,
+        i00,
+        i01,
+        i02,
+        -i00 * b0 - i01 * b1 - i02 * b2,
+        i10,
+        i11,
+        i12,
+        -i10 * b0 - i11 * b1 - i12 * b2,
+        i20,
+        i21,
+        i22,
+        -i20 * b0 - i21 * b1 - i22 * b2,
     ]
 }
 
@@ -218,7 +236,12 @@ type F4 = [f32; 4];
 /// does not reserve stack for that depot in closest-hit programs (launches then fault).
 #[inline(always)]
 fn lerp4(a: F4, b: F4, t0: f32, t1: f32) -> F4 {
-    [a[0] * t0 + b[0] * t1, a[1] * t0 + b[1] * t1, a[2] * t0 + b[2] * t1, a[3] * t0 + b[3] * t1]
+    [
+        a[0] * t0 + b[0] * t1,
+        a[1] * t0 + b[1] * t1,
+        a[2] * t0 + b[2] * t1,
+        a[3] * t0 + b[3] * t1,
+    ]
 }
 
 /// `optixResolveMotionKey`: `(local time in [0, 1], left key index)` of `globalt` in `opts`.
@@ -256,7 +279,11 @@ unsafe fn matrix_motion_at(p: *const OptixMatrixMotionTransform, time: f32) -> M
     let (t1, key) = resolve_key(&opts, time);
     // SAFETY: the transform's key array really holds `numKeys` matrices (the struct declares 2 as
     // a minimum, the allocation is sized for all keys), and `key + 1 < numKeys`.
-    let base = unsafe { (&raw const (*p).transform).cast::<[F4; 3]>().offset(key as isize) };
+    let base = unsafe {
+        (&raw const (*p).transform)
+            .cast::<[F4; 3]>()
+            .offset(key as isize)
+    };
     // SAFETY: as above, `base` is in bounds.
     let [mut m0, mut m1, mut m2] = unsafe { base.read() };
     // The branch avoids the second key's load when it is not needed, as the header does.
@@ -268,7 +295,9 @@ unsafe fn matrix_motion_at(p: *const OptixMatrixMotionTransform, time: f32) -> M
         m1 = lerp4(m1, n1, t0, t1);
         m2 = lerp4(m2, n2, t0, t1);
     }
-    [m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], m2[0], m2[1], m2[2], m2[3]]
+    [
+        m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], m2[0], m2[1], m2[2], m2[3],
+    ]
 }
 
 /// `optixLoadInterpolatedSrtKey` + `optixGetInterpolatedTransformation(OptixSRTMotionTransform)`.
@@ -283,7 +312,11 @@ unsafe fn srt_motion_at(p: *const OptixSRTMotionTransform, time: f32) -> Matrix3
     let (t1, key) = resolve_key(&opts, time);
     // SAFETY: the key array holds `numKeys` `OptixSRTData` (16 f32 each, no padding), see
     // `matrix_motion_at`; `key + 1 < numKeys`.
-    let base = unsafe { (&raw const (*p).srtData).cast::<[F4; 4]>().offset(key as isize) };
+    let base = unsafe {
+        (&raw const (*p).srtData)
+            .cast::<[F4; 4]>()
+            .offset(key as isize)
+    };
     // SAFETY: as above, `base` is in bounds.
     let [mut s0, mut s1, mut s2, mut s3] = unsafe { base.read() };
     if t1 > 0.0 {
@@ -383,7 +416,9 @@ pub unsafe fn srt_motion_transform_ptr(handle: u64) -> *const OptixSRTMotionTran
 #[inline(always)]
 pub unsafe fn matrix_motion_transform_ptr(handle: u64) -> *const OptixMatrixMotionTransform {
     // SAFETY: forwarded contract.
-    unsafe { raw::get_matrix_motion_transform_from_handle(handle) as *const OptixMatrixMotionTransform }
+    unsafe {
+        raw::get_matrix_motion_transform_from_handle(handle) as *const OptixMatrixMotionTransform
+    }
 }
 
 /// `optixGetInstanceIdFromHandle`: the instance's `instanceId`, 0 if `handle` is not an instance.
@@ -539,10 +574,18 @@ pub unsafe fn transform_from_handle(handle: u64, time: f32, o2w: bool) -> Matrix
         // SAFETY: the type check makes the getters non-null; the matrices are plain data.
         unsafe {
             let p: *const Matrix3x4 = if ty == TY_INSTANCE {
-                if o2w { instance_transform_ptr(handle) } else { instance_inverse_transform_ptr(handle) }
+                if o2w {
+                    instance_transform_ptr(handle)
+                } else {
+                    instance_inverse_transform_ptr(handle)
+                }
             } else {
                 let s = static_transform_ptr(handle);
-                if o2w { &raw const (*s).transform } else { &raw const (*s).invTransform }
+                if o2w {
+                    &raw const (*s).transform
+                } else {
+                    &raw const (*s).invTransform
+                }
             };
             p.read()
         }
@@ -567,7 +610,11 @@ pub unsafe fn transform_from_handle(handle: u64, time: f32, o2w: bool) -> Matrix
 /// one transform list and is only called with `i < size` (its own validity applies: current-hit
 /// lists in IS / AH / CH, outgoing hit-object lists in RG / CH / MS / CC / DC).
 #[inline(always)]
-pub unsafe fn object_to_world_from_list(size: u32, handle_at: impl Fn(u32) -> u64, time: f32) -> Matrix3x4 {
+pub unsafe fn object_to_world_from_list(
+    size: u32,
+    handle_at: impl Fn(u32) -> u64,
+    time: f32,
+) -> Matrix3x4 {
     let mut m = IDENTITY;
     let mut first = true;
     for i in (0..size).rev() {
@@ -589,7 +636,11 @@ pub unsafe fn object_to_world_from_list(size: u32, handle_at: impl Fn(u32) -> u6
 ///
 /// As [`object_to_world_from_list`].
 #[inline(always)]
-pub unsafe fn world_to_object_from_list(size: u32, handle_at: impl Fn(u32) -> u64, time: f32) -> Matrix3x4 {
+pub unsafe fn world_to_object_from_list(
+    size: u32,
+    handle_at: impl Fn(u32) -> u64,
+    time: f32,
+) -> Matrix3x4 {
     let mut m = IDENTITY;
     let mut first = true;
     for i in 0..size {

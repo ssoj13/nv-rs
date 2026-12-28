@@ -91,7 +91,8 @@ mod kernels {
     #[inline(always)]
     unsafe fn body<const N: usize>() {
         use dsys::{
-            OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT16 as H, OptixCoopVecMatrixLayout_OPTIX_COOP_VEC_MATRIX_LAYOUT_INFERENCING_OPTIMAL as INF,
+            OptixCoopVecElemType_OPTIX_COOP_VEC_ELEM_TYPE_FLOAT16 as H,
+            OptixCoopVecMatrixLayout_OPTIX_COOP_VEC_MATRIX_LAYOUT_INFERENCING_OPTIMAL as INF,
             OptixCoopVecMatrixLayout_OPTIX_COOP_VEC_MATRIX_LAYOUT_TRAINING_OPTIMAL as TRAIN,
         };
         // SAFETY: forwarded contract; every buffer holds this thread's slice, 16-byte aligned
@@ -112,7 +113,11 @@ mod kernels {
             store(o, 5, &cv::ffma(&a, &b, &a));
             store(o, 6, &cv::step(&a, &b));
             store(o, 7, &cv::cvt::<F16, N, i32, N>(&iv));
-            store(o, 8, &cv::matmul_bias::<F16, F16, H, INF, false, N, N, H, H>(&a, p.mat, 0, p.bias, 0, 0));
+            store(
+                o,
+                8,
+                &cv::matmul_bias::<F16, F16, H, INF, false, N, N, H, H>(&a, p.mat, 0, p.bias, 0, 0),
+            );
             store(o, 9, &cv::exp2(&a));
             store(o, 10, &cv::tanh(&a));
             cv::reduce_sum_acc(&af, p.sum, 0);
@@ -165,7 +170,11 @@ fn f(v: u16) -> f32 {
     let sign = if v & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = i32::from((v >> 10) & 0x1f);
     let mant = f32::from(v & 0x3ff);
-    sign * if exp == 0 { mant * 2f32.powi(-24) } else { (1.0 + mant / 1024.0) * 2f32.powi(exp - 15) }
+    sign * if exp == 0 {
+        mant * 2f32.powi(-24)
+    } else {
+        (1.0 + mant / 1024.0) * 2f32.powi(exp - 15)
+    }
 }
 
 /// Runs the case at every size.
@@ -174,18 +183,46 @@ pub fn run(g: &Gpu) -> R {
         return Err("OPTIX_DEVICE_PROPERTY_COOP_VEC is 0 on this device".into());
     }
     let o = opts("params_cv", size_of::<Params>())?;
-    let module = g.module(&Default::default(), &o, &["__raygen__cv8", "__raygen__cv32", "__raygen__cv80", "__miss__cv"])?;
+    let module = g.module(
+        &Default::default(),
+        &o,
+        &[
+            "__raygen__cv8",
+            "__raygen__cv32",
+            "__raygen__cv80",
+            "__miss__cv",
+        ],
+    )?;
     let miss = ProgramGroup::miss(&module, "__miss__cv").ctx("miss")?;
     let hit = ProgramGroup::hit_group(&g.ctx, HitGroup::default()).ctx("empty hit group")?;
     // N = 80 is the pointer path: OptiX receives the addresses of operands in the program's
     // `.local` depot, which needs 64-bit local pointers (case `ptr64`).
-    for (n, entry) in [(8usize, "__raygen__cv8"), (32, "__raygen__cv32"), (80, "__raygen__cv80")] {
+    for (n, entry) in [
+        (8usize, "__raygen__cv8"),
+        (32, "__raygen__cv32"),
+        (80, "__raygen__cv80"),
+    ] {
         let raygen = ProgramGroup::raygen(&module, entry).ctx("raygen")?;
-        let pipeline = g.pipeline(&o, LinkOptions { max_trace_depth: 0, ..Default::default() }, &[raygen.clone(), miss.clone(), hit.clone()])?;
-        let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &[SbtRecord::new(&miss, 0u32).ctx("ms")?], &[SbtRecord::new(&hit, 0u32).ctx("hg")?]).ctx("SBT")?;
+        let pipeline = g.pipeline(
+            &o,
+            LinkOptions {
+                max_trace_depth: 0,
+                ..Default::default()
+            },
+            &[raygen.clone(), miss.clone(), hit.clone()],
+        )?;
+        let sbt = ShaderBindingTable::new(
+            &g.stream,
+            &SbtRecord::new(&raygen, 0u32).ctx("rg")?,
+            &[SbtRecord::new(&miss, 0u32).ctx("ms")?],
+            &[SbtRecord::new(&hit, 0u32).ctx("hg")?],
+        )
+        .ctx("SBT")?;
         size(g, n, &pipeline, &sbt).map_err(|e| format!("N = {n}: {e}"))?;
     }
-    println!("coop_vec: N = 8, 32, 80 x {THREADS} threads: element-wise ops, cvt, matmul+bias, exp2, tanh, reduce-sum, outer product");
+    println!(
+        "coop_vec: N = 8, 32, 80 x {THREADS} threads: element-wise ops, cvt, matmul+bias, exp2, tanh, reduce-sum, outer product"
+    );
     Ok(())
 }
 
@@ -194,15 +231,39 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
     let t = THREADS as usize;
     // Values k / 8 for k in -4..4: sums, differences, products and 32-term sums of products are
     // exact in f16.
-    let av: Vec<f32> = (0..t * n).map(|i| ((i * 7 + 3) % 8) as f32 / 8.0 - 0.5).collect();
-    let bv: Vec<f32> = (0..t * n).map(|i| ((i * 5 + 1) % 8) as f32 / 8.0 - 0.5).collect();
+    let av: Vec<f32> = (0..t * n)
+        .map(|i| ((i * 7 + 3) % 8) as f32 / 8.0 - 0.5)
+        .collect();
+    let bv: Vec<f32> = (0..t * n)
+        .map(|i| ((i * 5 + 1) % 8) as f32 / 8.0 - 0.5)
+        .collect();
     let iv: Vec<i32> = (0..t * n).map(|i| (i % 201) as i32 - 100).collect();
-    let w: Vec<f32> = (0..n * n).map(|i| ((i * 37 + 11) % 64) as f32 / 64.0 - 0.5).collect();
+    let w: Vec<f32> = (0..n * n)
+        .map(|i| ((i * 37 + 11) % 64) as f32 / 64.0 - 0.5)
+        .collect();
     let bias: Vec<f32> = (0..n).map(|i| (i % 16) as f32 / 16.0 - 0.5).collect();
 
-    let rm = Network::packed(&g.ctx, &[(n as u32, n as u32)], ElemType::F32, MatrixLayout::RowMajor).ctx("f32 row-major network")?;
-    let inf = Network::packed(&g.ctx, &[(n as u32, n as u32)], ElemType::F16, MatrixLayout::InferencingOptimal).ctx("f16 inferencing network")?;
-    let train = Network::packed(&g.ctx, &[(n as u32, n as u32)], ElemType::F16, MatrixLayout::TrainingOptimal).ctx("f16 training network")?;
+    let rm = Network::packed(
+        &g.ctx,
+        &[(n as u32, n as u32)],
+        ElemType::F32,
+        MatrixLayout::RowMajor,
+    )
+    .ctx("f32 row-major network")?;
+    let inf = Network::packed(
+        &g.ctx,
+        &[(n as u32, n as u32)],
+        ElemType::F16,
+        MatrixLayout::InferencingOptimal,
+    )
+    .ctx("f16 inferencing network")?;
+    let train = Network::packed(
+        &g.ctx,
+        &[(n as u32, n as u32)],
+        ElemType::F16,
+        MatrixLayout::TrainingOptimal,
+    )
+    .ctx("f16 training network")?;
     let mut host = vec![0f32; rm.bytes() / 4];
     let m = rm.matrices()[0];
     for r in 0..n {
@@ -213,7 +274,24 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
     let src = g.up(&host)?;
     let mut mat = DeviceBuffer::<u8>::zeroed(&g.stream, inf.bytes()).ctx("matrix")?;
     // SAFETY: both buffers outlive the synchronization in `down` below (same stream).
-    unsafe { coop_vec::convert(&g.ctx, &g.stream, 1, Batch { network: &rm, buffer: &src, stride: 0 }, Batch { network: &inf, buffer: &mut mat, stride: 0 }) }.ctx("convert W")?;
+    unsafe {
+        coop_vec::convert(
+            &g.ctx,
+            &g.stream,
+            1,
+            Batch {
+                network: &rm,
+                buffer: &src,
+                stride: 0,
+            },
+            Batch {
+                network: &inf,
+                buffer: &mut mat,
+                stride: 0,
+            },
+        )
+    }
+    .ctx("convert W")?;
 
     let a = g.up(&av.iter().map(|x| h(*x)).collect::<Vec<u16>>())?;
     let b = g.up(&bv.iter().map(|x| h(*x)).collect::<Vec<u16>>())?;
@@ -239,7 +317,19 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
     unsafe { g.launch(pipeline, sbt, &params, [THREADS, 1, 1]) }?;
     let got: Vec<f32> = g.down(&out)?.into_iter().map(f).collect();
 
-    let names = ["add", "sub", "mul", "max", "min", "ffma", "step", "cvt", "matmul_bias", "exp2", "tanh"];
+    let names = [
+        "add",
+        "sub",
+        "mul",
+        "max",
+        "min",
+        "ffma",
+        "step",
+        "cvt",
+        "matmul_bias",
+        "exp2",
+        "tanh",
+    ];
     for (r, name) in names.iter().enumerate() {
         let (mut gv, mut wv, mut tol) = (Vec::new(), Vec::new(), 0.0f32);
         for th in 0..t {
@@ -261,10 +351,16 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
                     }
                     7 => iv[th * n + i] as f32,
                     8 => {
-                        let row = (0..n).map(|k| w[i * n + k] * av[th * n + k]).sum::<f32>() + bias[i];
+                        let row =
+                            (0..n).map(|k| w[i * n + k] * av[th * n + k]).sum::<f32>() + bias[i];
                         // f16 inputs are exact; products and sums are rounded to f16 by the
                         // hardware at most once per term.
-                        tol = tol.max(2e-3 * (0..n).map(|k| (w[i * n + k] * av[th * n + k]).abs()).sum::<f32>() + 2e-3);
+                        tol = tol.max(
+                            2e-3 * (0..n)
+                                .map(|k| (w[i * n + k] * av[th * n + k]).abs())
+                                .sum::<f32>()
+                                + 2e-3,
+                        );
                         row
                     }
                     9 => x.exp2(),
@@ -279,13 +375,36 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
             9 | 10 => 4e-3,
             _ => 0.0,
         };
-        close(name, &gv, &wv, tol, |j| format!("thread {} element {}", j / n, j % n))?;
+        close(name, &gv, &wv, tol, |j| {
+            format!("thread {} element {}", j / n, j % n)
+        })?;
     }
-    let want_sum: Vec<f32> = (0..n).map(|i| (0..t).map(|th| av[th * n + i]).sum()).collect();
-    close("reduce_sum_acc", &g.down(&sum)?, &want_sum, 0.0, |i| format!("element {i}"))?;
+    let want_sum: Vec<f32> = (0..n)
+        .map(|i| (0..t).map(|th| av[th * n + i]).sum())
+        .collect();
+    close("reduce_sum_acc", &g.down(&sum)?, &want_sum, 0.0, |i| {
+        format!("element {i}")
+    })?;
     let mut back = DeviceBuffer::<f32>::zeroed(&g.stream, rm.bytes() / 4).ctx("outer back")?;
     // SAFETY: both buffers outlive the synchronization in `down` below (same stream).
-    unsafe { coop_vec::convert(&g.ctx, &g.stream, 1, Batch { network: &train, buffer: &outer, stride: 0 }, Batch { network: &rm, buffer: &mut back, stride: 0 }) }.ctx("convert outer product")?;
+    unsafe {
+        coop_vec::convert(
+            &g.ctx,
+            &g.stream,
+            1,
+            Batch {
+                network: &train,
+                buffer: &outer,
+                stride: 0,
+            },
+            Batch {
+                network: &rm,
+                buffer: &mut back,
+                stride: 0,
+            },
+        )
+    }
+    .ctx("convert outer product")?;
     let back = g.down(&back)?;
     let (mut gv, mut wv) = (Vec::new(), Vec::new());
     for r in 0..n {
@@ -294,5 +413,7 @@ fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTab
             wv.push((0..t).map(|th| av[th * n + r] * bv[th * n + c]).sum());
         }
     }
-    close("outer_product_acc", &gv, &wv, 0.0, |i| format!("({}, {})", i / n, i % n))
+    close("outer_product_acc", &gv, &wv, 0.0, |i| {
+        format!("({}, {})", i / n, i % n)
+    })
 }

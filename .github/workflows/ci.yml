@@ -51,10 +51,10 @@ jobs:
   # Whole workspace. Hosted runners have no NVIDIA GPU, driver or licensed SDK, so:
   #  - the *-sys crates use their committed prebuilt bindings (NV_RS_USE_PREBUILT=1);
   #  - cuda-bindings still needs the CUDA Toolkit headers, installed by setup-cuda;
-  #  - ngx-sys links the static NGX library, taken from the pinned public DLSS SDK;
+  #  - nv-ngx-sys links the static NGX library, taken from the pinned public DLSS SDK;
   #  - every #[ignore] GPU test stays ignored, so nothing here proves driver behaviour.
   # Windows only: prebuilt bindings are committed for x86_64-pc-windows-msvc alone, and the
-  # Linux-only cufile-sys / nccl-sys have none on any target. Add ubuntu-latest to the matrix once
+  # Linux-only nv-cufile-sys / nv-nccl-sys have none on any target. Add ubuntu-latest to the matrix once
   # `cargo xtask prebuilt --target x86_64-unknown-linux-gnu` output is committed for every sys crate.
   workspace:
     name: workspace (${{ matrix.os }})
@@ -66,7 +66,7 @@ jobs:
         os: [windows-latest]
     env:
       NV_RS_USE_PREBUILT: "1"
-      # Large generated sys crates (npp-sys) overflow rustc's default stack; same value as bootstrap.py.
+      # Large generated sys crates (nv-npp-sys) overflow rustc's default stack; same value as bootstrap.py.
       RUST_MIN_STACK: "67108864"
 
     steps:
@@ -97,7 +97,7 @@ jobs:
 
   # `device/` is a separate cargo workspace (Rust -> PTX through cuda-oxide), so the jobs above never
   # compile it. Decision: BUILD-ONLY on a hosted runner. `cargo oxide build --arch sm_86` needs the
-  # CUDA Toolkit and the OptiX headers (host crates `optix` / `cuda-core-ext` are path deps) but no
+  # CUDA Toolkit and the OptiX headers (host crates `nv-optix` / `nv-cuda-ext` are path deps) but no
   # GPU or driver, so it runs on ubuntu-26.04 (the image setup-cuda targets). `cargo oxide run`
   # (the 15 GPU cases, wave_6_device.md D1) needs an RTX GPU and stays a manual check on hardware.
   # Depends strictly on public upstream `https://github.com/NVIDIA/cuda-rust.git`.

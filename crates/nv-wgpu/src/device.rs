@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use ash::{khr, vk};
 use cuda_core::Context;
 #[cfg(windows)]
-use cuda_core_ext::device_luid as cuda_device_luid;
-use cuda_core_ext::device_uuid as cuda_device_uuid;
+use nv_cuda_ext::device_luid as cuda_device_luid;
+use nv_cuda_ext::device_uuid as cuda_device_uuid;
 #[cfg(windows)]
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;

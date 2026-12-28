@@ -22,7 +22,7 @@
 use super::common::{Ctx, Gpu, R, close, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Instance, Keys, LinkOptions, MotionOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, Srt, Transform, TriangleMesh, Vertices, sys};
+use nv_optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Instance, Keys, LinkOptions, MotionOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, Srt, Transform, TriangleMesh, Vertices, sys};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::transform as xf;
 use optix_device::{state, trace};
@@ -412,7 +412,7 @@ pub fn run(g: &Gpu) -> R {
     let mm = Transform::matrix_motion(&g.ctx, &g.stream, &gas, MotionOptions::default(), &mm_keys()).ctx("matrix motion transform")?;
     let sm = Transform::srt_motion(&g.ctx, &g.stream, &gas, MotionOptions::default(), &srt_keys()).ctx("SRT motion transform")?;
     let sc = scene();
-    let children: [optix::Child; 5] = [st.clone().into(), gas.clone().into(), mm.clone().into(), sm.clone().into(), mgas.clone().into()];
+    let children: [nv_optix::Child; 5] = [st.clone().into(), gas.clone().into(), mm.clone().into(), sm.clone().into(), mgas.clone().into()];
     let insts: Vec<Instance> = children.iter().zip(&sc).zip(IDS).map(|((c, s), id)| Instance { transform: s.m, id, ..Instance::new(c.clone()) }).collect();
     let ias = Accel::instances(&g.ctx, &g.stream, &mut scratch, &insts, BuildOptions { random_instance_access: true, ..Default::default() }).ctx("IAS")?;
     // The child each list entry must report: entry 0's instance child, entry 1's transform child.

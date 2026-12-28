@@ -184,7 +184,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -605,40 +605,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "cublas"
-version = "0.1.0"
-dependencies = [
- "cublas-sys",
- "cublaslt-sys",
- "cuda-core",
- "cuda-core-ext",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cublas-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "cublaslt-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
 name = "cuda-bindings"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#31fdcbcd16d4670375e10a9020dea36d8a176618"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "bindgen",
  "libloading",
@@ -651,7 +620,7 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#31fdcbcd16d4670375e10a9020dea36d8a176618"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -665,7 +634,7 @@ dependencies = [
 [[package]]
 name = "cuda-core-derive"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#31fdcbcd16d4670375e10a9020dea36d8a176618"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#92b68869333f8dc16146657942d95db292932b78"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -673,176 +642,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cuda-core-ext"
-version = "0.1.0"
-dependencies = [
- "ash",
- "bytemuck",
- "criterion",
- "cuda-bindings",
- "cuda-core",
- "gpu-info-rs",
- "smallvec",
- "wgpu",
-]
-
-[[package]]
 name = "cuda-repr"
 version = "0.5.0"
-source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#31fdcbcd16d4670375e10a9020dea36d8a176618"
-
-[[package]]
-name = "cudnn"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "cuda-core-ext",
- "cudnn-sys",
- "nv-loader",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cudnn-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "cufft"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "cufft-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cufft-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "cufile"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "cuda-core-ext",
- "cufile-sys",
- "nv-loader",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cufile-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
- "serde_json",
-]
-
-[[package]]
-name = "cupti"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "cupti-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cupti-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "curand"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "cuda-core-ext",
- "thiserror 2.0.21",
-]
+source = "git+https://github.com/NVIDIA/cuda-rust.git?branch=main#92b68869333f8dc16146657942d95db292932b78"
 
 [[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
-
-[[package]]
-name = "cusolver"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "cusolver-sys",
- "cusolvermg-sys",
- "cusparse",
- "cusparse-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cusolver-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "cusolvermg-sys"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "cusparse"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "cusparse-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cusparse-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
 
 [[package]]
 name = "digest"
@@ -1578,15 +1386,6 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
@@ -1894,30 +1693,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nccl"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "cuda-core-ext",
- "nccl-sys",
- "nv-loader",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nccl-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "libloading",
- "nv-bindgen",
- "nv-loader",
- "serde_json",
-]
-
-[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1948,23 +1723,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ngx"
-version = "0.1.0"
-dependencies = [
- "ash",
- "cuda-core-ext",
- "ngx-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ngx-sys"
-version = "0.1.0"
-dependencies = [
- "nv-bindgen",
-]
-
-[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1978,26 +1736,6 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
-]
-
-[[package]]
-name = "npp"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "cuda-core",
- "npp-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "npp-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
 ]
 
 [[package]]
@@ -2033,6 +1771,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-api"
+version = "0.1.0"
+dependencies = [
+ "nv-api-sys",
+ "nv-loader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-api-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
 name = "nv-bindgen"
 version = "0.1.0"
 dependencies = [
@@ -2058,6 +1814,241 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-comp"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-comp-sys",
+ "nv-cuda-ext",
+ "nv-loader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-comp-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+ "serde_json",
+]
+
+[[package]]
+name = "nv-cublas"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cublas-sys",
+ "nv-cublaslt-sys",
+ "nv-cuda-ext",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cublas-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cublaslt-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cuda-ext"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "criterion",
+ "cuda-bindings",
+ "cuda-core",
+ "gpu-info-rs",
+ "smallvec",
+ "wgpu",
+]
+
+[[package]]
+name = "nv-cudnn"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cudnn-sys",
+ "nv-loader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cudnn-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cufft"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cufft-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cufft-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cufile"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cufile-sys",
+ "nv-loader",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cufile-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+ "serde_json",
+]
+
+[[package]]
+name = "nv-cupti"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cupti-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cupti-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-curand"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "cuda-core",
+ "nv-cuda-ext",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cusolver"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cusolver-sys",
+ "nv-cusolvermg-sys",
+ "nv-cusparse",
+ "nv-cusparse-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cusolver-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cusolvermg-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cusparse"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cusparse-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-cusparse-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-cuvid-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-dec"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-cuvid-sys",
+ "nv-enc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nv-demo"
 version = "0.1.0"
 dependencies = [
@@ -2071,16 +2062,55 @@ dependencies = [
  "egui-winit",
  "egui_dock",
  "glam",
- "ngx",
  "nv-kit",
  "nv-loader",
+ "nv-ml",
+ "nv-ngx",
+ "nv-optix",
+ "nv-rtc",
  "nv-wgpu",
- "nvml",
- "nvrtc",
- "optix",
  "png",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "nv-enc"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-enc-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-enc-sys"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
+]
+
+[[package]]
+name = "nv-jpeg"
+version = "0.1.0"
+dependencies = [
+ "cuda-core",
+ "nv-cuda-ext",
+ "nv-jpeg-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-jpeg-sys"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "libloading",
+ "nv-bindgen",
+ "nv-loader",
 ]
 
 [[package]]
@@ -2092,15 +2122,15 @@ dependencies = [
  "criterion",
  "cuda-bindings",
  "cuda-core",
- "cuda-core-ext",
- "cufft",
- "cupti",
- "ngx",
+ "nv-cuda-ext",
+ "nv-cufft",
+ "nv-cupti",
+ "nv-enc",
+ "nv-jpeg",
  "nv-loader",
- "nvenc",
- "nvjpeg",
- "nvml",
- "nvrtc",
+ "nv-ml",
+ "nv-ngx",
+ "nv-rtc",
  "wgpu",
 ]
 
@@ -2115,33 +2145,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-wgpu"
-version = "0.1.0"
-dependencies = [
- "ash",
- "bytemuck",
- "cuda-bindings",
- "cuda-core",
- "cuda-core-ext",
- "gpu-info-rs",
- "half",
- "libc",
- "thiserror 2.0.21",
- "wgpu",
- "windows",
-]
-
-[[package]]
-name = "nvapi"
+name = "nv-ml"
 version = "0.1.0"
 dependencies = [
  "nv-loader",
- "nvapi-sys",
+ "nv-ml-sys",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nvapi-sys"
+name = "nv-ml-sys"
 version = "0.1.0"
 dependencies = [
  "libloading",
@@ -2150,21 +2163,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "nvcomp"
+name = "nv-nccl"
 version = "0.1.0"
 dependencies = [
+ "cuda-bindings",
  "cuda-core",
- "cuda-core-ext",
+ "nv-cuda-ext",
  "nv-loader",
- "nvcomp-sys",
+ "nv-nccl-sys",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nvcomp-sys"
+name = "nv-nccl-sys"
 version = "0.1.0"
 dependencies = [
  "cuda-bindings",
+ "cuda-core",
  "libloading",
  "nv-bindgen",
  "nv-loader",
@@ -2172,7 +2187,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "nvcuvid-sys"
+name = "nv-ngx"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "nv-cuda-ext",
+ "nv-ngx-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-ngx-sys"
+version = "0.1.0"
+dependencies = [
+ "nv-bindgen",
+]
+
+[[package]]
+name = "nv-npp"
+version = "0.1.0"
+dependencies = [
+ "cuda-bindings",
+ "cuda-core",
+ "nv-npp-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nv-npp-sys"
 version = "0.1.0"
 dependencies = [
  "cuda-bindings",
@@ -2182,47 +2224,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "nvdec"
+name = "nv-ofa"
 version = "0.1.0"
 dependencies = [
  "cuda-core",
- "cuda-core-ext",
- "nvcuvid-sys",
- "nvenc",
+ "nv-cuda-ext",
+ "nv-ofa-sys",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nvenc"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "nvenc-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nvenc-sys"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "nvjpeg"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "nvjpeg-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nvjpeg-sys"
+name = "nv-ofa-sys"
 version = "0.1.0"
 dependencies = [
  "cuda-bindings",
@@ -2232,35 +2244,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "nvml"
-version = "0.1.0"
-dependencies = [
- "nv-loader",
- "nvml-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nvml-sys"
-version = "0.1.0"
-dependencies = [
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
-
-[[package]]
-name = "nvofa"
+name = "nv-optix"
 version = "0.1.0"
 dependencies = [
  "cuda-core",
- "cuda-core-ext",
- "nvofa-sys",
+ "nv-cuda-ext",
+ "nv-optix-sys",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nvofa-sys"
+name = "nv-optix-sys"
 version = "0.1.0"
 dependencies = [
  "cuda-bindings",
@@ -2270,22 +2264,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "nvrtc"
+name = "nv-rtc"
 version = "0.1.0"
 dependencies = [
  "cuda-bindings",
  "cuda-core",
- "nvrtc-sys",
+ "nv-rtc-sys",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nvrtc-sys"
+name = "nv-rtc-sys"
 version = "0.1.0"
 dependencies = [
  "libloading",
  "nv-bindgen",
  "nv-loader",
+]
+
+[[package]]
+name = "nv-wgpu"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "bytemuck",
+ "cuda-bindings",
+ "cuda-core",
+ "gpu-info-rs",
+ "half",
+ "libc",
+ "nv-cuda-ext",
+ "thiserror 2.0.21",
+ "wgpu",
+ "windows",
 ]
 
 [[package]]
@@ -2630,26 +2641,6 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
-
-[[package]]
-name = "optix"
-version = "0.1.0"
-dependencies = [
- "cuda-core",
- "cuda-core-ext",
- "optix-sys",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "optix-sys"
-version = "0.1.0"
-dependencies = [
- "cuda-bindings",
- "libloading",
- "nv-bindgen",
- "nv-loader",
-]
 
 [[package]]
 name = "orbclient"

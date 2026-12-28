@@ -1,0 +1,31 @@
+[package]
+name = "nv-cufft"
+description = "Safe cuFFT host API: 1D/2D/3D/batched plans, R2C/C2R/C2C/D2Z/Z2D/Z2Z transforms, caller-owned scratch workspace and byte budgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-cufft"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "gpu", "math", "linalg"]
+categories = ["science", "api-bindings"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_cufft.rs"
+
+[dependencies]
+nv-cufft-sys = { version = "0.1.0", path = "../nv-cufft-sys" }
+cuda-core.workspace = true
+nv-cuda-ext.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

@@ -13,7 +13,7 @@
 //!
 //! Every blocking `wgpu` poll goes through [`wait_submission_bounded`] (limit
 //! [`VULKAN_SUBMIT_TIMEOUT`](crate::VULKAN_SUBMIT_TIMEOUT)). A `Drop` impl that times out or fails
-//! reports it to `cuda_core_ext::teardown` under `Library::NvWgpu` ([`record_drop_failure`]; status
+//! reports it to `nv_cuda_ext::teardown` under `Library::NvWgpu` ([`record_drop_failure`]; status
 //! [`TEARDOWN_WAIT_TIMEOUT`] or [`TEARDOWN_STEP_FAILED`]) instead of waiting forever or
 //! swallowing it; a timeout means the device must be treated as lost. The Vulkan dedicated
 //! allocation sequence, ownership-transfer masks and the DX12 shared committed resource are
@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use ash::vk;
 use cuda_core::Context;
-use cuda_core_ext::teardown::{self, Library};
-use cuda_core_ext::{ExternalMemory, ExternalSemaphore, MemoryHandle, SemaphoreHandle};
+use nv_cuda_ext::teardown::{self, Library};
+use nv_cuda_ext::{ExternalMemory, ExternalSemaphore, MemoryHandle, SemaphoreHandle};
 #[cfg(windows)]
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;
@@ -756,7 +756,7 @@ pub(crate) fn teardown_status(err: &Error) -> i64 {
 }
 
 /// Reports a failed step of a `Drop` impl (`op`) to the typed teardown sink
-/// (`cuda_core_ext::teardown`, [`Library::NvWgpu`]): `Drop` cannot return it, and it must not be
+/// (`nv_cuda_ext::teardown`, [`Library::NvWgpu`]): `Drop` cannot return it, and it must not be
 /// swallowed.
 pub(crate) fn record_drop_failure(op: &'static str, err: &Error) {
     teardown::record(Library::NvWgpu, op, teardown_status(err));

@@ -12,8 +12,8 @@
 use super::common::{Ctx, Gpu, R, ensure, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use cuda_core_ext::{ArrayDesc, ArrayFormat, FilterMode, MipmappedArray, TextureDesc, TextureObject};
-use optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
+use nv_cuda_ext::{ArrayDesc, ArrayFormat, FilterMode, MipmappedArray, TextureDesc, TextureObject};
+use nv_optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
 use optix_device::footprint::{self as fp, Footprint2d, TexInfo};
 use optix_device::state;
 use std::sync::Arc;

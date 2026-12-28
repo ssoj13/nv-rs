@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use bytemuck::{Pod, Zeroable};
 use cuda_bindings as cu;
 use cuda_core::{Context as CudaContext, DeviceBuffer, Event, PinnedHostBuffer, Stream};
-use optix::{
+use nv_optix::{
     Aabb, Accel, AovType, BuildOptions, CustomPrimitives, Denoiser, DenoiserModel, DenoiserOptions,
     DeviceContext, GeometryFlags, Guides, HitGroup, Image, Instance, InstanceBuffer, Layer,
     LinkOptions, MicromapCount, MicromapDesc, MicromapFormat, MicromapIndices, MicromapOptions,
@@ -63,7 +63,7 @@ pub const MAX_SATELLITES: usize = 24;
 const CLASSIC_MOTION_SLOTS: usize = MAX_SATELLITES + 4;
 const CLASSIC_MOTION_BYTES: usize = CLASSIC_MOTION_SLOTS * std::mem::size_of::<[f32; 12]>();
 const CLASSIC_SLOT_SHIFT: u32 = 16;
-const OPTIX_INST_DISABLE_ANYHIT: u32 = optix::INSTANCE_FLAG_DISABLE_ANYHIT;
+const OPTIX_INST_DISABLE_ANYHIT: u32 = nv_optix::INSTANCE_FLAG_DISABLE_ANYHIT;
 const PIPELINE_MAX_TRACE_DEPTH: u32 = 1;
 const PIPELINE_MAX_GRAPH_DEPTH: u32 = 2;
 const IDENTITY_3X4: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -96,7 +96,7 @@ pub struct DlssQualityMode {
     pub label: &'static str,
     /// Matching NGX perf/quality preset.
     #[cfg(feature = "ngx")]
-    pub ngx: ngx::DlssPerfQuality,
+    pub ngx: nv_ngx::DlssPerfQuality,
 }
 
 /// Selectable DLSS quality presets in UI order.
@@ -105,31 +105,31 @@ pub const DLSS_QUALITY_MODES: [DlssQualityMode; 5] = [
         id: 0,
         label: "Ultra Perf",
         #[cfg(feature = "ngx")]
-        ngx: ngx::DlssPerfQuality::UltraPerformance,
+        ngx: nv_ngx::DlssPerfQuality::UltraPerformance,
     },
     DlssQualityMode {
         id: 1,
         label: "Performance",
         #[cfg(feature = "ngx")]
-        ngx: ngx::DlssPerfQuality::MaxPerf,
+        ngx: nv_ngx::DlssPerfQuality::MaxPerf,
     },
     DlssQualityMode {
         id: 2,
         label: "Balanced",
         #[cfg(feature = "ngx")]
-        ngx: ngx::DlssPerfQuality::Balanced,
+        ngx: nv_ngx::DlssPerfQuality::Balanced,
     },
     DlssQualityMode {
         id: 3,
         label: "Quality",
         #[cfg(feature = "ngx")]
-        ngx: ngx::DlssPerfQuality::MaxQuality,
+        ngx: nv_ngx::DlssPerfQuality::MaxQuality,
     },
     DlssQualityMode {
         id: 5,
         label: "DLAA",
         #[cfg(feature = "ngx")]
-        ngx: ngx::DlssPerfQuality::Dlaa,
+        ngx: nv_ngx::DlssPerfQuality::Dlaa,
     },
 ];
 
@@ -1601,9 +1601,9 @@ fn compile_pipeline_from_source(
     }
     let blobs: [&[u8]; 1] = [&hdr.digest];
     let math_mode = if std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1") {
-        nvrtc::MathMode::StrictF32
+        nv_rtc::MathMode::StrictF32
     } else {
-        nvrtc::MathMode::Fast
+        nv_rtc::MathMode::Fast
     };
     crate::gpu_export::load_ptx_cached_with_math(
         rt_src,
@@ -1652,8 +1652,8 @@ fn build_optix_pipeline(
         .map_err(|e| format!("PipelineOptions: {e}"))?;
     opts.attribute_values = 4;
     opts.single_level_instancing = true;
-    opts.primitive_types = (optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
-        | optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE)
+    opts.primitive_types = (nv_optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
+        | nv_optix::sys::OptixPrimitiveTypeFlags_OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE)
         as u32;
     opts.opacity_micromaps = true;
 
@@ -2103,7 +2103,7 @@ impl OptixRig {
             .min(4);
         let captured_logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink_logs = Arc::clone(&captured_logs);
-        let log_sink: Box<optix::LogFn> = Box::new(move |level, tag, msg| {
+        let log_sink: Box<nv_optix::LogFn> = Box::new(move |level, tag, msg| {
             let line = format!("[OptiX L{level} {tag}] {msg}");
             if level <= 3 {
                 eprintln!("{line}");
@@ -2120,7 +2120,7 @@ impl OptixRig {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .join("\n");
-            let cache_hint = matches!(e, optix::Error::Optix { code: 7999, .. })
+            let cache_hint = matches!(e, nv_optix::Error::Optix { code: 7999, .. })
                 .then_some(
                     "\nHint: OPTIX_ERROR_INTERNAL_ERROR (7999) can occur with a locked/corrupt \
                      OptixCache. Clear %LOCALAPPDATA%\\NVIDIA\\OptixCache or set OPTIX_CACHE_MAXSIZE=0.",

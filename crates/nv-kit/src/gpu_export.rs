@@ -21,11 +21,11 @@ use std::sync::{Arc, OnceLock};
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
 };
-use nvenc::{
+use nv_enc::{
     BufferFormat, Codec, EncodeFlags, EncodeInput, EncodeOutcome, EncodeSession, OutputBitstream,
     Preset, RegisteredResource, SessionConfig, Tuning,
 };
-use nvjpeg::{
+use nv_jpeg::{
     ChromaSubsampling, EncoderParams, EncoderState, Handle as NvjpegHandle, ImagePlanes,
     InputFormat,
 };
@@ -673,7 +673,7 @@ fn cached_cuda_driver_version() -> i32 {
     if cached > 0 {
         return cached;
     }
-    match cuda_core_ext::driver::version() {
+    match nv_cuda_ext::driver::version() {
         Ok(ver) if ver > 0 => {
             DRIVER_VER.store(ver, Ordering::Relaxed);
             ver
@@ -687,7 +687,7 @@ struct PtxCacheEntry {
     dir: PathBuf,
     path: PathBuf,
     tmp_path: PathBuf,
-    opts: nvrtc::CompileOptions,
+    opts: nv_rtc::CompileOptions,
 }
 
 /// Builds the NVRTC options for `unit_name` and the cache entry they key: the key covers
@@ -700,9 +700,9 @@ fn ptx_cache_entry(
     arch: &str,
     include_dirs: &[String],
     extra_hash_blobs: &[&[u8]],
-    math_mode: nvrtc::MathMode,
+    math_mode: nv_rtc::MathMode,
 ) -> Result<PtxCacheEntry, String> {
-    let mut opts = nvrtc::CompileOptions::new()
+    let mut opts = nv_rtc::CompileOptions::new()
         .arch(arch)
         .std("c++17")
         .math_mode(math_mode);
@@ -710,7 +710,7 @@ fn ptx_cache_entry(
         opts = opts.include_dir(dir);
     }
     let (nvrtc_major, nvrtc_minor) =
-        nvrtc::version().map_err(|e| format!("NVRTC unavailable for {unit_name}: {e}"))?;
+        nv_rtc::version().map_err(|e| format!("NVRTC unavailable for {unit_name}: {e}"))?;
     let nvrtc_ver = [nvrtc_major.to_le_bytes(), nvrtc_minor.to_le_bytes()].concat();
     let opts_blob = opts.args().join("\n");
     let mut blobs: Vec<&[u8]> = Vec::with_capacity(extra_hash_blobs.len() + 2);
@@ -812,7 +812,7 @@ fn compile_and_store_ptx(
     headers: &[(&str, &str)],
     entry: &PtxCacheEntry,
 ) -> Result<Vec<u8>, String> {
-    let mut prog = nvrtc::Program::new(src, Some(unit_name), headers)
+    let mut prog = nv_rtc::Program::new(src, Some(unit_name), headers)
         .map_err(|e| format!("NVRTC program creation failed for {unit_name}: {e}"))?;
     prog.compile(&entry.opts)
         .map_err(|e| format!("NVRTC compile failed for {unit_name}: {e}"))?;
@@ -876,9 +876,9 @@ pub fn compile_ptx_cached(
     let strict =
         *STRICT_F32.get_or_init(|| std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1"));
     let math_mode = if strict {
-        nvrtc::MathMode::StrictF32
+        nv_rtc::MathMode::StrictF32
     } else {
-        nvrtc::MathMode::Fast
+        nv_rtc::MathMode::Fast
     };
     let entry = ptx_cache_entry(
         src,
@@ -911,10 +911,10 @@ pub struct PtxCompileSpec<'a> {
     /// Additional content blobs hashed into the PTX cache key (e.g. SDK version tags).
     pub extra_hash_blobs: &'a [&'a [u8]],
     /// Floating-point math precision mode (`Fast` vs `StrictF32`).
-    pub math_mode: nvrtc::MathMode,
+    pub math_mode: nv_rtc::MathMode,
 }
 
-/// Like [`load_ptx_cached_with_headers`] using [`nvrtc::MathMode::Fast`] and no virtual headers.
+/// Like [`load_ptx_cached_with_headers`] using [`nv_rtc::MathMode::Fast`] and no virtual headers.
 pub fn load_ptx_cached<T>(
     src: &str,
     unit_name: &str,
@@ -931,7 +931,7 @@ pub fn load_ptx_cached<T>(
             include_dirs,
             headers: &[],
             extra_hash_blobs,
-            math_mode: nvrtc::MathMode::Fast,
+            math_mode: nv_rtc::MathMode::Fast,
         },
         load,
     )
@@ -991,7 +991,7 @@ pub fn load_ptx_cached_with_math<T>(
     arch: &str,
     include_dirs: &[String],
     extra_hash_blobs: &[&[u8]],
-    math_mode: nvrtc::MathMode,
+    math_mode: nv_rtc::MathMode,
     load: impl FnMut(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
     load_ptx_cached_with_headers(
@@ -1087,7 +1087,7 @@ impl JpegExporter {
     /// Initializes a reusable GPU JPEG encoder bound to `cuda`, configuring 4:2:0 subsampling on
     /// `stream`.
     pub fn new(cuda: &Arc<CudaContext>, stream: &Stream) -> Result<Self, String> {
-        if !cuda_core_ext::same_context(stream.context(), cuda) {
+        if !nv_cuda_ext::same_context(stream.context(), cuda) {
             return Err("JpegExporter stream belongs to a different CUDA context".to_string());
         }
         cuda.bind_to_thread()
@@ -1181,7 +1181,7 @@ impl JpegExporter {
         if matches!(fmt, SourcePixelFormat::LinearRgbaF32) {
             return Err("nvJPEG does not accept raw LinearRgbaF32 directly".to_string());
         }
-        if !cuda_core_ext::same_context(stream.context(), &self.cuda) {
+        if !nv_cuda_ext::same_context(stream.context(), &self.cuda) {
             return Err("JPEG export stream belongs to a different CUDA context".to_string());
         }
 
@@ -1866,7 +1866,7 @@ mod tests {
     fn load_ptx_cached_evicts_and_recompiles_a_rejected_cache_entry() {
         let src = "extern \"C\" __global__ void nv_demo_evict_probe() {}";
         let unit = "nv_demo_evict_probe.cu";
-        let entry = ptx_cache_entry(src, unit, "compute_75", &[], &[], nvrtc::MathMode::Fast)
+        let entry = ptx_cache_entry(src, unit, "compute_75", &[], &[], nv_rtc::MathMode::Fast)
             .expect("cache entry");
         std::fs::create_dir_all(&entry.dir).expect("cache dir");
         std::fs::write(&entry.path, b"corrupt").expect("seed a corrupt cache entry");
@@ -1963,7 +1963,7 @@ mod tests {
             "compute_75",
             &[],
             &[],
-            nvrtc::MathMode::Fast,
+            nv_rtc::MathMode::Fast,
         )
         .expect("ptx_cache_entry 1");
         let e2 = ptx_cache_entry(
@@ -1972,7 +1972,7 @@ mod tests {
             "compute_75",
             &[],
             &[],
-            nvrtc::MathMode::Fast,
+            nv_rtc::MathMode::Fast,
         )
         .expect("ptx_cache_entry 2");
         assert_eq!(

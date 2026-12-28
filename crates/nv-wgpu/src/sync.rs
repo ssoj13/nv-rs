@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::{khr, vk};
 use cuda_core::{Context, Stream};
-use cuda_core_ext::ExternalSemaphore;
+use nv_cuda_ext::ExternalSemaphore;
 #[cfg(windows)]
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;
@@ -53,7 +53,7 @@ use crate::platform::export_d3d12_shared_handle;
 /// Cross-API GPU timeline semaphore shared between CUDA and `wgpu`.
 ///
 /// Teardown order is structural: `Drop::drop` unstages it from every queue it was staged on
-/// and waits (bounded by `VULKAN_SUBMIT_TIMEOUT`; a failure goes to `cuda_core_ext::teardown`) for
+/// and waits (bounded by `VULKAN_SUBMIT_TIMEOUT`; a failure goes to `nv_cuda_ext::teardown`) for
 /// `wgpu`'s submissions; then the fields drop in declaration order:
 /// `cuda` (synchronizes its CUDA context if CUDA work used it, then releases the import),
 /// `native` (`vkDestroySemaphore` / `ID3D12Fence` release), and last `_device`, which keeps the
@@ -544,7 +544,7 @@ impl InteropSemaphore {
         }
     }
 
-    /// Returns the underlying `cuda_core_ext::ExternalSemaphore`, borrowed: the import must not
+    /// Returns the underlying `nv_cuda_ext::ExternalSemaphore`, borrowed: the import must not
     /// outlive the native semaphore it refers to.
     pub fn cuda_semaphore(&self) -> &ExternalSemaphore {
         &self.cuda

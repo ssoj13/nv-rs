@@ -1,0 +1,37 @@
+[package]
+name = "nv-comp-sys"
+description = "Raw nvCOMP C bindings, generated from the installed SDK"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-comp-sys"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "gpu", "storage", "ffi"]
+categories = ["api-bindings", "hardware-support"]
+exclude = ["AGENTS.md"]
+build = "build.rs"
+
+[lib]
+path = "src/nv_comp_sys.rs"
+
+[dependencies]
+nv-loader.workspace = true
+libloading.workspace = true
+cuda-bindings.workspace = true
+
+[build-dependencies]
+nv-bindgen.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

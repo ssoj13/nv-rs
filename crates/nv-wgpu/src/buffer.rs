@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use cuda_core::{Context, RawDeviceBuffer};
-use cuda_core_ext::ExternalMemory;
+use nv_cuda_ext::ExternalMemory;
 #[cfg(windows)]
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;
@@ -369,7 +369,7 @@ impl SharedBuffer {
         self.cuda_buf.cu_deviceptr()
     }
 
-    /// Returns the underlying `cuda_core_ext::ExternalMemory` handle.
+    /// Returns the underlying `nv_cuda_ext::ExternalMemory` handle.
     #[inline]
     pub fn external_memory(&self) -> &Arc<ExternalMemory> {
         &self.ext_mem

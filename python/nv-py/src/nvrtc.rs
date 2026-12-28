@@ -4,29 +4,29 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use nv_loader::diag::{self, Level};
-use nvrtc::{CompileOptions, Program};
+use nv_rtc::{CompileOptions, Program};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::errors::{ErrorKind, record_and_err};
 
-py_err_mapper!(map_nvrtc_err, "nvrtc", nvrtc::Error, {
-    nvrtc::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvrtc::Error::Compilation { .. } => ErrorKind::Compile,
-    nvrtc::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
+py_err_mapper!(map_nvrtc_err, "nvrtc", nv_rtc::Error, {
+    nv_rtc::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_rtc::Error::Compilation { .. } => ErrorKind::Compile,
+    nv_rtc::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
     _ => ErrorKind::Cuda,
 });
 
 /// Returns `(major, minor)` NVRTC version.
 #[pyfunction]
 fn version() -> PyResult<(i32, i32)> {
-    nvrtc::version().map_err(|e| map_nvrtc_err("version", e))
+    nv_rtc::version().map_err(|e| map_nvrtc_err("version", e))
 }
 
 /// Returns list of supported GPU SM architectures (e.g., `[75, 80, 86, 89, 90]`).
 #[pyfunction]
 fn supported_archs() -> PyResult<Vec<i32>> {
-    nvrtc::supported_archs().map_err(|e| map_nvrtc_err("supported_archs", e))
+    nv_rtc::supported_archs().map_err(|e| map_nvrtc_err("supported_archs", e))
 }
 
 /// Compiled NVRTC artifact bundle (PTX / CUBIN / LTO-IR / OptiX-IR + build log + lowered names).
@@ -202,7 +202,7 @@ fn compile(
         for expr in exprs {
             lowered.insert(expr.clone(), prog.lowered_name(&expr)?);
         }
-        Ok::<_, nvrtc::Error>(PyCompileResult {
+        Ok::<_, nv_rtc::Error>(PyCompileResult {
             ptx,
             cubin,
             ltoir,

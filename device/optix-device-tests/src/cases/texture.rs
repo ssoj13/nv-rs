@@ -21,7 +21,7 @@
 use super::common::{Ctx, Gpu, R, close, same, subset_ptx};
 use cuda_core::{Function, Module, launch_kernel_on_stream};
 use cuda_device::{cuda_module, kernel, thread};
-use cuda_core_ext::{Array, ArrayDesc, ArrayFormat, FilterMode, MipmappedArray, SurfaceObject, TextureDesc, TextureObject, TilePool};
+use nv_cuda_ext::{Array, ArrayDesc, ArrayFormat, FilterMode, MipmappedArray, SurfaceObject, TextureDesc, TextureObject, TilePool};
 use cuda_tex_device as tx;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -406,7 +406,7 @@ fn surfaces<T: bytemuck::Pod + Mk + PartialEq + std::fmt::Debug>(g: &Gpu, m: &Ar
 
 /// Runs the sparse-residency case.
 pub fn sparse(g: &Gpu) -> R {
-    if !cuda_core_ext::sparse_arrays_supported(&g.cuda).ctx("sparse attribute")? {
+    if !nv_cuda_ext::sparse_arrays_supported(&g.cuda).ctx("sparse attribute")? {
         return Err("CU_DEVICE_ATTRIBUTE_SPARSE_CUDA_ARRAY_SUPPORTED is 0 on this device".into());
     }
     let s = &g.stream;

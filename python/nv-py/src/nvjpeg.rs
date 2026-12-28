@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use cuda_core::{DeviceBuffer as CudaDeviceBuffer, Stream};
 use nv_loader::diag::{self, Level};
-use nvjpeg::{
+use nv_jpeg::{
     Backend, ChromaSubsampling, EncoderParams, EncoderState, Handle, ImagePlanes, ImagePlanesMut,
     InputFormat, JpegState, OutputFormat,
 };
@@ -35,10 +35,10 @@ use crate::buf_util::{
 use crate::core::{PyDeviceBuffer, PyStream};
 use crate::errors::{ErrorKind, record_and_err};
 
-py_err_mapper!(map_nvjpeg_err, "nvjpeg", nvjpeg::Error, {
-    nvjpeg::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvjpeg::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
-    nvjpeg::Error::Status { .. } | nvjpeg::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_nvjpeg_err, "nvjpeg", nv_jpeg::Error, {
+    nv_jpeg::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_jpeg::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
+    nv_jpeg::Error::Status { .. } | nv_jpeg::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 py_parse_enum!(
@@ -204,7 +204,7 @@ impl PyNvjpegDecoder {
         let parsed_backend = parse_backend(backend)?;
         let s = stream.inner.clone();
         let (handle, state) = py
-            .detach(move || -> nvjpeg::Result<(Arc<Handle>, JpegState)> {
+            .detach(move || -> nv_jpeg::Result<(Arc<Handle>, JpegState)> {
                 let ctx = s.context();
                 let handle = if parsed_backend == Backend::Default {
                     Handle::new(ctx)
@@ -411,7 +411,7 @@ impl PyNvjpegEncoder {
         };
         let s = stream.inner.clone();
         let (params, state) = py
-            .detach(move || -> nvjpeg::Result<(EncoderParams, EncoderState)> {
+            .detach(move || -> nv_jpeg::Result<(EncoderParams, EncoderState)> {
                 let handle = Handle::new(s.context())?;
                 let mut params = EncoderParams::new(&handle, &s)?;
                 params.set_quality(quality, &s)?;

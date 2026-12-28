@@ -1,6 +1,6 @@
 //! Atomic file writes for every artifact xtask produces.
 //!
-//! **What.** [`write`] and [`copy`] replace a file in one step: the bytes go to a temp file in the
+//! **What.** [`write()`] and [`copy`] replace a file in one step: the bytes go to a temp file in the
 //! destination's own directory, which is flushed and `sync_all`ed, then renamed over the
 //! destination. [`copy_to_temp`] / [`commit`] / [`discard_all`] expose the two halves so a caller
 //! can stage a whole set of files first and rename only when every copy succeeded.

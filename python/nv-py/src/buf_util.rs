@@ -37,7 +37,7 @@
 //! - the call may run inside `py.detach` (it neither needs nor takes the GIL); a lease released
 //!   on `cuda-core`'s retirement worker may run a DLPack producer's deleter there.
 //!
-//! **How.** A thin adapter over `cuda_core_ext::enqueue_leased` (acquire -> bind -> enqueue ->
+//! **How.** A thin adapter over `nv_cuda_ext::enqueue_leased` (acquire -> bind -> enqueue ->
 //! retain on `cuda_core::RawDeviceBuffer`): [`PyDeviceBuffer::storage`] supplies the allocation
 //! for owned buffers and DLPack imports alike, and errors are mapped to Python exceptions.
 //! **Used by** `core.rs` (`DeviceBuffer.to_bytes`) and the native bindings (`compute`,
@@ -46,8 +46,8 @@
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use cuda_core::{Context, DeviceBuffer as CudaDeviceBuffer, DriverError, Stream};
-pub(crate) use cuda_core_ext::Access;
-use cufft::Complex32;
+pub(crate) use nv_cuda_ext::Access;
+use nv_cufft::Complex32;
 use pyo3::prelude::*;
 
 use crate::core::PyDeviceBuffer;
@@ -252,7 +252,7 @@ pub(crate) fn enqueue_leased<const N: usize>(
     enqueue: impl FnOnce() -> PyResult<()>,
 ) -> PyResult<()> {
     let raw = buffers.map(|(buf, access)| (buf.storage(), access));
-    cuda_core_ext::enqueue_leased(stream, raw, || enqueue().map_err(LeaseFailure::Call)).map_err(
+    nv_cuda_ext::enqueue_leased(stream, raw, || enqueue().map_err(LeaseFailure::Call)).map_err(
         |failure| match failure {
             LeaseFailure::Call(e) => e,
             LeaseFailure::Driver(e) => lease_error(category, op, e),
@@ -297,7 +297,7 @@ mod tests {
     use std::time::Duration;
 
     use cuda_core::DeviceBuffer as CudaDeviceBuffer;
-    use curand::{Generator, RngType};
+    use nv_curand::{Generator, RngType};
 
     const LEN: usize = 1 << 20;
     const REPS: usize = 10;
@@ -331,9 +331,9 @@ mod tests {
                 // SAFETY: `ptr` addresses `LEN` writable `u32` of `x`, which is alive here; the
                 // generator is bound to stream A.
                 let code = unsafe {
-                    curand::sys::curandGenerate(generator.raw(), ptr as usize as *mut u32, LEN)
+                    nv_curand::sys::curandGenerate(generator.raw(), ptr as usize as *mut u32, LEN)
                 };
-                let status = curand::CurandStatus(code);
+                let status = nv_curand::CurandStatus(code);
                 if status.is_success() {
                     Ok(())
                 } else {

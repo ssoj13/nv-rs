@@ -7,7 +7,7 @@
 
 use bytemuck::Pod;
 use cuda_core::{Context, DeviceBuffer, DeviceCopy, Stream};
-use optix::{DeviceContext, LinkOptions, Module, ModuleOptions, Pipeline, PipelineOptions, ProgramGroup, ShaderBindingTable};
+use nv_optix::{DeviceContext, LinkOptions, Module, ModuleOptions, Pipeline, PipelineOptions, ProgramGroup, ShaderBindingTable};
 use std::fmt::Display;
 use std::sync::Arc;
 

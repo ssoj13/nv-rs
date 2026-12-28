@@ -14,7 +14,7 @@
 use super::common::{Ctx, Gpu, R, close, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{Aabb, Accel, BuildOptions, CustomPrimitives, GeometryFlags, HitGroup, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, sys};
+use nv_optix::{Aabb, Accel, BuildOptions, CustomPrimitives, GeometryFlags, HitGroup, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, sys};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{geometry, payload, state, trace};
 

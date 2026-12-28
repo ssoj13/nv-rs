@@ -5,25 +5,25 @@
 
 use std::sync::Arc;
 
-use nvml::{ClockDomain, Device, MemoryInfo, Nvml, Utilization};
+use nv_ml::{ClockDomain, Device, MemoryInfo, Nvml, Utilization};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::errors::ErrorKind;
 
-py_err_mapper!(map_nvml_err, "nvml", nvml::Error, {
-    nvml::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvml::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
-    nvml::Error::Status { .. } => ErrorKind::Cuda,
+py_err_mapper!(map_nvml_err, "nvml", nv_ml::Error, {
+    nv_ml::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_ml::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
+    nv_ml::Error::Status { .. } => ErrorKind::Cuda,
 });
 
 /// `Some(value)`, or `None` when the device does not support the query
 /// (`NVML_ERROR_NOT_SUPPORTED`, which is not recorded as an error); any other failure (GPU lost,
 /// driver error, ...) is raised and recorded in `nv_rs.diag`.
-fn optional<T>(op: &str, res: nvml::Result<T>) -> PyResult<Option<T>> {
+fn optional<T>(op: &str, res: nv_ml::Result<T>) -> PyResult<Option<T>> {
     match res {
         Ok(v) => Ok(Some(v)),
-        Err(nvml::Error::Status { status, .. }) if status.is_not_supported() => Ok(None),
+        Err(nv_ml::Error::Status { status, .. }) if status.is_not_supported() => Ok(None),
         Err(e) => Err(map_nvml_err(op, e)),
     }
 }

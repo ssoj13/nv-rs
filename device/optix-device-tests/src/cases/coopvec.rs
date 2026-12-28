@@ -5,7 +5,7 @@
 //! [-0.5, 0.5), so sums and products are exact in f16), an f32 copy of `a` and an i32 vector,
 //! and stores `add`, `sub`, `mul`, `max`, `min`, `ffma(a, b, a)`, `step`, `cvt(i32 -> f16)`,
 //! `matmul_bias(W, a, bias)` (W converted on the host from f32 row-major to f16
-//! inferencing-optimal with `optix::coop_vec::convert`), `exp2` and `tanh`; it also adds its f32
+//! inferencing-optimal with `nv_optix::coop_vec::convert`), `exp2` and `tanh`; it also adds its f32
 //! `a` into one vector with `reduce_sum_acc` and `a * b^T` into one f16 training-optimal matrix
 //! with `outer_product_acc` (converted back to f32 row-major on the host). Exact ops are checked
 //! exactly, the matrix product within f16 accumulation error, the activations within f16
@@ -15,8 +15,8 @@ use super::common::{Ctx, Gpu, R, close, opts};
 use bytemuck::{Pod, Zeroable};
 use cuda_core::DeviceBuffer;
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::coop_vec::{self, Batch, ElemType, MatrixLayout, Network};
-use optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
+use nv_optix::coop_vec::{self, Batch, ElemType, MatrixLayout, Network};
+use nv_optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
 use optix_device::coop_vec::{self as cv, CoopVec, F16};
 use optix_device::state;
 use optix_device::sys as dsys;
@@ -190,7 +190,7 @@ pub fn run(g: &Gpu) -> R {
 }
 
 /// One size: inputs, conversion, launch, checks.
-fn size(g: &Gpu, n: usize, pipeline: &optix::Pipeline, sbt: &ShaderBindingTable) -> R {
+fn size(g: &Gpu, n: usize, pipeline: &nv_optix::Pipeline, sbt: &ShaderBindingTable) -> R {
     let t = THREADS as usize;
     // Values k / 8 for k in -4..4: sums, differences, products and 32-term sums of products are
     // exact in f16.

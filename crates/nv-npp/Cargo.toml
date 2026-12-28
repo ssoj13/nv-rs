@@ -1,0 +1,31 @@
+[package]
+name = "nv-npp"
+description = "Safe NPP wrapper: NppStreamContext, validated ROI/stride image views, color conversion, resize, filtering, thresholding, and signal operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-npp"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "npp", "image-processing", "signal-processing"]
+categories = ["multimedia::images", "api-bindings"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_npp.rs"
+
+[dependencies]
+nv-npp-sys = { version = "0.1.0", path = "../nv-npp-sys" }
+cuda-core.workspace = true
+cuda-bindings.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

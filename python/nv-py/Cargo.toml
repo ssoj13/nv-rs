@@ -16,35 +16,35 @@ pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py311", "gene
 thiserror = "2"
 
 nv-loader = { path = "../../crates/nv-loader" }
-cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
-cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
-nvml = { path = "../../crates/nvml" }
-nvrtc = { path = "../../crates/nvrtc" }
-nvcomp = { path = "../../crates/nvcomp" }
-nvjpeg = { path = "../../crates/nvjpeg" }
-cublas = { path = "../../crates/cublas" }
-cufft = { path = "../../crates/cufft" }
-curand = { path = "../../crates/curand" }
-nvenc = { path = "../../crates/nvenc" }
-nvdec = { path = "../../crates/nvdec" }
-nvofa = { path = "../../crates/nvofa" }
-cusparse = { path = "../../crates/cusparse" }
-cusolver = { path = "../../crates/cusolver" }
-cudnn = { path = "../../crates/cudnn" }
-optix = { path = "../../crates/optix" }
-npp = { path = "../../crates/npp" }
-ngx = { path = "../../crates/ngx" }
-cupti = { path = "../../crates/cupti" }
-cuda-core-ext = { path = "../../crates/cuda-core-ext" }
+cuda-core = "0.5"
+cuda-bindings = "0.5"
+nv-ml = { path = "../../crates/nv-ml" }
+nv-rtc = { path = "../../crates/nv-rtc" }
+nv-comp = { path = "../../crates/nv-comp" }
+nv-jpeg = { path = "../../crates/nv-jpeg" }
+nv-cublas = { path = "../../crates/nv-cublas" }
+nv-cufft = { path = "../../crates/nv-cufft" }
+nv-curand = { path = "../../crates/nv-curand" }
+nv-enc = { path = "../../crates/nv-enc" }
+nv-dec = { path = "../../crates/nv-dec" }
+nv-ofa = { path = "../../crates/nv-ofa" }
+nv-cusparse = { path = "../../crates/nv-cusparse" }
+nv-cusolver = { path = "../../crates/nv-cusolver" }
+nv-cudnn = { path = "../../crates/nv-cudnn" }
+nv-optix = { path = "../../crates/nv-optix" }
+nv-npp = { path = "../../crates/nv-npp" }
+nv-ngx = { path = "../../crates/nv-ngx" }
+nv-cupti = { path = "../../crates/nv-cupti" }
+nv-cuda-ext = { path = "../../crates/nv-cuda-ext" }
 nv-wgpu = { path = "../../crates/nv-wgpu" }
 wgpu = "30"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nccl = { path = "../../crates/nccl" }
-cufile = { path = "../../crates/cufile" }
+nv-nccl = { path = "../../crates/nv-nccl" }
+nv-cufile = { path = "../../crates/nv-cufile" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nvapi = { path = "../../crates/nvapi" }
+nv-api = { path = "../../crates/nv-api" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -52,3 +52,8 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+[patch.crates-io]
+# Upstream cuda-bindings 0.5.1 on crates.io lacks the Windows MSVC positive_enums fix.
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }

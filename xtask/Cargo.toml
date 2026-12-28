@@ -4,7 +4,7 @@ description = "nv-rs repository tasks: coverage matrices, prebuilt staging, and 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
 [[bin]]
 name = "xtask"
@@ -18,7 +18,7 @@ toml.workspace = true
 thiserror.workspace = true
 # Optix coverage gate: SDK location (vcv-rs) and the `_optix_*` intrinsic scanner (nv-bindgen).
 nv-bindgen.workspace = true
-nv-loader = { path = "../crates/nv-loader" }
+nv-loader.workspace = true
 vcv-rs.workspace = true
 
 [lints]

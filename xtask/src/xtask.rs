@@ -509,11 +509,25 @@ fn read(path: &Path) -> Result<String, Error> {
 
 /// Resolves the crate `src/` directory that holds safe wrappers for `lib_name`.
 fn wrapper_src_dir(root: &Path, lib_name: &str) -> PathBuf {
-    let crate_name = match lib_name {
-        "cublaslt" => "cublas",
-        "cusolvermg" => "cusolver",
-        "nvcuvid" => "nvdec",
-        other => other,
+    let crate_name: String = match lib_name {
+        "cublaslt" => "nv-cublas".to_string(),
+        "cusolvermg" => "nv-cusolver".to_string(),
+        "nvcuvid" | "nvdec" => "nv-dec".to_string(),
+        "nvapi" => "nv-api".to_string(),
+        "nvcomp" => "nv-comp".to_string(),
+        "nvenc" => "nv-enc".to_string(),
+        "nvjpeg" => "nv-jpeg".to_string(),
+        "nvml" => "nv-ml".to_string(),
+        "nvofa" => "nv-ofa".to_string(),
+        "nvrtc" => "nv-rtc".to_string(),
+        other if other.starts_with("nv-") => other.to_string(),
+        other => {
+            let prefixed = root.join("crates").join(format!("nv-{other}")).join("src");
+            if prefixed.exists() {
+                return prefixed;
+            }
+            other.to_string()
+        }
     };
     root.join("crates").join(crate_name).join("src")
 }
@@ -812,19 +826,19 @@ mod tests {
         let root = Path::new("/repo");
         assert_eq!(
             wrapper_src_dir(root, "cublaslt"),
-            root.join("crates").join("cublas").join("src")
+            root.join("crates").join("nv-cublas").join("src")
         );
         assert_eq!(
             wrapper_src_dir(root, "cusolvermg"),
-            root.join("crates").join("cusolver").join("src")
+            root.join("crates").join("nv-cusolver").join("src")
         );
         assert_eq!(
             wrapper_src_dir(root, "nvcuvid"),
-            root.join("crates").join("nvdec").join("src")
+            root.join("crates").join("nv-dec").join("src")
         );
         assert_eq!(
             wrapper_src_dir(root, "nvenc"),
-            root.join("crates").join("nvenc").join("src")
+            root.join("crates").join("nv-enc").join("src")
         );
     }
 }

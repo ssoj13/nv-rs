@@ -19,7 +19,7 @@
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
 };
-use cufft::{Complex32, FftType, ManyDesc, Plan, Scratch};
+use nv_cufft::{Complex32, FftType, ManyDesc, Plan, Scratch};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -606,7 +606,7 @@ impl FftBloomPass {
         fft_w: u32,
         fft_h: u32,
     ) -> Result<&mut BloomState, String> {
-        let stream_changed = !cuda_core_ext::same_stream(stream, self.scratch.stream());
+        let stream_changed = !nv_cuda_ext::same_stream(stream, self.scratch.stream());
         let needs_rebuild = stream_changed
             || match &self.state {
                 Some(s) => s.fft_w != fft_w || s.fft_h != fft_h,
@@ -798,7 +798,7 @@ impl FftBloomPass {
         if should_skip_bloom(w, h, color_ptr, intensity) {
             return Ok(());
         }
-        if !cuda_core_ext::same_context(stream.context(), &self.cuda) {
+        if !nv_cuda_ext::same_context(stream.context(), &self.cuda) {
             return Err("FftBloomPass stream belongs to a different CUDA context".to_owned());
         }
         self.cuda
@@ -1144,12 +1144,12 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA/NVRTC runtime"]
     fn fft_bloom_cu_compiles_with_nvrtc_and_exports_all_kernels() {
-        let mut prog = nvrtc::Program::new(FFT_BLOOM_CU, Some("fft_bloom.cu"), &[])
+        let mut prog = nv_rtc::Program::new(FFT_BLOOM_CU, Some("fft_bloom.cu"), &[])
             .expect("create NVRTC program for fft_bloom.cu");
-        let opts = nvrtc::CompileOptions::new()
+        let opts = nv_rtc::CompileOptions::new()
             .arch("compute_75")
             .std("c++17")
-            .math_mode(nvrtc::MathMode::Fast);
+            .math_mode(nv_rtc::MathMode::Fast);
         prog.compile(&opts)
             .expect("FFT_BLOOM_CU must compile cleanly via NVRTC with empty include dirs");
         let ptx = prog.ptx().expect("retrieve compiled fft_bloom.cu PTX");

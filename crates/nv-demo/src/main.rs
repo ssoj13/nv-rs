@@ -306,8 +306,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         w: u32,
         h: u32,
         read_write: bool,
-    ) -> Result<ngx::VkImageResourceInfo, String> {
-        Ok(ngx::VkImageResourceInfo {
+    ) -> Result<nv_ngx::VkImageResourceInfo, String> {
+        Ok(nv_ngx::VkImageResourceInfo {
             image_view: vk_image_view_raw(view).ok_or_else(|| "missing VkImageView".to_string())?,
             image: tex
                 .vk_image_raw()
@@ -322,8 +322,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     pub struct DlssSrPass {
-        feature: ngx::FeatureHandle,
-        eval_params: ngx::Parameters,
+        feature: nv_ngx::FeatureHandle,
+        eval_params: nv_ngx::Parameters,
         pub color_in: SharedTexture,
         color_view: wgpu::TextureView,
         pub depth_in: SharedTexture,
@@ -343,7 +343,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     impl DlssSrPass {
         pub fn new(
             interop: &InteropContext,
-            ngx_vk: &ngx::NgxVulkan,
+            ngx_vk: &nv_ngx::NgxVulkan,
             render_w: u32,
             render_h: u32,
             out_w: u32,
@@ -398,7 +398,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let output_view = view_of(&output);
 
             let ngx_q = DLSS_QUALITY_MODES[dlss_quality_index(quality)].ngx;
-            let flags = ngx::DlssFeatureFlags::MV_LOW_RES | ngx::DlssFeatureFlags::DO_SHARPENING;
+            let flags =
+                nv_ngx::DlssFeatureFlags::MV_LOW_RES | nv_ngx::DlssFeatureFlags::DO_SHARPENING;
             let mut create_res = None;
             interop
                 .submit_vulkan_commands(|cmd| {
@@ -545,8 +546,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     pub struct DlssRrPass {
-        feature: ngx::FeatureHandle,
-        eval_params: ngx::Parameters,
+        feature: nv_ngx::FeatureHandle,
+        eval_params: nv_ngx::Parameters,
         pub color_in: SharedTexture,
         color_view: wgpu::TextureView,
         pub depth_in: SharedTexture,
@@ -582,7 +583,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         )]
         pub fn new(
             interop: &InteropContext,
-            ngx_vk: &ngx::NgxVulkan,
+            ngx_vk: &nv_ngx::NgxVulkan,
             tonemap: &HdrTonemapPipeline,
             render_w: u32,
             render_h: u32,
@@ -683,16 +684,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hdr_bg =
                 tonemap.bind_group(interop.device(), &output_hdr_view, &display_hdr_view, true);
 
-            let cfg = ngx::DlssRrCreateParams {
+            let cfg = nv_ngx::DlssRrCreateParams {
                 render_width: render_w,
                 render_height: render_h,
                 out_width: out_w,
                 out_height: out_h,
                 quality: DLSS_QUALITY_MODES[dlss_quality_index(quality)].ngx,
-                flags: ngx::DlssFeatureFlags::IS_HDR | ngx::DlssFeatureFlags::MV_LOW_RES,
-                roughness_mode: ngx::DlssRoughnessMode::Packed,
-                depth_type: ngx::DlssDepthType::Linear,
-                preset: ngx::DlssRrPreset::Default,
+                flags: nv_ngx::DlssFeatureFlags::IS_HDR | nv_ngx::DlssFeatureFlags::MV_LOW_RES,
+                roughness_mode: nv_ngx::DlssRoughnessMode::Packed,
+                depth_type: nv_ngx::DlssDepthType::Linear,
+                preset: nv_ngx::DlssRrPreset::Default,
             };
             let mut create_res = None;
             interop
@@ -799,7 +800,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             )?;
             let reset = self.reset_next;
             self.reset_next = false;
-            let eval = ngx::DlssRrEvalParams {
+            let eval = nv_ngx::DlssRrEvalParams {
                 color,
                 depth,
                 motion,
@@ -1789,7 +1790,7 @@ struct DemoApp {
     #[cfg(feature = "ngx")]
     hdr_tonemap: ngx_passes::HdrTonemapPipeline,
     #[cfg(feature = "ngx")]
-    ngx_vulkan: Option<ngx::NgxVulkan>,
+    ngx_vulkan: Option<nv_ngx::NgxVulkan>,
 
     egui_renderer_hdr: Option<egui_wgpu::Renderer>,
     egui_renderer: egui_wgpu::Renderer,
@@ -1824,7 +1825,7 @@ struct DemoApp {
     dock_state: DockState<DockTab>,
     camera: OrbitFlyCamera,
 
-    nvml_dev: Option<nvml::Device>,
+    nvml_dev: Option<nv_ml::Device>,
     profiler: Profiler,
     gpu_telemetry: GpuTelemetry,
     last_telemetry_at: Instant,
@@ -1852,7 +1853,7 @@ impl DemoApp {
         let size = window.inner_size();
 
         #[cfg(feature = "ngx")]
-        let ngx_exts = match ngx::NgxVulkan::required_extensions() {
+        let ngx_exts = match nv_ngx::NgxVulkan::required_extensions() {
             Ok(exts) => Some(exts),
             Err(e) => {
                 eprintln!("nv-demo: NGX Vulkan required_extensions unavailable ({e})");
@@ -1933,7 +1934,7 @@ impl DemoApp {
         #[cfg(feature = "ngx")]
         let ngx_vulkan = if used_ngx_exts {
             match (
-                ngx::ProjectId::from_guid_str("a7b3c1d2-4e5f-4a6b-8c9d-0e1f2a3b4c5d"),
+                nv_ngx::ProjectId::from_guid_str("a7b3c1d2-4e5f-4a6b-8c9d-0e1f2a3b4c5d"),
                 interop.raw_vulkan_handles(),
             ) {
                 (Ok(pid), Some(raw)) => {
@@ -1941,7 +1942,7 @@ impl DemoApp {
                         .ok()
                         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let handles = ngx::VulkanDeviceHandles {
+                    let handles = nv_ngx::VulkanDeviceHandles {
                         instance: raw.instance,
                         physical_device: raw.physical_device,
                         device: raw.device,
@@ -1950,7 +1951,7 @@ impl DemoApp {
                     };
                     // SAFETY: `ngx_vulkan` is declared before `interop` in `DemoApp`, so it drops
                     // before the Vulkan instance/device in `interop`.
-                    match unsafe { ngx::NgxVulkan::init(&pid, &data_path, handles) } {
+                    match unsafe { nv_ngx::NgxVulkan::init(&pid, &data_path, handles) } {
                         Ok(v) => Some(v),
                         Err(e) => {
                             eprintln!("nv-demo: NGX Vulkan init unavailable ({e})");
@@ -2063,7 +2064,7 @@ impl DemoApp {
         )?;
         let export_worker = ExportWorker::spawn(Arc::clone(interop.cuda_context()))?;
 
-        let nvml_dev = match nvml::Nvml::init() {
+        let nvml_dev = match nv_ml::Nvml::init() {
             Ok(n) => match n.device_by_index(0) {
                 Ok(d) => Some(d),
                 Err(e) => {

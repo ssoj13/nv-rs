@@ -64,37 +64,37 @@ fn unsupported_windows(op: &str) -> PyErr {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-py_err_mapper!(map_nccl_err, "nccl", nccl::Error, {
-    nccl::Error::Load(_) => ErrorKind::LibraryNotFound,
-    nccl::Error::Invalid(_) | nccl::Error::Unsupported(_) => ErrorKind::InvalidArgument,
-    nccl::Error::Driver(_) | nccl::Error::Status { .. } | nccl::Error::Call(_) => {
+py_err_mapper!(map_nccl_err, "nccl", nv_nccl::Error, {
+    nv_nccl::Error::Load(_) => ErrorKind::LibraryNotFound,
+    nv_nccl::Error::Invalid(_) | nv_nccl::Error::Unsupported(_) => ErrorKind::InvalidArgument,
+    nv_nccl::Error::Driver(_) | nv_nccl::Error::Status { .. } | nv_nccl::Error::Call(_) => {
         ErrorKind::Cuda
     }
 });
 
 #[cfg(target_os = "linux")]
-py_parse_enum!(parse_nccl_dtype, "nccl", "parse_dtype", nccl::DataType, "NCCL dtype", {
-    "i8" | "int8" => nccl::DataType::I8,
-    "u8" | "uint8" => nccl::DataType::U8,
-    "i32" | "int32" => nccl::DataType::I32,
-    "u32" | "uint32" => nccl::DataType::U32,
-    "i64" | "int64" => nccl::DataType::I64,
-    "u64" | "uint64" => nccl::DataType::U64,
-    "f16" | "float16" => nccl::DataType::F16,
-    "f32" | "float32" => nccl::DataType::F32,
-    "f64" | "float64" => nccl::DataType::F64,
-    "bf16" | "bfloat16" => nccl::DataType::Bf16,
-    "f8e4m3" | "fp8_e4m3" => nccl::DataType::F8E4M3,
-    "f8e5m2" | "fp8_e5m2" => nccl::DataType::F8E5M2,
+py_parse_enum!(parse_nccl_dtype, "nccl", "parse_dtype", nv_nccl::DataType, "NCCL dtype", {
+    "i8" | "int8" => nv_nccl::DataType::I8,
+    "u8" | "uint8" => nv_nccl::DataType::U8,
+    "i32" | "int32" => nv_nccl::DataType::I32,
+    "u32" | "uint32" => nv_nccl::DataType::U32,
+    "i64" | "int64" => nv_nccl::DataType::I64,
+    "u64" | "uint64" => nv_nccl::DataType::U64,
+    "f16" | "float16" => nv_nccl::DataType::F16,
+    "f32" | "float32" => nv_nccl::DataType::F32,
+    "f64" | "float64" => nv_nccl::DataType::F64,
+    "bf16" | "bfloat16" => nv_nccl::DataType::Bf16,
+    "f8e4m3" | "fp8_e4m3" => nv_nccl::DataType::F8E4M3,
+    "f8e5m2" | "fp8_e5m2" => nv_nccl::DataType::F8E5M2,
 });
 
 #[cfg(target_os = "linux")]
-py_parse_enum!(parse_nccl_redop, "nccl", "parse_redop", nccl::RedOp, "NCCL reduction op (expected sum, prod, max, min, or avg)", {
-    "sum" => nccl::RedOp::Sum,
-    "prod" => nccl::RedOp::Prod,
-    "max" => nccl::RedOp::Max,
-    "min" => nccl::RedOp::Min,
-    "avg" => nccl::RedOp::Avg,
+py_parse_enum!(parse_nccl_redop, "nccl", "parse_redop", nv_nccl::RedOp, "NCCL reduction op (expected sum, prod, max, min, or avg)", {
+    "sum" => nv_nccl::RedOp::Sum,
+    "prod" => nv_nccl::RedOp::Prod,
+    "max" => nv_nccl::RedOp::Max,
+    "min" => nv_nccl::RedOp::Min,
+    "avg" => nv_nccl::RedOp::Avg,
 });
 
 #[cfg(target_os = "linux")]
@@ -151,11 +151,11 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-fn live_comm<'a>(slot: &'a Option<nccl::Comm>, op: &str) -> PyResult<&'a nccl::Comm> {
+fn live_comm<'a>(slot: &'a Option<nv_nccl::Comm>, op: &str) -> PyResult<&'a nv_nccl::Comm> {
     slot.as_ref().ok_or_else(|| {
         map_nccl_err(
             op,
-            nccl::Error::Invalid("communicator already finalized"),
+            nv_nccl::Error::Invalid("communicator already finalized"),
         )
     })
 }
@@ -167,11 +167,11 @@ fn live_comm<'a>(slot: &'a Option<nccl::Comm>, op: &str) -> PyResult<&'a nccl::C
 /// `run` failed: NCCL may have recorded part of the work).
 #[cfg(target_os = "linux")]
 fn submit<const N: usize>(
-    comm: &Mutex<Option<nccl::Comm>>,
+    comm: &Mutex<Option<nv_nccl::Comm>>,
     op: &'static str,
     stream: &Arc<Stream>,
     buffers: [(&PyDeviceBuffer, Access); N],
-    run: impl FnOnce(&nccl::Comm) -> nccl::Result<()>,
+    run: impl FnOnce(&nv_nccl::Comm) -> nv_nccl::Result<()>,
 ) -> PyResult<()> {
     let guard = lock(comm);
     let comm = live_comm(&guard, op)?;
@@ -232,7 +232,7 @@ fn nccl_version(py: Python<'_>) -> PyResult<i32> {
     {
         let t0 = Instant::now();
         let ver = py
-            .detach(nccl::version)
+            .detach(nv_nccl::version)
             .map_err(|e| map_nccl_err("version", e))?;
         diag::record_event(
             Level::Info,
@@ -259,7 +259,7 @@ fn nccl_unique_id(py: Python<'_>) -> PyResult<Py<PyBytes>> {
     {
         let t0 = Instant::now();
         let id = py
-            .detach(nccl::UniqueId::new)
+            .detach(nv_nccl::UniqueId::new)
             .map_err(|e| map_nccl_err("unique_id", e))?;
         diag::record_event(
             Level::Info,
@@ -285,7 +285,7 @@ fn nccl_group_start(py: Python<'_>) -> PyResult<()> {
     #[cfg(target_os = "linux")]
     {
         py.detach(|| {
-            nccl::group_start().map_err(|e| map_nccl_err("group_start", e))?;
+            nv_nccl::group_start().map_err(|e| map_nccl_err("group_start", e))?;
             NCCL_GROUP.with(|g| g.borrow_mut().depth += 1);
             Ok(())
         })
@@ -305,7 +305,7 @@ fn nccl_group_end(py: Python<'_>) -> PyResult<()> {
     #[cfg(target_os = "linux")]
     {
         py.detach(|| {
-            let ended = nccl::group_end().map_err(|e| map_nccl_err("group_end", e));
+            let ended = nv_nccl::group_end().map_err(|e| map_nccl_err("group_end", e));
             let ops = NCCL_GROUP.with(|g| {
                 let mut g = g.borrow_mut();
                 // `ncclGroupEnd` leaves the group even when launching fails; only a call outside
@@ -333,7 +333,7 @@ fn nccl_group_end(py: Python<'_>) -> PyResult<()> {
 #[pyclass(name = "NcclComm", module = "nv_rs.nccl")]
 pub struct PyNcclComm {
     #[cfg(target_os = "linux")]
-    inner: Arc<Mutex<Option<nccl::Comm>>>,
+    inner: Arc<Mutex<Option<nv_nccl::Comm>>>,
     #[cfg(target_os = "linux")]
     nranks: usize,
     #[cfg(target_os = "linux")]
@@ -344,7 +344,7 @@ pub struct PyNcclComm {
 
 #[cfg(target_os = "linux")]
 impl PyNcclComm {
-    fn from_comm(comm: nccl::Comm) -> Self {
+    fn from_comm(comm: nv_nccl::Comm) -> Self {
         let nranks = comm.count();
         let rank = comm.user_rank();
         let device_id = comm.cu_device();
@@ -380,7 +380,7 @@ impl PyNcclComm {
                 contexts.into_iter().map(|c| c.inner.clone()).collect();
             let n = ctxs.len();
             let comms = py
-                .detach(move || nccl::Comm::init_all(&ctxs))
+                .detach(move || nv_nccl::Comm::init_all(&ctxs))
                 .map_err(|e| map_nccl_err("init_all", e))?;
             diag::record_event(
                 Level::Info,
@@ -422,10 +422,10 @@ impl PyNcclComm {
                     ErrorKind::InvalidArgument,
                 )
             })?;
-            let uid = nccl::UniqueId::from_bytes(uid_bytes);
+            let uid = nv_nccl::UniqueId::from_bytes(uid_bytes);
             let ctx = context.inner.clone();
             let comm = py
-                .detach(move || nccl::Comm::init_rank(&ctx, nranks, uid, rank))
+                .detach(move || nv_nccl::Comm::init_rank(&ctx, nranks, uid, rank))
                 .map_err(|e| map_nccl_err("init_rank", e))?;
             diag::record_event(
                 Level::Info,
@@ -491,9 +491,9 @@ impl PyNcclComm {
                     .map_err(|e| map_nccl_err("async_error", e))
             })?;
             Ok(match state {
-                nccl::AsyncState::Ok => "ok".to_owned(),
-                nccl::AsyncState::InProgress => "in_progress".to_owned(),
-                nccl::AsyncState::Failed(code) => format!("failed({code})"),
+                nv_nccl::AsyncState::Ok => "ok".to_owned(),
+                nv_nccl::AsyncState::InProgress => "in_progress".to_owned(),
+                nv_nccl::AsyncState::Failed(code) => format!("failed({code})"),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -523,7 +523,7 @@ impl PyNcclComm {
         {
             py.detach(|| {
                 let taken = lock(&self.inner).take();
-                taken.map_or(Ok(()), nccl::Comm::finalize)
+                taken.map_or(Ok(()), nv_nccl::Comm::finalize)
             })
             .map_err(|e| map_nccl_err("finalize", e))
         }
@@ -541,7 +541,7 @@ impl PyNcclComm {
         {
             py.detach(|| {
                 let taken = lock(&self.inner).take();
-                taken.map_or(Ok(()), nccl::Comm::abort)
+                taken.map_or(Ok(()), nv_nccl::Comm::abort)
             })
             .map_err(|e| map_nccl_err("abort", e))
         }
@@ -626,7 +626,7 @@ impl PyNcclComm {
                 .transpose()?;
             let mut recv_span = byte_span("nccl", "broadcast", "recv", recv, s)?;
             py.detach(|| {
-                let run = |c: &nccl::Comm| {
+                let run = |c: &nv_nccl::Comm| {
                     c.broadcast(send_span.as_ref(), &mut recv_span, count, dt, root, s)
                 };
                 match send {
@@ -684,7 +684,7 @@ impl PyNcclComm {
                 .map(|b| byte_span("nccl", "reduce", "recv", b, s))
                 .transpose()?;
             py.detach(|| {
-                let run = |c: &nccl::Comm| {
+                let run = |c: &nv_nccl::Comm| {
                     c.reduce(
                         &send_span,
                         recv_span.as_mut(),
@@ -919,19 +919,19 @@ impl PyNcclComm {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-py_err_mapper!(map_cufile_err, "cufile", cufile::Error, {
-    cufile::Error::Load(_) => ErrorKind::LibraryNotFound,
-    cufile::Error::Invalid(_) | cufile::Error::Unsupported(_) => ErrorKind::InvalidArgument,
-    cufile::Error::Io(_) => ErrorKind::General,
-    cufile::Error::Driver(_) | cufile::Error::Status { .. } | cufile::Error::Call(_) => {
+py_err_mapper!(map_cufile_err, "cufile", nv_cufile::Error, {
+    nv_cufile::Error::Load(_) => ErrorKind::LibraryNotFound,
+    nv_cufile::Error::Invalid(_) | nv_cufile::Error::Unsupported(_) => ErrorKind::InvalidArgument,
+    nv_cufile::Error::Io(_) => ErrorKind::General,
+    nv_cufile::Error::Driver(_) | nv_cufile::Error::Status { .. } | nv_cufile::Error::Call(_) => {
         ErrorKind::Cuda
     }
 });
 
 #[cfg(target_os = "linux")]
-py_parse_enum!(parse_io_mode, "cufile", "parse_mode", cufile::IoMode, "cuFile mode (expected 'gds' or 'posix')", {
-    "gds" | "gds_only" => cufile::IoMode::GdsOnly,
-    "posix" | "posix_fallback" => cufile::IoMode::PosixFallback,
+py_parse_enum!(parse_io_mode, "cufile", "parse_mode", nv_cufile::IoMode, "cuFile mode (expected 'gds' or 'posix')", {
+    "gds" | "gds_only" => nv_cufile::IoMode::GdsOnly,
+    "posix" | "posix_fallback" => nv_cufile::IoMode::PosixFallback,
 });
 
 /// Returns the loaded `libcufile` library version integer.
@@ -942,7 +942,7 @@ fn cufile_version(py: Python<'_>) -> PyResult<i32> {
     {
         let t0 = Instant::now();
         let ver = py
-            .detach(cufile::version)
+            .detach(nv_cufile::version)
             .map_err(|e| map_cufile_err("version", e))?;
         diag::record_event(
             Level::Info,
@@ -971,11 +971,11 @@ static LIVE_CUFILE_HANDLES: AtomicUsize = AtomicUsize::new(0);
 /// A registered handle counted in [`LIVE_CUFILE_HANDLES`] until it is deregistered (`close`) or
 /// dropped (the count falls only after the handle itself is gone).
 #[cfg(target_os = "linux")]
-struct LiveHandle(Option<Arc<cufile::FileHandle>>);
+struct LiveHandle(Option<Arc<nv_cufile::FileHandle>>);
 
 #[cfg(target_os = "linux")]
 impl LiveHandle {
-    fn new(fh: Arc<cufile::FileHandle>) -> Self {
+    fn new(fh: Arc<nv_cufile::FileHandle>) -> Self {
         LIVE_CUFILE_HANDLES.fetch_add(1, Ordering::SeqCst);
         Self(Some(fh))
     }
@@ -990,17 +990,17 @@ impl Drop for LiveHandle {
 }
 
 #[cfg(target_os = "linux")]
-fn live_handle<'a>(slot: &'a Option<LiveHandle>, op: &str) -> PyResult<&'a cufile::FileHandle> {
+fn live_handle<'a>(slot: &'a Option<LiveHandle>, op: &str) -> PyResult<&'a nv_cufile::FileHandle> {
     slot.as_ref()
         .and_then(|h| h.0.as_deref())
-        .ok_or_else(|| map_cufile_err(op, cufile::Error::Invalid("cuFile handle already closed")))
+        .ok_or_else(|| map_cufile_err(op, nv_cufile::Error::Invalid("cuFile handle already closed")))
 }
 
 /// RAII GPUDirect Storage driver session (`cuFileDriverOpen` / `cuFileDriverClose_v2`).
 #[pyclass(name = "CufileDriver", module = "nv_rs.cufile")]
 pub struct PyCufileDriver {
     #[cfg(target_os = "linux")]
-    inner: Arc<Mutex<Option<cufile::DriverSession>>>,
+    inner: Arc<Mutex<Option<nv_cufile::DriverSession>>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1031,7 +1031,7 @@ impl PyCufileDriver {
             let t0 = Instant::now();
             let ctx = context.inner.clone();
             let session = py
-                .detach(move || cufile::DriverSession::open(&ctx))
+                .detach(move || nv_cufile::DriverSession::open(&ctx))
                 .map_err(|e| map_cufile_err("CufileDriver::new", e))?;
             diag::record_event(
                 Level::Info,
@@ -1057,7 +1057,7 @@ impl PyCufileDriver {
     fn use_count(py: Python<'_>) -> PyResult<i64> {
         #[cfg(target_os = "linux")]
         {
-            py.detach(cufile::DriverSession::use_count)
+            py.detach(nv_cufile::DriverSession::use_count)
                 .map_err(|e| map_cufile_err("use_count", e))
         }
         #[cfg(not(target_os = "linux"))]
@@ -1076,7 +1076,7 @@ impl PyCufileDriver {
             let props = py
                 .detach(move || {
                     let guard = lock(&inner);
-                    let sess = guard.as_ref().ok_or(cufile::Error::Invalid(
+                    let sess = guard.as_ref().ok_or(nv_cufile::Error::Invalid(
                         "cuFile driver session already closed",
                     ))?;
                     sess.properties()
@@ -1135,7 +1135,7 @@ impl PyCufileDriver {
                 }
                 guard
                     .take()
-                    .map_or(Ok(()), cufile::DriverSession::close)
+                    .map_or(Ok(()), nv_cufile::DriverSession::close)
                     .map_err(|e| map_cufile_err("close", e))
             })
         }
@@ -1198,14 +1198,14 @@ impl PyCufileHandle {
             let ctx = context.inner.clone();
             let path_owned = path.to_owned();
             let fh = py
-                .detach(move || -> cufile::Result<Arc<cufile::FileHandle>> {
+                .detach(move || -> nv_cufile::Result<Arc<nv_cufile::FileHandle>> {
                     let file = std::fs::OpenOptions::new()
                         .read(read)
                         .write(write)
                         .create(create)
                         .truncate(truncate)
                         .open(&path_owned)?;
-                    cufile::FileHandle::register(&ctx, file, io_mode)
+                    nv_cufile::FileHandle::register(&ctx, file, io_mode)
                 })
                 .map_err(|e| map_cufile_err("CufileHandle::new", e))?;
             diag::record_event(
@@ -1341,7 +1341,7 @@ impl PyCufileHandle {
                 if let Some(mut live) = taken
                     && let Some(fh) = live.0.take()
                 {
-                    let file = cufile::FileHandle::deregister(fh)?;
+                    let file = nv_cufile::FileHandle::deregister(fh)?;
                     drop(file);
                 }
                 Ok(())
@@ -1361,8 +1361,8 @@ impl PyCufileHandle {
         {
             let guard = lock(&self.inner);
             Ok(match live_handle(&guard, "mode")?.mode() {
-                cufile::IoMode::GdsOnly => "gds",
-                cufile::IoMode::PosixFallback => "posix",
+                nv_cufile::IoMode::GdsOnly => "gds",
+                nv_cufile::IoMode::PosixFallback => "posix",
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -1394,20 +1394,20 @@ impl PyCufileHandle {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-py_err_mapper!(map_nvapi_err, "nvapi", nvapi::Error, {
-    nvapi::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvapi::Error::UnsupportedPlatform | nvapi::Error::InvalidInput(_) => {
+py_err_mapper!(map_nvapi_err, "nvapi", nv_api::Error, {
+    nv_api::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_api::Error::UnsupportedPlatform | nv_api::Error::InvalidInput(_) => {
         ErrorKind::InvalidArgument
     },
-    nvapi::Error::Status { .. } => ErrorKind::General,
+    nv_api::Error::Status { .. } => ErrorKind::General,
 });
 
 #[cfg(target_os = "windows")]
 fn select_physical_gpu(
-    sess: &nvapi::NvApi,
+    sess: &nv_api::NvApi,
     index: usize,
     op: &str,
-) -> PyResult<nvapi::PhysicalGpu> {
+) -> PyResult<nv_api::PhysicalGpu> {
     let gpus = sess.physical_gpus().map_err(|e| map_nvapi_err(op, e))?;
     gpus.into_iter().nth(index).ok_or_else(|| {
         record_and_err(
@@ -1423,7 +1423,7 @@ fn select_physical_gpu(
 #[pyclass(name = "NvapiSession", module = "nv_rs.nvapi")]
 pub struct PyNvapiSession {
     #[cfg(target_os = "windows")]
-    inner: nvapi::NvApi,
+    inner: nv_api::NvApi,
 }
 
 #[pymethods]
@@ -1435,7 +1435,7 @@ impl PyNvapiSession {
         {
             let t0 = Instant::now();
             let inner = py
-                .detach(nvapi::NvApi::init)
+                .detach(nv_api::NvApi::init)
                 .map_err(|e| map_nvapi_err("NvapiSession::new", e))?;
             diag::record_event(
                 Level::Info,
@@ -1524,7 +1524,7 @@ impl PyNvapiSession {
         #[cfg(target_os = "windows")]
         {
             let sess = self.inner.clone();
-            py.detach(move || -> nvapi::Result<Vec<String>> {
+            py.detach(move || -> nv_api::Result<Vec<String>> {
                 let gpus = sess.physical_gpus()?;
                 gpus.iter().map(|g| g.full_name()).collect()
             })
@@ -1544,7 +1544,7 @@ impl PyNvapiSession {
         #[cfg(target_os = "windows")]
         {
             let sess = self.inner.clone();
-            let sensors = py.detach(move || -> PyResult<Vec<nvapi::ThermalSensor>> {
+            let sensors = py.detach(move || -> PyResult<Vec<nv_api::ThermalSensor>> {
                 let gpu = select_physical_gpu(&sess, index, "thermal_info")?;
                 gpu.thermal_settings()
                     .map_err(|e| map_nvapi_err("thermal_info", e))
@@ -1593,7 +1593,7 @@ impl PyNvapiSession {
                     .current_pstate()
                     .map_err(|e| map_nvapi_err("gpu_info", e))?;
                 let clocks = gpu
-                    .clock_frequencies(nvapi::ClockKind::Current)
+                    .clock_frequencies(nv_api::ClockKind::Current)
                     .map_err(|e| map_nvapi_err("gpu_info", e))?;
                 Ok::<_, PyErr>((name, pci, arch, cores, vbios, mem, pstate, clocks))
             })?;
@@ -1638,14 +1638,14 @@ impl PyNvapiSession {
                         .map_err(|e| map_nvapi_err("display_info", e))?;
                     let hdr = match disp.hdr_capabilities() {
                         Ok(h) => Some(h),
-                        Err(nvapi::Error::Status { status, .. }) if status.is_not_supported() => {
+                        Err(nv_api::Error::Status { status, .. }) if status.is_not_supported() => {
                             None
                         }
                         Err(e) => return Err(map_nvapi_err("display_info", e)),
                     };
                     let vrr = match disp.vrr_info() {
                         Ok(v) => Some(v),
-                        Err(nvapi::Error::Status { status, .. }) if status.is_not_supported() => {
+                        Err(nv_api::Error::Status { status, .. }) if status.is_not_supported() => {
                             None
                         }
                         Err(e) => return Err(map_nvapi_err("display_info", e)),

@@ -24,10 +24,10 @@ use std::sync::Arc;
 
 use cuda_bindings as cu;
 use cuda_core::{Context as CudaContext, IntoResult as _, Stream};
-use cupti::{ActivityKind, ActivityProfiler, ActivityRecord};
+use nv_cupti::{ActivityKind, ActivityProfiler, ActivityRecord};
+use nv_ml::{ClockDomain, Device as NvmlDevice};
 #[cfg(feature = "ngx")]
-use ngx::NgxVulkan;
-use nvml::{ClockDomain, Device as NvmlDevice};
+use nv_ngx::NgxVulkan;
 
 /// Fixed history capacity (frames) for [`FrameTimings`] ring buffers.
 pub const HISTORY_LEN: usize = 120;
@@ -339,7 +339,7 @@ impl GpuPassProfiler {
 
 impl Drop for GpuPassProfiler {
     fn drop(&mut self) {
-        if cuda_core_ext::teardown::bind(&self.ctx) {
+        if nv_cuda_ext::teardown::bind(&self.ctx) {
             for slot in &mut self.slots {
                 slot.destroy(&self.ctx);
             }
@@ -791,7 +791,7 @@ fn probe_cupti(cuda: &Arc<CudaContext>) -> (Option<ActivityProfiler>, String) {
     {
         return (None, format!("Disabled: Nsight profiler injected ({var})"));
     }
-    let ver = match cupti::version() {
+    let ver = match nv_cupti::version() {
         Ok(v) => v,
         Err(err) => return (None, format!("Unavailable: {err}")),
     };

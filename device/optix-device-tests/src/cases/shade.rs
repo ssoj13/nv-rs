@@ -6,7 +6,7 @@
 use super::common::{Ctx, Gpu, R, close, opts};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, device, kernel};
-use optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Indices, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh};
+use nv_optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Indices, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{payload, state, trace};
 

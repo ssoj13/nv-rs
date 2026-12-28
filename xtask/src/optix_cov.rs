@@ -465,7 +465,7 @@ pub fn run(root: &Path) -> Result<String, String> {
 
     // 2. Host function table.
     let fields = table_fields(&read(&inc.join("optix_function_table.h"))?)?;
-    let host_src = read_tree(&root.join("crates").join("optix").join("src"));
+    let host_src = read_tree(&root.join("crates").join("nv-optix").join("src"));
     let used = host_refs(&host_src, &fields);
     for (name, _) in HOST_ALLOW {
         if !fields.iter().any(|f| f == name) {
@@ -483,7 +483,7 @@ pub fn run(root: &Path) -> Result<String, String> {
         if used.contains(f.as_str()) {
             host_used += 1;
         } else {
-            problems.push(format!("host: OptixFunctionTable.{f} is not used by crates/optix (no `entry!` or member access)"));
+            problems.push(format!("host: OptixFunctionTable.{f} is not used by crates/nv-optix (no `entry!` or member access)"));
         }
     }
 

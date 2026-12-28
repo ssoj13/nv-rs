@@ -419,7 +419,7 @@ Ray tracing context and module management via OptiX.
 
 #### `optix.OptixContext`
 
-OptiX device context bound to a CUDA context (`optix::DeviceContext`).
+OptiX device context bound to a CUDA context (`nv_optix::DeviceContext`).
 
 - `__init__(self, ctx: core.Context, log_level: int = 0, validation: bool = False) -> None`
 - `@property abi_version(self) -> int`
@@ -459,7 +459,7 @@ GPU image and signal processing primitives via NVIDIA Performance Primitives (NP
 
 #### `npp.NppStreamContext`
 
-Stream-bound NPP execution context (`npp::NppContext`).
+Stream-bound NPP execution context (`nv_npp::NppContext`).
 
 - `__init__(self, stream: core.Stream) -> None`
 - `@property device_id(self) -> int`
@@ -500,7 +500,7 @@ CUDA Profiling Tools Interface (CUPTI) activity and callback tracing.
 
 #### `cupti.CuptiActivity`
 
-CUPTI Activity API profiler (`cupti::ActivityProfiler`).
+CUPTI Activity API profiler (`nv_cupti::ActivityProfiler`).
 
 - `__init__(self, context: core.Context | None = None, device: int = 0) -> None`
 - `enable(self, kind: str) -> None`
@@ -511,7 +511,7 @@ CUPTI Activity API profiler (`cupti::ActivityProfiler`).
 
 #### `cupti.CuptiSubscriber`
 
-CUPTI callback subscriber (`cupti::Subscriber`).
+CUPTI callback subscriber (`nv_cupti::Subscriber`).
 
 - `__init__(self, context: core.Context | None = None, device: int = 0, callback: Any = None) -> None`
 - `enable_domain(self, domain: str, enable: bool) -> None`
@@ -533,7 +533,7 @@ Extended CUDA driver features: device LUID/UUID, sparse arrays, green contexts, 
 
 #### `cuda_ext.ManagedBuffer`
 
-Unified/managed memory buffer (`cuda_core_ext::ManagedBuffer<u8>`).
+Unified/managed memory buffer (`nv_cuda_ext::ManagedBuffer<u8>`).
 
 - `@staticmethod zeroed(nbytes: int, context: core.Context | None = None, device: int = 0) -> cuda_ext.ManagedBuffer`
 - `@property ptr(self) -> int`
@@ -543,7 +543,7 @@ Unified/managed memory buffer (`cuda_core_ext::ManagedBuffer<u8>`).
 
 #### `cuda_ext.HostRegistration`
 
-Page-locked host buffer registered with CUDA (`cuda_core_ext::HostRegistration`).
+Page-locked host buffer registered with CUDA (`nv_cuda_ext::HostRegistration`).
 
 - `__init__(self, data: bytes, map_to_device: bool = True, context: core.Context | None = None, device: int = 0) -> None`
 - `@property device_ptr(self) -> int | None`
@@ -553,7 +553,7 @@ Page-locked host buffer registered with CUDA (`cuda_core_ext::HostRegistration`)
 
 #### `cuda_ext.GreenContext`
 
-Green context SM partition (`cuda_core_ext::GreenContext`).
+Green context SM partition (`nv_cuda_ext::GreenContext`).
 
 - `@property sm_count(self) -> int`
 - `@property device_id(self) -> int`
@@ -561,7 +561,7 @@ Green context SM partition (`cuda_core_ext::GreenContext`).
 
 #### `cuda_ext.ExternalMemoryDesc`
 
-Validated descriptor for an external memory handle (`cuda_core_ext::MemoryHandle`).
+Validated descriptor for an external memory handle (`nv_cuda_ext::MemoryHandle`).
 
 - `__init__(self, handle_kind: str, size: int, dedicated: bool = False) -> None`
 - `@property handle_kind(self) -> str`

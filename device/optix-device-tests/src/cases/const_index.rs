@@ -12,7 +12,7 @@
 use super::common::{Ctx, Gpu, R, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
+use nv_optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
 use optix_device::state;
 
 /// Threads per launch.

@@ -14,7 +14,7 @@ use super::common::{Ctx, Gpu, R, ensure, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_core::DeviceBuffer;
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
+use nv_optix::{HitGroup, LinkOptions, ProgramGroup, SbtRecord, ShaderBindingTable};
 use optix_device::state;
 
 /// Words per global (and threads per launch).

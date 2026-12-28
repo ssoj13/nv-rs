@@ -1,6 +1,6 @@
 //! Texture format compatibility table and 256-byte row-pitch alignment helpers.
 //!
-//! Why: `wgpu` 30 textures and CUDA arrays (`cuda_core_ext::ArrayDesc` / `ArrayFormat`)
+//! Why: `wgpu` 30 textures and CUDA arrays (`nv_cuda_ext::ArrayDesc` / `ArrayFormat`)
 //! only share memory cleanly for specific uncompressed, 1/2/4-channel formats,
 //! and buffer-to-texture staging copies in `wgpu` require `256`-byte row-pitch
 //! alignment (`wgpu::COPY_BYTES_PER_ROW_ALIGNMENT`). Keeping both in a single
@@ -9,7 +9,7 @@
 //! Used by `buffer`, `texture`, and user upload/readback paths.
 
 use ash::vk;
-use cuda_core_ext::{ArrayDesc, ArrayFormat};
+use nv_cuda_ext::{ArrayDesc, ArrayFormat};
 
 use crate::error::{Error, Result};
 

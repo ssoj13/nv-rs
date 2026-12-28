@@ -4,8 +4,8 @@
 //! Python `DeviceBuffer`s (owned or DLPack imports).
 //! **How.** Every call validates each buffer with `buf_util::check_buf`, builds a typed
 //! `cuda_core::DeviceBuffer<T>` view over the buffer's storage ([`typed_view`], no copy) and calls
-//! the safe wrapper crate (`cublas::Handle::sgemm`, `cufft::Plan::exec_*`,
-//! `curand::Generator::generate_*`), so the wrappers' validation (dimensions, transform type,
+//! the safe wrapper crate (`nv_cublas::Handle::sgemm`, `nv_cufft::Plan::exec_*`,
+//! `nv_curand::Generator::generate_*`), so the wrappers' validation (dimensions, transform type,
 //! workspace lock across exec, context bind, pointer mode, even-count rule) is the only codepath.
 //! The wrapper call runs inside `buf_util::enqueue_leased`, which keeps the Python buffers alive
 //! until the queued work completes.
@@ -13,10 +13,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use cublas::{Handle as CublasInnerHandle, Operation};
+use nv_cublas::{Handle as CublasInnerHandle, Operation};
 use cuda_core::{Context, DeviceBuffer as CudaDeviceBuffer};
-use cufft::{Complex32, Direction, FftType, Plan as CufftPlan, Scratch as CufftScratch};
-use curand::{Generator as CurandInnerGenerator, RngType};
+use nv_cufft::{Complex32, Direction, FftType, Plan as CufftPlan, Scratch as CufftScratch};
+use nv_curand::{Generator as CurandInnerGenerator, RngType};
 use nv_loader::diag::{self, Level};
 use pyo3::prelude::*;
 
@@ -31,10 +31,10 @@ use crate::errors::{ErrorKind, record_and_err};
 // nv_rs.cublas
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_cublas_err, "cublas", cublas::Error, {
-    cublas::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    cublas::Error::Invalid(_) | cublas::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    cublas::Error::Cublas { .. } | cublas::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_cublas_err, "cublas", nv_cublas::Error, {
+    nv_cublas::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_cublas::Error::Invalid(_) | nv_cublas::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_cublas::Error::Cublas { .. } | nv_cublas::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 struct CublasState {
@@ -59,7 +59,7 @@ impl PyCublasHandle {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> cublas::Result<CublasState> {
+            .detach(move || -> nv_cublas::Result<CublasState> {
                 let handle = CublasInnerHandle::new(s.inner.context())?;
                 handle.set_stream(&s.inner)?;
                 Ok(CublasState { handle, stream: s })
@@ -160,7 +160,7 @@ impl PyCublasHandle {
         let ldb = if trans_b { n.max(1) } else { k.max(1) };
         let ldc = m.max(1);
 
-        // Same element extents `cublas::Handle::sgemm` requires: `ld * cols` of each operand.
+        // Same element extents `nv_cublas::Handle::sgemm` requires: `ld * cols` of each operand.
         let extent = |ld: i32, cols: i32, what: &str| {
             (ld as usize).checked_mul(cols as usize).ok_or_else(|| {
                 record_and_err(
@@ -274,10 +274,10 @@ impl PyCublasHandle {
 // nv_rs.cufft
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_cufft_err, "cufft", cufft::Error, {
-    cufft::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    cufft::Error::Invalid(_) | cufft::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    cufft::Error::Cufft { .. } | cufft::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_cufft_err, "cufft", nv_cufft::Error, {
+    nv_cufft::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_cufft::Error::Invalid(_) | nv_cufft::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_cufft::Error::Cufft { .. } | nv_cufft::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 py_parse_enum!(parse_fft_kind, "cufft", "parse_fft_kind", FftType, "1D FFT kind (expected 'c2c', 'r2c', or 'c2r')", {
@@ -367,7 +367,7 @@ impl PyCufftPlan1d {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> cufft::Result<CufftState> {
+            .detach(move || -> nv_cufft::Result<CufftState> {
                 let mut scratch = CufftScratch::new(&s.inner);
                 let plan = CufftPlan::plan_1d(
                     s.inner.context(),
@@ -566,10 +566,10 @@ impl PyCufftPlan1d {
 // nv_rs.curand
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_curand_err, "curand", curand::Error, {
-    curand::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    curand::Error::Invalid(_) => ErrorKind::InvalidArgument,
-    curand::Error::Curand { .. } | curand::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_curand_err, "curand", nv_curand::Error, {
+    nv_curand::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_curand::Error::Invalid(_) => ErrorKind::InvalidArgument,
+    nv_curand::Error::Curand { .. } | nv_curand::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 struct CurandState {
@@ -594,7 +594,7 @@ impl PyCurandGenerator {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> curand::Result<CurandState> {
+            .detach(move || -> nv_curand::Result<CurandState> {
                 let generator =
                     CurandInnerGenerator::new_device(s.inner.context(), RngType::Philox4_32_10)?;
                 generator.set_stream(&s.inner)?;

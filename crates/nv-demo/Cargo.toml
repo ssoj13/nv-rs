@@ -7,18 +7,24 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-demo"
+readme.workspace = true
+keywords = ["nvidia", "optix", "raytracing", "dlss", "cuda"]
+categories = ["graphics", "rendering"]
+exclude = ["AGENTS.md"]
 
 [features]
 default = ["ngx"]
-ngx = ["dep:ngx", "nv-kit/ngx"]
+ngx = ["dep:nv-ngx", "nv-kit/ngx"]
 
 [dependencies]
-nv-kit = { path = "../nv-kit", features = ["wgpu"] }
-nv-wgpu = { path = "../nv-wgpu" }
-optix = { path = "../optix" }
-nvrtc = { path = "../nvrtc" }
-nvml = { path = "../nvml" }
-ngx = { path = "../ngx", optional = true }
+nv-kit = { version = "0.1.0", path = "../nv-kit", features = ["wgpu"] }
+nv-wgpu = { version = "0.1.0", path = "../nv-wgpu" }
+nv-optix = { version = "0.1.0", path = "../nv-optix" }
+nv-rtc = { version = "0.1.0", path = "../nv-rtc" }
+nv-ml = { version = "0.1.0", path = "../nv-ml" }
+nv-ngx = { version = "0.1.0", path = "../nv-ngx", optional = true }
 cuda-core = { workspace = true }
 cuda-bindings = { workspace = true }
 
@@ -35,7 +41,11 @@ png = "0.18"
 
 [build-dependencies]
 cc = "1"
-nv-loader = { path = "../nv-loader" }
+nv-loader = { version = "0.1.0", path = "../nv-loader" }
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

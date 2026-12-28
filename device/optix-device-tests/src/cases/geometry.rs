@@ -14,7 +14,7 @@
 use super::common::{Ctx, Gpu, R, close, opts};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{Accel, BuildOptions, BuiltinIs, CurveType, Curves, GeometryFlags, HitGroup, Indices, Instance, Keys, LinkOptions, Module, Primitive, ProgramGroup, Radii, SbtRecord, Scratch, ShaderBindingTable, Spheres, TriangleMesh, sys};
+use nv_optix::{Accel, BuildOptions, BuiltinIs, CurveType, Curves, GeometryFlags, HitGroup, Indices, Instance, Keys, LinkOptions, Module, Primitive, ProgramGroup, Radii, SbtRecord, Scratch, ShaderBindingTable, Spheres, TriangleMesh, sys};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{geometry, state, trace};
 
@@ -316,7 +316,7 @@ pub fn run(g: &Gpu) -> R {
     let sph = ProgramGroup::hit_group(&g.ctx, HitGroup::builtin(Some((&module, "__closesthit__geo_sphere")), &sphere_is)).ctx("sphere hit group")?;
     let crv = ProgramGroup::hit_group(&g.ctx, HitGroup::builtin(Some((&module, "__closesthit__geo_curve")), &curve_is)).ctx("curve hit group")?;
     let pipeline = g.pipeline(&o, LinkOptions::default(), &[raygen.clone(), miss.clone(), tri.clone(), sph.clone(), crv.clone()])?;
-    let hits = [SbtRecord::new(&tri, 0u32), SbtRecord::new(&sph, 0u32), SbtRecord::new(&crv, 0u32)].into_iter().collect::<optix::Result<Vec<_>>>().ctx("hit records")?;
+    let hits = [SbtRecord::new(&tri, 0u32), SbtRecord::new(&sph, 0u32), SbtRecord::new(&crv, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("hit records")?;
     let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("raygen record")?, &[SbtRecord::new(&miss, 0u32).ctx("miss record")?], &hits).ctx("SBT")?;
 
     let bo = BuildOptions { random_vertex_access: true, ..Default::default() };

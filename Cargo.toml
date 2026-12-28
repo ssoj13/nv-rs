@@ -11,12 +11,14 @@ edition = "2024"
 authors = ["Alex Khalyavin <joss13@gmail.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/ssoj13/nv-rs"
-publish = false
+homepage = "https://github.com/ssoj13/nv-rs"
+readme = "README.md"
+publish = true
 
 [workspace.dependencies]
-nv-loader = { path = "crates/nv-loader" }
-nv-bindgen = { path = "crates/nv-bindgen" }
-cuda-core-ext = { path = "crates/cuda-core-ext" }
+nv-loader = { version = "0.1.0", path = "crates/nv-loader" }
+nv-bindgen = { version = "0.1.0", path = "crates/nv-bindgen" }
+nv-cuda-ext = { version = "0.1.0", path = "crates/nv-cuda-ext" }
 vcv-rs = { version = "0.1.2", default-features = false, features = ["cuda", "optix", "nvsdk"] }
 bindgen = "0.72"
 syn = { version = "2", features = ["full"] }
@@ -24,8 +26,8 @@ quote = "1"
 proc-macro2 = "1"
 prettyplease = "0.2"
 libloading = "0.8"
-cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
-cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+cuda-bindings = "0.5"
+cuda-core = "0.5"
 gpu-info-rs = { version = "0.1.5", default-features = false, features = ["wgpu"] }
 wgpu = "30"
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
@@ -46,3 +48,10 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+[patch.crates-io]
+# Upstream cuda-bindings 0.5.1 on crates.io lacks the Windows MSVC positive_enums fix that landed
+# on NVIDIA/cuda-rust main (causes 15 E0308 i32/u32 errors in cuda-core 0.5.1 on Windows MSVC).
+# Drop this patch once cuda-bindings 0.5.2+ is published on crates.io.
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }

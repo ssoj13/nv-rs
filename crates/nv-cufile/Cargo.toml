@@ -1,0 +1,35 @@
+[package]
+name = "nv-cufile"
+description = "Safe Rust wrappers for NVIDIA GPUDirect Storage (cuFile) with explicit GDS/POSIX fallback policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-cufile"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "gpu", "storage", "compression"]
+categories = ["api-bindings", "hardware-support"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_cufile.rs"
+
+[dependencies]
+cuda-bindings.workspace = true
+cuda-core.workspace = true
+nv-cuda-ext.workspace = true
+nv-loader.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nv-cufile-sys = { version = "0.1.0", path = "../nv-cufile-sys" }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

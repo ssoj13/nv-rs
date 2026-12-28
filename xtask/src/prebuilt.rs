@@ -224,7 +224,18 @@ fn stage_dir_internal(
 /// The `nv-bindgen` library name of a sys crate: every `crates/<lib>-sys` names its `LibSpec`
 /// `<lib>` (`nvcuvid-sys` -> `nvcuvid`), which prefixes every generated file.
 fn crate_lib_name(crate_name: &str) -> &str {
-    crate_name.strip_suffix("-sys").unwrap_or(crate_name)
+    let base = crate_name.strip_suffix("-sys").unwrap_or(crate_name);
+    match base {
+        "nv-api" => "nvapi",
+        "nv-comp" => "nvcomp",
+        "nv-cuvid" => "nvcuvid",
+        "nv-enc" => "nvenc",
+        "nv-jpeg" => "nvjpeg",
+        "nv-ml" => "nvml",
+        "nv-ofa" => "nvofa",
+        "nv-rtc" => "nvrtc",
+        other => other.strip_prefix("nv-").unwrap_or(other),
+    }
 }
 
 /// One complete generated binding set.

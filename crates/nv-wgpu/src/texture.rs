@@ -1,11 +1,11 @@
-//! Zero-copy shared GPU textures (`wgpu::Texture` <-> `cuda_core_ext::MipmappedArray`).
+//! Zero-copy shared GPU textures (`wgpu::Texture` <-> `nv_cuda_ext::MipmappedArray`).
 //!
 //! Why: Shares 2D/3D/layered/cubemap GPU images directly between `wgpu` rendering or
 //! compute passes and CUDA arrays/surfaces/textures without copying pixels through RAM:
 //! - On Vulkan: allocates an exportable dedicated `VkImage` + `VkDeviceMemory`, optionally
 //!   transitions it from `UNDEFINED` to the layout matching `initial_state`, wraps it via
 //!   `wgpu::hal::vulkan::Device::texture_from_raw(..., TextureMemory::External)` +
-//!   `create_texture_from_hal`, and maps a `cuda_core_ext::MipmappedArray` over the imported memory.
+//!   `create_texture_from_hal`, and maps a `nv_cuda_ext::MipmappedArray` over the imported memory.
 //! - On DX12 (Windows): allocates a committed shared `ID3D12Resource` texture
 //!   (`D3D12_HEAP_FLAG_SHARED` + `D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`), wraps
 //!   via `wgpu::hal::dx12::Device::texture_from_raw`, and imports via `D3d12Resource`.
@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use cuda_core::Context;
-use cuda_core_ext::array::LevelRef;
-use cuda_core_ext::{
+use nv_cuda_ext::array::LevelRef;
+use nv_cuda_ext::{
     ArrayDesc, ExternalMemory, MipmappedArray, SurfaceObject, TextureDesc, TextureObject,
 };
 #[cfg(windows)]
@@ -206,7 +206,7 @@ enum TextureNativeBacking {
 }
 
 /// Zero-copy GPU texture accessible simultaneously as [`wgpu::Texture`] and
-/// [`cuda_core_ext::MipmappedArray`].
+/// [`nv_cuda_ext::MipmappedArray`].
 ///
 /// `Drop` first waits for the last raw barrier submitted for this texture (it references the
 /// native image outside `wgpu`'s tracking), then fields drop in declaration order:
@@ -592,7 +592,7 @@ impl SharedTexture {
         &self.wgpu_tex
     }
 
-    /// Returns the imported [`cuda_core_ext::MipmappedArray`] handle.
+    /// Returns the imported [`nv_cuda_ext::MipmappedArray`] handle.
     #[inline]
     pub fn cuda_mipmapped_array(&self) -> &Arc<MipmappedArray> {
         &self.cuda_array
@@ -634,7 +634,7 @@ impl SharedTexture {
         &self.array_desc
     }
 
-    /// Returns the underlying `cuda_core_ext::ExternalMemory` handle.
+    /// Returns the underlying `nv_cuda_ext::ExternalMemory` handle.
     #[inline]
     pub fn external_memory(&self) -> &Arc<ExternalMemory> {
         &self.ext_mem

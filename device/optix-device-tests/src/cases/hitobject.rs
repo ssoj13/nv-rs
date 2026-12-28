@@ -21,7 +21,7 @@
 use super::common::{Ctx, Gpu, R, close, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Indices, Instance, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh, sys};
+use nv_optix::{Accel, BuildOptions, GeometryFlags, HitGroup, Indices, Instance, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh, sys};
 use optix_device::hitobject as ho;
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{payload, state, trace};
@@ -240,8 +240,8 @@ pub fn run(g: &Gpu) -> R {
     let ha = ProgramGroup::hit_group(&g.ctx, HitGroup { closest_hit: Some((&module, "__closesthit__ho_a")), ..Default::default() }).ctx("hit group A")?;
     let hb = ProgramGroup::hit_group(&g.ctx, HitGroup { closest_hit: Some((&module, "__closesthit__ho_b")), ..Default::default() }).ctx("hit group B")?;
     let pipeline = g.pipeline(&o, LinkOptions::default(), &[raygen.clone(), miss0.clone(), miss1.clone(), ha.clone(), hb.clone()])?;
-    let misses = [SbtRecord::new(&miss0, 0u32), SbtRecord::new(&miss1, 0u32)].into_iter().collect::<optix::Result<Vec<_>>>().ctx("miss records")?;
-    let hits = [SbtRecord::new(&ha, 0u32), SbtRecord::new(&hb, 0u32)].into_iter().collect::<optix::Result<Vec<_>>>().ctx("hit records")?;
+    let misses = [SbtRecord::new(&miss0, 0u32), SbtRecord::new(&miss1, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("miss records")?;
+    let hits = [SbtRecord::new(&ha, 0u32), SbtRecord::new(&hb, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("hit records")?;
     let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("raygen record")?, &misses, &hits).ctx("SBT")?;
 
     let mut scratch = Scratch::new(&g.stream);

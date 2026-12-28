@@ -10,7 +10,7 @@ use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread::Thread;
 
 use cuda_core::Context as CudaContext;
-use cuda_core_ext::TextureDesc;
+use nv_cuda_ext::TextureDesc;
 use nv_wgpu::{
     Error, InteropBackend, InteropContext, SharedBufferDescriptor, SharedTextureDescriptor,
     aligned_row_pitch, aligned_staging_bytes,
@@ -823,7 +823,7 @@ fn dx12_wait_on_host_timeout_is_typed() {
 #[test]
 #[ignore = "GPU"]
 fn dx12_heap_import_accepts_dedicated_flag() {
-    use cuda_core_ext::{ExternalMemory, MemoryHandle};
+    use nv_cuda_ext::{ExternalMemory, MemoryHandle};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Graphics::Direct3D12;

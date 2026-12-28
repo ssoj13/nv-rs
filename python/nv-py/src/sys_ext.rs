@@ -17,12 +17,12 @@ use std::thread::Thread;
 use std::time::Instant;
 
 use cuda_core::{Context, DriverError};
-use cuda_core_ext::{
+use nv_cuda_ext::{
     GreenContext, HostRegistration, ManagedBuffer, MemoryHandle, device_luid as ext_device_luid,
     device_uuid as ext_device_uuid, sparse_arrays_supported as ext_sparse_arrays_supported,
     split_sms as ext_split_sms,
 };
-use cupti::{
+use nv_cupti::{
     ActivityKind, ActivityProfiler, ActivityRecord, CallbackDomain, Subscriber,
     subscriber::callback_name as cupti_callback_name, version as cupti_version,
 };
@@ -78,11 +78,11 @@ fn resolve_cuda_ctx(
 // 1. nv_rs.cupti
 // ============================================================================
 
-py_err_mapper!(map_cupti_err, "cupti", cupti::Error, {
-    cupti::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    cupti::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
-    cupti::Error::Status { .. } | cupti::Error::Driver(_) => ErrorKind::Cuda,
-    cupti::Error::CallbackPanicked(_) => ErrorKind::Runtime,
+py_err_mapper!(map_cupti_err, "cupti", nv_cupti::Error, {
+    nv_cupti::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_cupti::Error::InvalidInput(_) => ErrorKind::InvalidArgument,
+    nv_cupti::Error::Status { .. } | nv_cupti::Error::Driver(_) => ErrorKind::Cuda,
+    nv_cupti::Error::CallbackPanicked(_) => ErrorKind::Runtime,
 });
 
 /// Most `(domain, cbid)` events a `CuptiSubscriber` buffers between `drain_events` calls; older
@@ -204,7 +204,7 @@ fn callback_name(py: Python<'_>, domain: &str, cbid: u32) -> PyResult<String> {
         .map_err(|e| map_cupti_err("callback_name", e))
 }
 
-/// CUPTI Activity API profiler (`cupti::ActivityProfiler`).
+/// CUPTI Activity API profiler (`nv_cupti::ActivityProfiler`).
 ///
 /// CUPTI activity collection is process-wide: an enabled kind records every context, all
 /// profilers share one record queue (so one profiler's `drain_records` also takes the records
@@ -262,7 +262,7 @@ impl PyCuptiActivity {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let profiler = guard
                 .as_mut()
-                .ok_or(cupti::Error::InvalidInput("CuptiActivity is closed"))?;
+                .ok_or(nv_cupti::Error::InvalidInput("CuptiActivity is closed"))?;
             profiler.enable(parsed)
         })
         .map_err(|e| map_cupti_err("enable", e))
@@ -275,7 +275,7 @@ impl PyCuptiActivity {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let profiler = guard
                 .as_mut()
-                .ok_or(cupti::Error::InvalidInput("CuptiActivity is closed"))?;
+                .ok_or(nv_cupti::Error::InvalidInput("CuptiActivity is closed"))?;
             profiler.disable(parsed)
         })
         .map_err(|e| map_cupti_err("disable", e))
@@ -289,7 +289,7 @@ impl PyCuptiActivity {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let profiler = guard
                 .as_ref()
-                .ok_or(cupti::Error::InvalidInput("CuptiActivity is closed"))?;
+                .ok_or(nv_cupti::Error::InvalidInput("CuptiActivity is closed"))?;
             profiler.flush(forced)
         })
         .map_err(|e| map_cupti_err("flush", e))?;
@@ -312,7 +312,7 @@ impl PyCuptiActivity {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let profiler = guard
                     .as_ref()
-                    .ok_or(cupti::Error::InvalidInput("CuptiActivity is closed"))?;
+                    .ok_or(nv_cupti::Error::InvalidInput("CuptiActivity is closed"))?;
                 profiler.drain_records()
             })
             .map_err(|e| map_cupti_err("drain_records", e))?;
@@ -342,7 +342,7 @@ impl PyCuptiActivity {
     }
 }
 
-/// CUPTI callback subscriber (`cupti::Subscriber`).
+/// CUPTI callback subscriber (`nv_cupti::Subscriber`).
 #[pyclass(name = "CuptiSubscriber", module = "nv_rs.cupti")]
 pub struct PyCuptiSubscriber {
     inner: Mutex<Option<Subscriber>>,
@@ -413,7 +413,7 @@ impl PyCuptiSubscriber {
 
         let events_cb = events.clone();
         let err_cb = callback_err.clone();
-        let cb: Box<cupti::CallbackFn> = Box::new(move |dom, cbid| {
+        let cb: Box<nv_cupti::CallbackFn> = Box::new(move |dom, cbid| {
             let dom_str = callback_domain_str(dom);
             {
                 let mut q = events_cb.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,7 +463,7 @@ impl PyCuptiSubscriber {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let sub = guard
                 .as_ref()
-                .ok_or(cupti::Error::InvalidInput("CuptiSubscriber is closed"))?;
+                .ok_or(nv_cupti::Error::InvalidInput("CuptiSubscriber is closed"))?;
             sub.enable_domain(dom, enable)
         })
         .map_err(|e| map_cupti_err("enable_domain", e))
@@ -482,7 +482,7 @@ impl PyCuptiSubscriber {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let sub = guard
                 .as_ref()
-                .ok_or(cupti::Error::InvalidInput("CuptiSubscriber is closed"))?;
+                .ok_or(nv_cupti::Error::InvalidInput("CuptiSubscriber is closed"))?;
             sub.enable_callback(dom, cbid, enable)
         })
         .map_err(|e| map_cupti_err("enable_callback", e))
@@ -604,7 +604,7 @@ fn sparse_arrays_supported(py: Python<'_>, device: usize) -> PyResult<bool> {
     .map_err(|e| record_and_err("cuda_ext", "sparse_arrays_supported", e, ErrorKind::Cuda))
 }
 
-/// Unified/managed memory buffer (`cuda_core_ext::ManagedBuffer<u8>`).
+/// Unified/managed memory buffer (`nv_cuda_ext::ManagedBuffer<u8>`).
 ///
 /// Host access synchronizes the buffer's CUDA context first: without concurrent managed access
 /// (every Windows device) touching managed memory from the host while any kernel of the context
@@ -776,7 +776,7 @@ impl Drop for HostRegInner {
     }
 }
 
-/// Page-locked host buffer registered with CUDA (`cuda_core_ext::HostRegistration`).
+/// Page-locked host buffer registered with CUDA (`nv_cuda_ext::HostRegistration`).
 #[pyclass(name = "HostRegistration", module = "nv_rs.cuda_ext")]
 pub struct PyHostRegistration {
     inner: Mutex<Option<HostRegInner>>,
@@ -913,7 +913,7 @@ impl PyHostRegistration {
     }
 }
 
-/// Green context SM partition (`cuda_core_ext::GreenContext`).
+/// Green context SM partition (`nv_cuda_ext::GreenContext`).
 #[pyclass(name = "GreenContext", module = "nv_rs.cuda_ext")]
 pub struct PyGreenContext {
     inner: GreenContext,
@@ -984,7 +984,7 @@ fn split_sms(
         .collect())
 }
 
-/// Validated descriptor for an external memory handle (`cuda_core_ext::MemoryHandle`).
+/// Validated descriptor for an external memory handle (`nv_cuda_ext::MemoryHandle`).
 #[pyclass(name = "ExternalMemoryDesc", module = "nv_rs.cuda_ext")]
 #[derive(Clone)]
 pub struct PyExternalMemoryDesc {

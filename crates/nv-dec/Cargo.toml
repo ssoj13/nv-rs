@@ -1,0 +1,34 @@
+[package]
+name = "nv-dec"
+description = "Safe NVDEC hardware video decoder and parser wrapper over nvcuvid-sys and cuda-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-dec"
+readme.workspace = true
+keywords = ["nvidia", "cuda", "video", "codec", "hardware"]
+categories = ["multimedia::video", "api-bindings"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_dec.rs"
+
+[dependencies]
+nv-cuvid-sys = { version = "0.1.0", path = "../nv-cuvid-sys" }
+cuda-core.workspace = true
+nv-cuda-ext.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+nv-enc = { version = "0.1.0", path = "../nv-enc" }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

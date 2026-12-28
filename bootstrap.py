@@ -110,9 +110,9 @@ DEPS ALL / SYS OPTIONS:
 EXAMPLES:
     python bootstrap.py                          Print this help screen
     python bootstrap.py b                        Build workspace (release)
-    python bootstrap.py b -d -p nvenc -p nvdec   Build specific crates in debug mode
-    python bootstrap.py t -p optix -- --lib      Run optix unit tests
-    python bootstrap.py t --gpu -p nvrtc         Run GPU #[ignore] tests for nvrtc
+    python bootstrap.py b -d -p nv-enc -p nv-dec Build specific crates in debug mode
+    python bootstrap.py t -p nv-optix -- --lib   Run nv-optix unit tests
+    python bootstrap.py t --gpu -p nv-rtc        Run GPU #[ignore] tests for nv-rtc
     python bootstrap.py c                        Run fmt --check + clippy -D warnings + py-stubs check
     python bootstrap.py x coverage check         Run cargo xtask coverage check
     python bootstrap.py d s                      Inspect detected SDKs & NV_SDK_DIRS
@@ -1157,7 +1157,7 @@ def cmd_py(sub: str, release: bool) -> int:
 def _cargo_env() -> dict[str, str]:
     """Populate NV_SDK_DIRS and detected SDK root variables for child Cargo invocations."""
     env: dict[str, str] = {}
-    # Large generated sys crates (notably npp-sys) can overflow rustc's default LLVM DWARF stack on Linux.
+    # Large generated sys crates (notably nv-npp-sys) can overflow rustc's default LLVM DWARF stack on Linux.
     if not os.environ.get("RUST_MIN_STACK"):
         env["RUST_MIN_STACK"] = "67108864"
     if DEFAULT_SDK_DIR.is_dir():

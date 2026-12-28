@@ -13,8 +13,8 @@ path = "src/optix_device_tests.rs"
 
 [dependencies]
 optix-device = { path = "../optix-device" }
-optix = { path = "../../crates/optix" }
-cuda-core-ext = { path = "../../crates/cuda-core-ext" }
+nv-optix = { path = "../../crates/nv-optix" }
+nv-cuda-ext = { path = "../../crates/nv-cuda-ext" }
 cuda-tex-device = { path = "../cuda-tex-device" }
 cuda-device.workspace = true
 cuda-core.workspace = true

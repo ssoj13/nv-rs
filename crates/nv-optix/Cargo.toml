@@ -1,0 +1,31 @@
+[package]
+name = "nv-optix"
+description = "Safe OptiX host API: device context, acceleration structures, modules, pipelines, typed shader binding tables, launch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-optix"
+readme.workspace = true
+keywords = ["nvidia", "optix", "raytracing", "rtx", "gpu"]
+categories = ["graphics", "api-bindings"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_optix.rs"
+
+[dependencies]
+nv-optix-sys = { version = "0.1.0", path = "../nv-optix-sys" }
+cuda-core.workspace = true
+nv-cuda-ext.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

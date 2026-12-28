@@ -25,17 +25,17 @@ use std::time::Instant;
 
 use cuda_core::{Context, DeviceBuffer as CudaDeviceBuffer, IntoResult, Stream};
 use nv_loader::diag::{self, Level};
-use nvdec::{
+use nv_dec::{
     ChromaFormat as DecChromaFormat, Codec as DecCodec, DecoderConfig, DisplayInfo, ParserConfig,
     ParserHandler, SurfaceFormat, VideoDecoder, VideoFormat, VideoParser,
 };
-use cuda_core_ext::media::yuv420_frame_bytes;
-use nvenc::{
+use nv_cuda_ext::media::yuv420_frame_bytes;
+use nv_enc::{
     BufferFormat as EncBufferFormat, Codec as EncCodec, EncodeFlags, EncodeInput, EncodeOutcome,
     EncodeSession, MappedResource, OutputBitstream, Preset, RegisteredResource, SessionConfig,
     Tuning,
 };
-use nvofa::{
+use nv_ofa::{
     BufferDesc, BufferFormat as OfBufferFormat, BufferUsage, CudaBufferType, ExecuteParams,
     FlowVector, GridSize, InitConfig, OfBuffer, OpticalFlowSession, PerfLevel,
 };
@@ -50,24 +50,24 @@ use crate::errors::{ErrorKind, record_and_err};
 // Error mapping & parsing helpers
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_nvenc_err, "nvenc", nvenc::Error, {
-    nvenc::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvenc::Error::Invalid(_) => ErrorKind::InvalidArgument,
-    nvenc::Error::Driver(_) | nvenc::Error::Status { .. } => ErrorKind::Cuda,
+py_err_mapper!(map_nvenc_err, "nvenc", nv_enc::Error, {
+    nv_enc::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_enc::Error::Invalid(_) => ErrorKind::InvalidArgument,
+    nv_enc::Error::Driver(_) | nv_enc::Error::Status { .. } => ErrorKind::Cuda,
 });
 
-py_err_mapper!(map_nvdec_err, "nvdec", nvdec::Error, {
-    nvdec::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvdec::Error::Invalid(_) => ErrorKind::InvalidArgument,
-    nvdec::Error::Driver(_) | nvdec::Error::Status { .. } => ErrorKind::Cuda,
+py_err_mapper!(map_nvdec_err, "nvdec", nv_dec::Error, {
+    nv_dec::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_dec::Error::Invalid(_) => ErrorKind::InvalidArgument,
+    nv_dec::Error::Driver(_) | nv_dec::Error::Status { .. } => ErrorKind::Cuda,
     // A panic inside a parser callback is a bug in this binding, not a CUDA failure.
-    nvdec::Error::CallbackPanic(_) => ErrorKind::Runtime,
+    nv_dec::Error::CallbackPanic(_) => ErrorKind::Runtime,
 });
 
-py_err_mapper!(map_nvofa_err, "nvofa", nvofa::Error, {
-    nvofa::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    nvofa::Error::Invalid(_) | nvofa::Error::Unsupported { .. } => ErrorKind::InvalidArgument,
-    nvofa::Error::Driver(_) | nvofa::Error::Status { .. } => ErrorKind::Cuda,
+py_err_mapper!(map_nvofa_err, "nvofa", nv_ofa::Error, {
+    nv_ofa::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_ofa::Error::Invalid(_) | nv_ofa::Error::Unsupported { .. } => ErrorKind::InvalidArgument,
+    nv_ofa::Error::Driver(_) | nv_ofa::Error::Status { .. } => ErrorKind::Cuda,
 });
 
 py_parse_enum!(
@@ -262,12 +262,12 @@ fn memcpy_2d_d2d(
 /// Whether an NVENC caps query failed because this GPU or driver does not know the codec or the
 /// capability (`NV_ENC_ERR_INVALID_PARAM` / `NV_ENC_ERR_UNSUPPORTED_PARAM`); any other failure
 /// (driver, memory, device) is a real error and propagates.
-fn is_unsupported_caps_status(e: &nvenc::Error) -> bool {
+fn is_unsupported_caps_status(e: &nv_enc::Error) -> bool {
     matches!(
         e,
-        nvenc::Error::Status { code, .. }
-            if code.raw() == nvenc::sys::_NVENCSTATUS_NV_ENC_ERR_INVALID_PARAM
-                || code.raw() == nvenc::sys::_NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_PARAM
+        nv_enc::Error::Status { code, .. }
+            if code.raw() == nv_enc::sys::_NVENCSTATUS_NV_ENC_ERR_INVALID_PARAM
+                || code.raw() == nv_enc::sys::_NVENCSTATUS_NV_ENC_ERR_UNSUPPORTED_PARAM
     )
 }
 
@@ -275,8 +275,8 @@ fn is_unsupported_caps_status(e: &nvenc::Error) -> bool {
 fn optional_cap(
     session: &EncodeSession,
     codec: EncCodec,
-    cap: nvenc::sys::NV_ENC_CAPS,
-) -> nvenc::Result<Option<i32>> {
+    cap: nv_enc::sys::NV_ENC_CAPS,
+) -> nv_enc::Result<Option<i32>> {
     match session.caps(codec, cap) {
         Ok(v) => Ok(Some(v)),
         Err(e) if is_unsupported_caps_status(&e) => Ok(None),
@@ -291,10 +291,10 @@ fn is_codec_supported(py: Python<'_>, stream: &PyStream, codec: &str) -> PyResul
     let (enc_codec, _) = parse_enc_codec(codec)?;
     let ctx = stream.inner.context().clone();
     let supported = py
-        .detach(move || -> nvenc::Result<bool> {
+        .detach(move || -> nv_enc::Result<bool> {
             let session = EncodeSession::open(&ctx)?;
             Ok(
-                optional_cap(&session, enc_codec, nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MAX)?
+                optional_cap(&session, enc_codec, nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MAX)?
                     .is_some_and(|w| w > 0),
             )
         })
@@ -312,26 +312,26 @@ fn codec_caps(py: Python<'_>, stream: &PyStream, codec: &str) -> PyResult<Py<PyD
     let ctx = stream.inner.context().clone();
     let t0 = Instant::now();
     let caps = py
-        .detach(move || -> nvenc::Result<Option<(i32, [Option<i32>; 8])>> {
+        .detach(move || -> nv_enc::Result<Option<(i32, [Option<i32>; 8])>> {
             let session = EncodeSession::open(&ctx)?;
             let w_max = match optional_cap(
                 &session,
                 enc_codec,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MAX,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MAX,
             )? {
                 Some(w) if w > 0 => w,
                 _ => return Ok(None),
             };
             let mut rest = [None; 8];
             for (slot, cap) in rest.iter_mut().zip([
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_HEIGHT_MAX,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MIN,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_HEIGHT_MIN,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_10BIT_ENCODE,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
-                nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_HEIGHT_MAX,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_WIDTH_MIN,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_HEIGHT_MIN,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_10BIT_ENCODE,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOSSLESS_ENCODE,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_YUV444_ENCODE,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_ENCODER_ENGINES,
             ]) {
                 *slot = optional_cap(&session, enc_codec, cap)?;
             }
@@ -408,7 +408,7 @@ fn configure_enc_format(
     session: &EncodeSession,
     codec: (EncCodec, &'static str),
     format: (EncBufferFormat, &'static str),
-    cfg: &mut nvenc::EncodeConfig,
+    cfg: &mut nv_enc::EncodeConfig,
 ) -> PyResult<()> {
     const OP: &str = "NvencEncoder::new";
     let ((codec, codec_name), (format, format_name)) = (codec, format);
@@ -424,30 +424,30 @@ fn configure_enc_format(
             ErrorKind::InvalidArgument,
         )
     };
-    let cap = |c: nvenc::sys::NV_ENC_CAPS| {
+    let cap = |c: nv_enc::sys::NV_ENC_CAPS| {
         session
             .caps(codec, c)
             .map_err(|e| map_nvenc_err(OP, e))
     };
-    if ten_bit && cap(nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)? == 0 {
+    if ten_bit && cap(nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)? == 0 {
         return Err(unsupported("10-bit encode (NV_ENC_CAPS_SUPPORT_10BIT_ENCODE = 0)"));
     }
-    if yuv444 && cap(nvenc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)? == 0 {
+    if yuv444 && cap(nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)? == 0 {
         return Err(unsupported("4:4:4 encode (NV_ENC_CAPS_SUPPORT_YUV444_ENCODE = 0)"));
     }
     let depth = if ten_bit {
-        nvenc::sys::_NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_10
+        nv_enc::sys::_NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_10
     } else {
-        nvenc::sys::_NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_8
+        nv_enc::sys::_NV_ENC_BIT_DEPTH_NV_ENC_BIT_DEPTH_8
     };
     // `chroma_format_idc`: 1 = 4:2:0, 3 = 4:4:4.
     let chroma_idc = if yuv444 { 3 } else { 1 };
     match codec {
         EncCodec::H264 => {
             cfg.set_profile(if yuv444 {
-                nvenc::guid::H264_HIGH_444
+                nv_enc::guid::H264_HIGH_444
             } else {
-                nvenc::guid::H264_HIGH_10
+                nv_enc::guid::H264_HIGH_10
             });
             // SAFETY: `cfg` was returned by `preset_config` for H.264 (function contract), which
             // fills the `h264Config` arm of the union.
@@ -458,9 +458,9 @@ fn configure_enc_format(
         }
         EncCodec::Hevc => {
             cfg.set_profile(if yuv444 {
-                nvenc::guid::HEVC_FREXT
+                nv_enc::guid::HEVC_FREXT
             } else {
-                nvenc::guid::HEVC_MAIN10
+                nv_enc::guid::HEVC_MAIN10
             });
             // SAFETY: `cfg` was returned by `preset_config` for HEVC (function contract), which
             // fills the `hevcConfig` arm of the union.
@@ -505,7 +505,7 @@ impl MappedInput {
         ptr: u64,
         dims: (u32, u32, u32),
         format: EncBufferFormat,
-    ) -> nvenc::Result<Self> {
+    ) -> nv_enc::Result<Self> {
         let (width, height, pitch) = dims;
         // SAFETY: `ptr` addresses at least `pitch * format.locked_rows(height)` bytes of `frame`
         // on the session's context (validated by `check_buf` against the encoder stream's
@@ -526,10 +526,10 @@ impl MappedInput {
         Ok(input)
     }
 
-    fn mapped(&self) -> nvenc::Result<&MappedResource<'static>> {
+    fn mapped(&self) -> nv_enc::Result<&MappedResource<'static>> {
         self.mapped
             .as_ref()
-            .ok_or(nvenc::Error::Invalid("encoder input surface is not mapped"))
+            .ok_or(nv_enc::Error::Invalid("encoder input surface is not mapped"))
     }
 }
 
@@ -569,7 +569,7 @@ unsafe impl Send for EncoderInner {}
 /// or EOS. A frame is unmapped and released only after its bitstream lock returned
 /// (`nvEncodeAPI.h`, `NvEncUnmapInputResource`). On error the frames not yet retrieved stay
 /// pending.
-fn drain_pending(st: &mut EncoderInner) -> nvenc::Result<Vec<Vec<u8>>> {
+fn drain_pending(st: &mut EncoderInner) -> nv_enc::Result<Vec<Vec<u8>>> {
     let mut packets = Vec::with_capacity(st.pending.len());
     while let Some(front) = st.pending.front_mut() {
         // The lock guard is a temporary: the bitstream is unlocked at the end of this statement.
@@ -657,7 +657,7 @@ impl PyNvencEncoder {
         let t0 = Instant::now();
 
         let inner = py.detach(|| -> PyResult<EncoderInner> {
-            let enc_err = |e: nvenc::Error| map_nvenc_err("NvencEncoder::new", e);
+            let enc_err = |e: nv_enc::Error| map_nvenc_err("NvencEncoder::new", e);
             let mut session = EncodeSession::open(s_inner.context()).map_err(enc_err)?;
             let mut enc_cfg = session
                 .preset_config(enc_codec, enc_preset, enc_tuning)
@@ -774,13 +774,13 @@ impl PyNvencEncoder {
         let t0 = Instant::now();
 
         let packets = py.detach(|| -> PyResult<Vec<Vec<u8>>> {
-            let enc_err = |e: nvenc::Error| map_nvenc_err("encode", e);
+            let enc_err = |e: nv_enc::Error| map_nvenc_err("encode", e);
             let mut guard = state
                 .lock()
-                .map_err(|_| enc_err(nvenc::Error::Invalid("encoder mutex poisoned")))?;
+                .map_err(|_| enc_err(nv_enc::Error::Invalid("encoder mutex poisoned")))?;
             let st = guard
                 .as_mut()
-                .ok_or_else(|| enc_err(nvenc::Error::Invalid("encoder is closed")))?;
+                .ok_or_else(|| enc_err(nv_enc::Error::Invalid("encoder is closed")))?;
             let input = MappedInput::new(&st.session, frame.clone(), dev_ptr, dims, format)
                 .map_err(enc_err)?;
             let mut output = match st.spare.pop() {
@@ -826,7 +826,7 @@ impl PyNvencEncoder {
             match outcome {
                 Some(EncodeOutcome::Ready) => drain_pending(st).map_err(enc_err),
                 Some(EncodeOutcome::NeedMoreInput) => Ok(Vec::new()),
-                None => Err(enc_err(nvenc::Error::Invalid(
+                None => Err(enc_err(nv_enc::Error::Invalid(
                     "nvEncEncodePicture reported no outcome",
                 ))),
             }
@@ -856,13 +856,13 @@ impl PyNvencEncoder {
         let state = &self.state;
         let t0 = Instant::now();
         let packets = py
-            .detach(|| -> nvenc::Result<Vec<Vec<u8>>> {
+            .detach(|| -> nv_enc::Result<Vec<Vec<u8>>> {
                 let mut guard = state
                     .lock()
-                    .map_err(|_| nvenc::Error::Invalid("encoder mutex poisoned"))?;
+                    .map_err(|_| nv_enc::Error::Invalid("encoder mutex poisoned"))?;
                 let st = guard
                     .as_mut()
-                    .ok_or(nvenc::Error::Invalid("encoder is closed"))?;
+                    .ok_or(nv_enc::Error::Invalid("encoder is closed"))?;
                 st.session.flush_eos()?;
                 drain_pending(st)
             })
@@ -986,7 +986,7 @@ fn decoder_caps(
     })?;
     let ctx = stream.inner.context().clone();
     let caps = py
-        .detach(move || nvdec::decoder_caps(&ctx, dec_codec, dec_chroma, bit_depth_minus8))
+        .detach(move || nv_dec::decoder_caps(&ctx, dec_codec, dec_chroma, bit_depth_minus8))
         .map_err(|e| map_nvdec_err("decoder_caps", e))?;
 
     let d = PyDict::new(py);
@@ -1069,12 +1069,12 @@ struct FrameCollector {
     height: u32,
     frames: Vec<PyDecodedFrame>,
     /// Exception raised while wrapping a displayed frame; the callback itself can only return an
-    /// `nvdec::Error`, so the full error is kept here and reported by `take_frames`.
+    /// `nv_dec::Error`, so the full error is kept here and reported by `take_frames`.
     wrap_err: Option<PyErr>,
 }
 
 impl ParserHandler for FrameCollector {
-    fn on_sequence(&mut self, fmt: &VideoFormat) -> nvdec::Result<u32> {
+    fn on_sequence(&mut self, fmt: &VideoFormat) -> nv_dec::Result<u32> {
         let out_fmt = self
             .requested_format
             .unwrap_or(if fmt.bit_depth_luma_minus8 > 0 {
@@ -1089,23 +1089,23 @@ impl ParserHandler for FrameCollector {
         Ok(cfg.num_decode_surfaces)
     }
 
-    fn on_decode(&mut self, pic: &nvdec::sys::CUVIDPICPARAMS) -> nvdec::Result<()> {
+    fn on_decode(&mut self, pic: &nv_dec::sys::CUVIDPICPARAMS) -> nv_dec::Result<()> {
         let dec = self
             .decoder
             .as_ref()
-            .ok_or(nvdec::Error::Invalid("decode before sequence header"))?;
+            .ok_or(nv_dec::Error::Invalid("decode before sequence header"))?;
         // SAFETY: `pic` is provided synchronously by `VideoParser::parse_packet`.
         unsafe { dec.decode_picture(pic) }
     }
 
-    fn on_display(&mut self, disp: Option<&DisplayInfo>) -> nvdec::Result<()> {
+    fn on_display(&mut self, disp: Option<&DisplayInfo>) -> nv_dec::Result<()> {
         let Some(disp) = disp else {
             return Ok(());
         };
         let dec = self
             .decoder
             .as_ref()
-            .ok_or(nvdec::Error::Invalid("display before sequence header"))?;
+            .ok_or(nv_dec::Error::Invalid("display before sequence header"))?;
         let mapped = dec.map_frame(disp, Some(self.stream.as_ref()))?;
         let w = mapped.width();
         let h = mapped.height();
@@ -1123,7 +1123,7 @@ impl ParserHandler for FrameCollector {
             SurfaceFormat::P016 => w_us.checked_mul(2).and_then(|rb| yuv420_frame_bytes(rb, h)),
             SurfaceFormat::Yuv444 | SurfaceFormat::Yuv444_16Bit => row_bytes.checked_mul(rows),
         }
-        .ok_or(nvdec::Error::Invalid("decoded frame byte size overflow"))?;
+        .ok_or(nv_dec::Error::Invalid("decoded frame byte size overflow"))?;
         // SAFETY: Uninitialized GPU buffer is fully written by the copy below, which completes
         // (host wait) before the buffer is wrapped in a `PyDeviceBuffer`.
         let dst =
@@ -1150,7 +1150,7 @@ impl ParserHandler for FrameCollector {
             Ok(buf) => buf,
             Err(e) => {
                 self.wrap_err = Some(e);
-                return Err(nvdec::Error::Invalid(
+                return Err(nv_dec::Error::Invalid(
                     "decoded frame could not be wrapped as a DeviceBuffer",
                 ));
             }
@@ -1192,7 +1192,7 @@ impl std::ops::DerefMut for DecoderParser {
 /// parser's own error for it is only a placeholder).
 fn take_frames(
     parser: &mut DecoderParser,
-    parsed: nvdec::Result<()>,
+    parsed: nv_dec::Result<()>,
     op: &str,
 ) -> PyResult<Vec<PyDecodedFrame>> {
     let handler = parser.handler_mut();
@@ -1274,13 +1274,13 @@ impl PyNvdecDecoder {
 
         // `data` borrows an immutable `bytes` object that this call keeps alive.
         let frames = py.detach(|| -> PyResult<Vec<PyDecodedFrame>> {
-            let dec_err = |e: nvdec::Error| map_nvdec_err("decode", e);
+            let dec_err = |e: nv_dec::Error| map_nvdec_err("decode", e);
             let mut guard = parser_mx
                 .lock()
-                .map_err(|_| dec_err(nvdec::Error::Invalid("decoder mutex poisoned")))?;
+                .map_err(|_| dec_err(nv_dec::Error::Invalid("decoder mutex poisoned")))?;
             let parser = guard
                 .as_mut()
-                .ok_or_else(|| dec_err(nvdec::Error::Invalid("decoder is closed")))?;
+                .ok_or_else(|| dec_err(nv_dec::Error::Invalid("decoder is closed")))?;
             let parsed = parser.parse_packet(data, timestamp);
             take_frames(parser, parsed, "decode")
         })?;
@@ -1303,13 +1303,13 @@ impl PyNvdecDecoder {
         let t0 = Instant::now();
 
         let frames = py.detach(|| -> PyResult<Vec<PyDecodedFrame>> {
-            let dec_err = |e: nvdec::Error| map_nvdec_err("flush", e);
+            let dec_err = |e: nv_dec::Error| map_nvdec_err("flush", e);
             let mut guard = parser_mx
                 .lock()
-                .map_err(|_| dec_err(nvdec::Error::Invalid("decoder mutex poisoned")))?;
+                .map_err(|_| dec_err(nv_dec::Error::Invalid("decoder mutex poisoned")))?;
             let parser = guard
                 .as_mut()
-                .ok_or_else(|| dec_err(nvdec::Error::Invalid("decoder is closed")))?;
+                .ok_or_else(|| dec_err(nv_dec::Error::Invalid("decoder is closed")))?;
             let parsed = parser.flush_eos();
             take_frames(parser, parsed, "flush")
         })?;
@@ -1435,8 +1435,8 @@ fn copy_input_to_of_buffer(
     height: u32,
     format: OfBufferFormat,
     dst: &OfBuffer,
-) -> nvofa::Result<()> {
-    let dst_ptr = dst.cu_deviceptr().ok_or(nvofa::Error::Invalid(
+) -> nv_ofa::Result<()> {
+    let dst_ptr = dst.cu_deviceptr().ok_or(nv_ofa::Error::Invalid(
         "NVOFA input buffer is not CuDevicePtr",
     ))?;
     let strides = dst.stride_info()?;
@@ -1444,7 +1444,7 @@ fn copy_input_to_of_buffer(
     let elem_bytes = format.plane0_elem_bytes();
     let width_bytes = (width as usize)
         .checked_mul(elem_bytes)
-        .ok_or(nvofa::Error::Invalid("NVOFA input width_bytes overflow"))?;
+        .ok_or(nv_ofa::Error::Invalid("NVOFA input width_bytes overflow"))?;
     match format {
         OfBufferFormat::Grayscale8 | OfBufferFormat::Abgr8 => {
             memcpy_2d_d2d(
@@ -1477,34 +1477,34 @@ fn copy_input_to_of_buffer(
             if y_rows < height || u64::from(y_rows) >= u64::from(y_pitch) * u64::from(height) {
                 // A byte count would be `>= pitch * height`; refusing it keeps a misread stride
                 // from turning into an out-of-bounds write.
-                return Err(nvofa::Error::Invalid(
+                return Err(nv_ofa::Error::Invalid(
                     "NVOFA reported an NV12 plane-0 vertical stride that is not a row count of at least the frame height",
                 ));
             }
             let uv_src_offset = u64::from(width)
                 .checked_mul(u64::from(height))
-                .ok_or(nvofa::Error::Invalid("NV12 UV source offset overflow"))?;
+                .ok_or(nv_ofa::Error::Invalid("NV12 UV source offset overflow"))?;
             let uv_dst_offset = u64::from(y_pitch)
                 .checked_mul(u64::from(y_rows))
-                .ok_or(nvofa::Error::Invalid("NV12 UV destination offset overflow"))?;
+                .ok_or(nv_ofa::Error::Invalid("NV12 UV destination offset overflow"))?;
             let uv_dst_pitch = strides.planes[1].0.max(y_pitch) as usize;
             memcpy_2d_d2d(
                 cuda,
                 stream,
                 src_ptr
                     .checked_add(uv_src_offset)
-                    .ok_or(nvofa::Error::Invalid("NV12 UV source pointer overflow"))?,
+                    .ok_or(nv_ofa::Error::Invalid("NV12 UV source pointer overflow"))?,
                 width_bytes,
                 dst_ptr
                     .checked_add(uv_dst_offset)
-                    .ok_or(nvofa::Error::Invalid("NV12 UV destination pointer overflow"))?,
+                    .ok_or(nv_ofa::Error::Invalid("NV12 UV destination pointer overflow"))?,
                 uv_dst_pitch,
                 width_bytes,
                 (height as usize) / 2,
             )?;
         }
         _ => {
-            return Err(nvofa::Error::Invalid(
+            return Err(nv_ofa::Error::Invalid(
                 "NVOFA input format must be grayscale8, nv12 or abgr8",
             ));
         }
@@ -1560,7 +1560,7 @@ impl PyNvofa {
         let t0 = Instant::now();
 
         let inner = py
-            .detach(move || -> nvofa::Result<NvofaInner> {
+            .detach(move || -> nv_ofa::Result<NvofaInner> {
                 let mut session = OpticalFlowSession::open(&cuda)?;
                 let mut cfg = InitConfig::new(width, height, grid, of_format);
                 cfg.perf_level = perf;
@@ -1681,13 +1681,13 @@ impl PyNvofa {
         let t0 = Instant::now();
 
         let flow = py.detach(|| -> PyResult<PyDeviceBuffer> {
-            let of_err = |e: nvofa::Error| map_nvofa_err("execute", e);
+            let of_err = |e: nv_ofa::Error| map_nvofa_err("execute", e);
             let mut guard = state
                 .lock()
-                .map_err(|_| of_err(nvofa::Error::Invalid("nvofa mutex poisoned")))?;
+                .map_err(|_| of_err(nv_ofa::Error::Invalid("nvofa mutex poisoned")))?;
             let st = guard
                 .as_mut()
-                .ok_or_else(|| of_err(nvofa::Error::Invalid("nvofa session is closed")))?;
+                .ok_or_else(|| of_err(nv_ofa::Error::Invalid("nvofa session is closed")))?;
             let NvofaInner {
                 buf_in,
                 buf_ref,
@@ -1739,22 +1739,22 @@ impl PyNvofa {
             )?;
 
             let out_ptr = buf_out.cu_deviceptr().ok_or_else(|| {
-                of_err(nvofa::Error::Invalid(
+                of_err(nv_ofa::Error::Invalid(
                     "NVOFA output buffer is not CuDevicePtr",
                 ))
             })?;
             let out_stride = buf_out.stride_info().map_err(of_err)?.planes[0].0 as usize;
             let row_bytes = (grid_w as usize)
                 .checked_mul(size_of::<FlowVector>())
-                .ok_or_else(|| of_err(nvofa::Error::Invalid("flow row byte size overflow")))?;
+                .ok_or_else(|| of_err(nv_ofa::Error::Invalid("flow row byte size overflow")))?;
             let total_bytes = row_bytes.checked_mul(grid_h as usize).ok_or_else(|| {
-                of_err(nvofa::Error::Invalid("flow buffer byte size overflow"))
+                of_err(nv_ofa::Error::Invalid("flow buffer byte size overflow"))
             })?;
             // SAFETY: every byte is written by the copy queued below on `stream`, the producer
             // stream recorded on the result, before any reader: Python exports wait for that
             // stream and native calls see the leased write.
             let dst = unsafe { CudaDeviceBuffer::<u8>::uninitialized_async(stream, total_bytes) }
-                .map_err(|e| of_err(nvofa::Error::from(e)))?;
+                .map_err(|e| of_err(nv_ofa::Error::from(e)))?;
             let flow = PyDeviceBuffer::from_owned_cuda(
                 dst,
                 "i16",
@@ -1778,7 +1778,7 @@ impl PyNvofa {
                         row_bytes,
                         grid_h as usize,
                     )
-                    .map_err(|e| of_err(nvofa::Error::from(e)))
+                    .map_err(|e| of_err(nv_ofa::Error::from(e)))
                 },
             )?;
             Ok(flow)

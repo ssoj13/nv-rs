@@ -10,7 +10,7 @@
 use super::common::{Ctx, Gpu, R, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, kernel};
-use optix::{Accel, BuildOptions, GeometryFlags, HitGroup, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh, sys};
+use nv_optix::{Accel, BuildOptions, GeometryFlags, HitGroup, LinkOptions, ProgramGroup, SbtRecord, Scratch, ShaderBindingTable, TriangleMesh, sys};
 use optix_device::trace::{Ray, TraceOptions};
 use optix_device::{exception, state, trace};
 

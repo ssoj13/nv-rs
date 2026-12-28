@@ -20,10 +20,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ngx::{DlssPerfQuality, Feature, NgxVulkan, ProjectId};
-use npp::{NppContext, NppStatus, Rect, Size};
+use nv_ngx::{DlssPerfQuality, Feature, NgxVulkan, ProjectId};
+use nv_npp::{NppContext, NppStatus, Rect, Size};
 use nv_loader::diag::{self, Level};
-use optix::{DebugLevel, DeviceContext, Module, ModuleOptions, OptLevel, PipelineOptions};
+use nv_optix::{DebugLevel, DeviceContext, Module, ModuleOptions, OptLevel, PipelineOptions};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -38,28 +38,28 @@ use crate::errors::{ErrorKind, record_and_err};
 /// Error class of an `OptixResult`: the codes OptiX returns for invalid or failing device code
 /// (module compile, payload / attribute / function use, pipeline link) are compile errors,
 /// everything else is a runtime failure.
-fn optix_code_kind(code: optix::sys::OptixResult) -> ErrorKind {
+fn optix_code_kind(code: nv_optix::sys::OptixResult) -> ErrorKind {
     match code {
-        optix::sys::OptixResult_OPTIX_ERROR_INVALID_INPUT
-        | optix::sys::OptixResult_OPTIX_ERROR_INVALID_PAYLOAD_ACCESS
-        | optix::sys::OptixResult_OPTIX_ERROR_INVALID_ATTRIBUTE_ACCESS
-        | optix::sys::OptixResult_OPTIX_ERROR_INVALID_FUNCTION_USE
-        | optix::sys::OptixResult_OPTIX_ERROR_INVALID_FUNCTION_ARGUMENTS
-        | optix::sys::OptixResult_OPTIX_ERROR_PIPELINE_OUT_OF_CONSTANT_MEMORY
-        | optix::sys::OptixResult_OPTIX_ERROR_PIPELINE_LINK_ERROR
-        | optix::sys::OptixResult_OPTIX_ERROR_INTERNAL_COMPILER_ERROR
-        | optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_MISMATCH
-        | optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_RESOLUTION_FAILED
-        | optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_ID_INVALID => ErrorKind::Compile,
+        nv_optix::sys::OptixResult_OPTIX_ERROR_INVALID_INPUT
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_INVALID_PAYLOAD_ACCESS
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_INVALID_ATTRIBUTE_ACCESS
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_INVALID_FUNCTION_USE
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_INVALID_FUNCTION_ARGUMENTS
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_PIPELINE_OUT_OF_CONSTANT_MEMORY
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_PIPELINE_LINK_ERROR
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_INTERNAL_COMPILER_ERROR
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_MISMATCH
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_RESOLUTION_FAILED
+        | nv_optix::sys::OptixResult_OPTIX_ERROR_PAYLOAD_TYPE_ID_INVALID => ErrorKind::Compile,
         _ => ErrorKind::Cuda,
     }
 }
 
-py_err_mapper!(map_optix_err, "optix", optix::Error, {
-    optix::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    optix::Error::Invalid(_) | optix::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    optix::Error::Optix { code, .. } => optix_code_kind(*code),
-    optix::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_optix_err, "optix", nv_optix::Error, {
+    nv_optix::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_optix::Error::Invalid(_) | nv_optix::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_optix::Error::Optix { code, .. } => optix_code_kind(*code),
+    nv_optix::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 py_parse_enum!(parse_opt_level, "optix", "parse_opt_level", OptLevel, "OptiX opt_level (expected default, l0, l1, l2, or l3)", {
@@ -73,7 +73,7 @@ py_parse_enum!(parse_opt_level, "optix", "parse_opt_level", OptLevel, "OptiX opt
 /// Returns the OptiX ABI version compiled into `optix-sys`.
 #[pyfunction]
 fn abi_version() -> u32 {
-    optix::sys::OPTIX_ABI_VERSION
+    nv_optix::sys::OPTIX_ABI_VERSION
 }
 
 /// Result of compiling an OptiX device module (`optixModuleCreate`): its compiler log.
@@ -99,7 +99,7 @@ impl PyOptixModule {
     }
 }
 
-/// OptiX device context bound to a CUDA context (`optix::DeviceContext`).
+/// OptiX device context bound to a CUDA context (`nv_optix::DeviceContext`).
 #[pyclass(name = "OptixContext", module = "nv_rs.optix")]
 pub struct PyOptixContext {
     inner: Arc<DeviceContext>,
@@ -123,7 +123,7 @@ impl PyOptixContext {
             "context_new",
             format!(
                 "abi={} validation={validation}",
-                optix::sys::OPTIX_ABI_VERSION
+                nv_optix::sys::OPTIX_ABI_VERSION
             ),
             t0.elapsed().as_nanos() as u64,
             true,
@@ -134,7 +134,7 @@ impl PyOptixContext {
     /// OptiX ABI version used by this context.
     #[getter]
     fn abi_version(&self) -> u32 {
-        optix::sys::OPTIX_ABI_VERSION
+        nv_optix::sys::OPTIX_ABI_VERSION
     }
 
     /// RT core version (`0` = none, `10` = 1.0, ...).
@@ -156,7 +156,7 @@ impl PyOptixContext {
         let t0 = Instant::now();
         let ctx = self.inner.clone();
         let props = py
-            .detach(move || -> optix::Result<_> {
+            .detach(move || -> nv_optix::Result<_> {
                 Ok((
                     ctx.rtcore_version()?,
                     ctx.max_trace_depth()?,
@@ -176,7 +176,7 @@ impl PyOptixContext {
             .map_err(|e| map_optix_err("device_properties", e))?;
 
         let d = PyDict::new(py);
-        d.set_item("abi_version", optix::sys::OPTIX_ABI_VERSION)?;
+        d.set_item("abi_version", nv_optix::sys::OPTIX_ABI_VERSION)?;
         d.set_item("rtcore_version", props.0)?;
         d.set_item("max_trace_depth", props.1)?;
         d.set_item("max_graph_depth", props.2)?;
@@ -245,7 +245,7 @@ impl PyOptixContext {
     }
 
     fn __repr__(&self) -> String {
-        format!("OptixContext(abi={})", optix::sys::OPTIX_ABI_VERSION)
+        format!("OptixContext(abi={})", nv_optix::sys::OPTIX_ABI_VERSION)
     }
 }
 
@@ -253,39 +253,39 @@ impl PyOptixContext {
 // nv_rs.npp
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_npp_err, "npp", npp::Error, {
-    npp::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    npp::Error::InvalidInput(_) | npp::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    npp::Error::Status { .. } | npp::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_npp_err, "npp", nv_npp::Error, {
+    nv_npp::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_npp::Error::InvalidInput(_) | nv_npp::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_npp::Error::Status { .. } | nv_npp::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 /// Maps a raw `NppStatus` like `npp`'s own check: errors (`< 0`) and the warnings that mean no
 /// operation was performed (destination left unwritten) fail; other warnings succeed.
-fn check_npp_status(call: &'static str, code: npp::sys::NppStatus) -> npp::Result<()> {
+fn check_npp_status(call: &'static str, code: nv_npp::sys::NppStatus) -> nv_npp::Result<()> {
     let status = NppStatus(code);
     if status.is_error() || status.is_no_operation() {
-        Err(npp::Error::Status { call, code: status })
+        Err(nv_npp::Error::Status { call, code: status })
     } else {
         Ok(())
     }
 }
 
 fn npp_unavailable(op: &str, e: impl std::fmt::Display) -> PyErr {
-    map_npp_err(op, npp::Error::Unavailable(e.to_string()))
+    map_npp_err(op, nv_npp::Error::Unavailable(e.to_string()))
 }
 
-py_parse_enum!(parse_interp, "npp", "parse_interp", npp::sys::NppiInterpolationMode, "NPP interpolation (expected nearest, linear, cubic, super, or lanczos)", {
-    "nn" | "nearest" => npp::sys::NppiInterpolationMode_NPPI_INTER_NN,
-    "linear" | "bilinear" => npp::sys::NppiInterpolationMode_NPPI_INTER_LINEAR,
-    "cubic" | "bicubic" => npp::sys::NppiInterpolationMode_NPPI_INTER_CUBIC,
-    "super" => npp::sys::NppiInterpolationMode_NPPI_INTER_SUPER,
-    "lanczos" => npp::sys::NppiInterpolationMode_NPPI_INTER_LANCZOS,
+py_parse_enum!(parse_interp, "npp", "parse_interp", nv_npp::sys::NppiInterpolationMode, "NPP interpolation (expected nearest, linear, cubic, super, or lanczos)", {
+    "nn" | "nearest" => nv_npp::sys::NppiInterpolationMode_NPPI_INTER_NN,
+    "linear" | "bilinear" => nv_npp::sys::NppiInterpolationMode_NPPI_INTER_LINEAR,
+    "cubic" | "bicubic" => nv_npp::sys::NppiInterpolationMode_NPPI_INTER_CUBIC,
+    "super" => nv_npp::sys::NppiInterpolationMode_NPPI_INTER_SUPER,
+    "lanczos" => nv_npp::sys::NppiInterpolationMode_NPPI_INTER_LANCZOS,
 });
 
 /// The `int eInterpolation` argument of the resize entry points. bindgen types the mode enum as
 /// `i32` on MSVC and `u32` elsewhere; every mode is a small positive flag, so the 4-byte
-/// reinterpretation is exact on both (same conversion as `npp::Interpolation`).
-fn interp_arg(mode: npp::sys::NppiInterpolationMode) -> i32 {
+/// reinterpretation is exact on both (same conversion as `nv_npp::Interpolation`).
+fn interp_arg(mode: nv_npp::sys::NppiInterpolationMode) -> i32 {
     i32::from_ne_bytes(mode.to_ne_bytes())
 }
 
@@ -314,7 +314,7 @@ fn packed_view<T>(
     size: Size,
     channels: u32,
     ctx: &NppContext,
-) -> PyResult<(u64, usize, i32, npp::sys::NppiSize)> {
+) -> PyResult<(u64, usize, i32, nv_npp::sys::NppiSize)> {
     let step = packed_step::<T>(size.width, channels)?;
     let min_elems = (size.width as usize)
         .checked_mul(size.height as usize)
@@ -336,7 +336,7 @@ fn packed_view<T>(
         min_elems,
         ctx.stream().context(),
     )?;
-    let step_i32 = npp::image::validate_image_layout::<T>(buf.numel(), size, channels, step)
+    let step_i32 = nv_npp::image::validate_image_layout::<T>(buf.numel(), size, channels, step)
         .map_err(|e| map_npp_err(op, e))?;
     let roi = size.to_sys().map_err(|e| map_npp_err(op, e))?;
     Ok((ptr, nbytes, step_i32, roi))
@@ -366,7 +366,7 @@ fn npp_enqueue<const N: usize>(
     call: &'static str,
     ctx: &NppContext,
     buffers: [(&PyDeviceBuffer, Access); N],
-    launch: impl FnOnce() -> npp::sys::NppStatus,
+    launch: impl FnOnce() -> nv_npp::sys::NppStatus,
 ) -> PyResult<()> {
     enqueue_leased("npp", op, ctx.stream(), buffers, || {
         check_npp_status(call, launch()).map_err(|e| map_npp_err(op, e))
@@ -378,7 +378,7 @@ fn npp_enqueue<const N: usize>(
 fn version(py: Python<'_>) -> PyResult<(i32, i32, i32)> {
     let t0 = Instant::now();
     let v = py
-        .detach(npp::lib_version)
+        .detach(nv_npp::lib_version)
         .map_err(|e| map_npp_err("version", e))?;
     diag::record_event(
         Level::Info,
@@ -391,7 +391,7 @@ fn version(py: Python<'_>) -> PyResult<(i32, i32, i32)> {
     Ok((v.major, v.minor, v.build))
 }
 
-/// Stream-bound NPP execution context (`npp::NppContext`).
+/// Stream-bound NPP execution context (`nv_npp::NppContext`).
 #[pyclass(name = "NppStreamContext", module = "nv_rs.npp")]
 #[derive(Clone)]
 pub struct PyNppStreamContext {
@@ -457,7 +457,7 @@ fn rgb_to_gray_8u(
     )?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppicc::load().map_err(|e| npp_unavailable("rgb_to_gray_8u", e))?;
+        nv_npp::sys::nppicc::load().map_err(|e| npp_unavailable("rgb_to_gray_8u", e))?;
         npp_enqueue(
             "rgb_to_gray_8u",
             "nppiRGBToGray_8u_C3C1R_Ctx",
@@ -467,7 +467,7 @@ fn rgb_to_gray_8u(
                 // SAFETY: `src_ptr` and `dst_ptr` are validated, disjoint packed device image
                 // buffers for `roi`, leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiRGBToGray_8u_C3C1R_Ctx(
+                    nv_npp::sys::nppiRGBToGray_8u_C3C1R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         dst_ptr as *mut u8,
@@ -515,7 +515,7 @@ fn rgb_to_ycbcr_8u(
     )?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppicc::load().map_err(|e| npp_unavailable("rgb_to_ycbcr_8u", e))?;
+        nv_npp::sys::nppicc::load().map_err(|e| npp_unavailable("rgb_to_ycbcr_8u", e))?;
         npp_enqueue(
             "rgb_to_ycbcr_8u",
             "nppiRGBToYCbCr_8u_C3R_Ctx",
@@ -525,7 +525,7 @@ fn rgb_to_ycbcr_8u(
                 // SAFETY: `src_ptr` and `dst_ptr` are validated, disjoint 3-channel packed device
                 // image buffers for `roi`, leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiRGBToYCbCr_8u_C3R_Ctx(
+                    nv_npp::sys::nppiRGBToYCbCr_8u_C3R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         dst_ptr as *mut u8,
@@ -573,7 +573,7 @@ fn ycbcr_to_rgb_8u(
     )?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppicc::load().map_err(|e| npp_unavailable("ycbcr_to_rgb_8u", e))?;
+        nv_npp::sys::nppicc::load().map_err(|e| npp_unavailable("ycbcr_to_rgb_8u", e))?;
         npp_enqueue(
             "ycbcr_to_rgb_8u",
             "nppiYCbCrToRGB_8u_C3R_Ctx",
@@ -583,7 +583,7 @@ fn ycbcr_to_rgb_8u(
                 // SAFETY: `src_ptr` and `dst_ptr` are validated, disjoint 3-channel packed device
                 // image buffers for `roi`, leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiYCbCrToRGB_8u_C3R_Ctx(
+                    nv_npp::sys::nppiYCbCrToRGB_8u_C3R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         dst_ptr as *mut u8,
@@ -643,13 +643,13 @@ fn resize_8u_impl(
     let buffers = [(src, Access::Read), (dst, Access::Write)];
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppig::load().map_err(|e| npp_unavailable(op, e))?;
+        nv_npp::sys::nppig::load().map_err(|e| npp_unavailable(op, e))?;
         match channels {
             1 => npp_enqueue(op, "nppiResize_8u_C1R_Ctx", npp_ctx, buffers, || {
                 // SAFETY: validated, disjoint 1-channel packed `u8` device buffers and full ROIs,
                 // leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiResize_8u_C1R_Ctx(
+                    nv_npp::sys::nppiResize_8u_C1R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         s_sz,
@@ -667,7 +667,7 @@ fn resize_8u_impl(
                 // SAFETY: validated, disjoint 3-channel packed `u8` device buffers and full ROIs,
                 // leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiResize_8u_C3R_Ctx(
+                    nv_npp::sys::nppiResize_8u_C3R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         s_sz,
@@ -685,7 +685,7 @@ fn resize_8u_impl(
                 // SAFETY: validated, disjoint 4-channel packed `u8` device buffers and full ROIs,
                 // leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiResize_8u_C4R_Ctx(
+                    nv_npp::sys::nppiResize_8u_C4R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         s_sz,
@@ -825,7 +825,7 @@ fn resize_32f_c3(
         .map_err(|e| map_npp_err("resize_32f_c3", e))?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppig::load().map_err(|e| npp_unavailable("resize_32f_c3", e))?;
+        nv_npp::sys::nppig::load().map_err(|e| npp_unavailable("resize_32f_c3", e))?;
         npp_enqueue(
             "resize_32f_c3",
             "nppiResize_32f_C3R_Ctx",
@@ -835,7 +835,7 @@ fn resize_32f_c3(
                 // SAFETY: validated, disjoint 3-channel packed `f32` device buffers and full ROIs,
                 // leased until the launch completes.
                 unsafe {
-                    npp::sys::nppiResize_32f_C3R_Ctx(
+                    nv_npp::sys::nppiResize_32f_C3R_Ctx(
                         src_ptr as *const f32,
                         src_step,
                         s_sz,
@@ -916,13 +916,13 @@ fn filter_gauss_8u(
     }
     .to_sys()
     .map_err(|e| map_npp_err("filter_gauss_8u", e))?;
-    let mask = npp::sys::NppiMaskSize_NPP_MASK_SIZE_3_X_3;
+    let mask = nv_npp::sys::NppiMaskSize_NPP_MASK_SIZE_3_X_3;
     let s_addr = src_ptr + byte_off;
     let d_addr = dst_ptr + dst_off;
     let buffers = [(src, Access::Read), (dst, Access::Write)];
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppif::load().map_err(|e| npp_unavailable("filter_gauss_8u", e))?;
+        nv_npp::sys::nppif::load().map_err(|e| npp_unavailable("filter_gauss_8u", e))?;
         if channels == 1 {
             npp_enqueue(
                 "filter_gauss_8u",
@@ -934,7 +934,7 @@ fn filter_gauss_8u(
                     // `interior_roi` in both validated, disjoint buffers, leased until the
                     // launch completes.
                     unsafe {
-                        npp::sys::nppiFilterGauss_8u_C1R_Ctx(
+                        nv_npp::sys::nppiFilterGauss_8u_C1R_Ctx(
                             s_addr as *const u8,
                             src_step,
                             d_addr as *mut u8,
@@ -957,7 +957,7 @@ fn filter_gauss_8u(
                     // `interior_roi` in both validated, disjoint buffers, leased until the
                     // launch completes.
                     unsafe {
-                        npp::sys::nppiFilterGauss_8u_C3R_Ctx(
+                        nv_npp::sys::nppiFilterGauss_8u_C3R_Ctx(
                             s_addr as *const u8,
                             src_step,
                             d_addr as *mut u8,
@@ -1011,7 +1011,7 @@ fn threshold_val_8u_c1(
     )?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppitc::load().map_err(|e| npp_unavailable("threshold_val_8u_c1", e))?;
+        nv_npp::sys::nppitc::load().map_err(|e| npp_unavailable("threshold_val_8u_c1", e))?;
         npp_enqueue(
             "threshold_val_8u_c1",
             "nppiThreshold_Val_8u_C1R_Ctx",
@@ -1021,7 +1021,7 @@ fn threshold_val_8u_c1(
                 // SAFETY: validated, disjoint 1-channel `u8` device buffers for `roi`, leased
                 // until the launch completes.
                 unsafe {
-                    npp::sys::nppiThreshold_Val_8u_C1R_Ctx(
+                    nv_npp::sys::nppiThreshold_Val_8u_C1R_Ctx(
                         src_ptr as *const u8,
                         src_step,
                         dst_ptr as *mut u8,
@@ -1029,7 +1029,7 @@ fn threshold_val_8u_c1(
                         roi,
                         threshold,
                         value,
-                        npp::sys::NppCmpOp_NPP_CMP_GREATER,
+                        nv_npp::sys::NppCmpOp_NPP_CMP_GREATER,
                         npp_ctx.raw(),
                     )
                 }
@@ -1076,7 +1076,7 @@ fn threshold_val_32f_c1(
     )?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::nppitc::load().map_err(|e| npp_unavailable("threshold_val_32f_c1", e))?;
+        nv_npp::sys::nppitc::load().map_err(|e| npp_unavailable("threshold_val_32f_c1", e))?;
         npp_enqueue(
             "threshold_val_32f_c1",
             "nppiThreshold_Val_32f_C1R_Ctx",
@@ -1086,7 +1086,7 @@ fn threshold_val_32f_c1(
                 // SAFETY: validated, disjoint 1-channel `f32` device buffers for `roi`, leased
                 // until the launch completes.
                 unsafe {
-                    npp::sys::nppiThreshold_Val_32f_C1R_Ctx(
+                    nv_npp::sys::nppiThreshold_Val_32f_C1R_Ctx(
                         src_ptr as *const f32,
                         src_step,
                         dst_ptr as *mut f32,
@@ -1094,7 +1094,7 @@ fn threshold_val_32f_c1(
                         roi,
                         threshold,
                         value,
-                        npp::sys::NppCmpOp_NPP_CMP_GREATER,
+                        nv_npp::sys::NppCmpOp_NPP_CMP_GREATER,
                         npp_ctx.raw(),
                     )
                 }
@@ -1135,7 +1135,7 @@ fn set_32f(
     let len = dst.numel();
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::npps::load().map_err(|e| npp_unavailable("set_32f", e))?;
+        nv_npp::sys::npps::load().map_err(|e| npp_unavailable("set_32f", e))?;
         npp_enqueue(
             "set_32f",
             "nppsSet_32f_Ctx",
@@ -1144,7 +1144,7 @@ fn set_32f(
             || {
                 // SAFETY: `dst_ptr` points to `len` validated `f32` device elements, leased until
                 // the launch completes.
-                unsafe { npp::sys::nppsSet_32f_Ctx(value, dst_ptr as *mut f32, len, npp_ctx.raw()) }
+                unsafe { nv_npp::sys::nppsSet_32f_Ctx(value, dst_ptr as *mut f32, len, npp_ctx.raw()) }
             },
         )
     })?;
@@ -1206,7 +1206,7 @@ fn add_32f(
     let (p1, p2, pd, len) = binary_f32_operands("add_32f", npp_ctx, src1, src2, dst)?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::npps::load().map_err(|e| npp_unavailable("add_32f", e))?;
+        nv_npp::sys::npps::load().map_err(|e| npp_unavailable("add_32f", e))?;
         npp_enqueue(
             "add_32f",
             "nppsAdd_32f_Ctx",
@@ -1220,7 +1220,7 @@ fn add_32f(
                 // SAFETY: all three device buffers hold `len` validated `f32` elements, `dst` is
                 // disjoint from both sources, and all are leased until the launch completes.
                 unsafe {
-                    npp::sys::nppsAdd_32f_Ctx(
+                    nv_npp::sys::nppsAdd_32f_Ctx(
                         p1 as *const f32,
                         p2 as *const f32,
                         pd as *mut f32,
@@ -1257,7 +1257,7 @@ fn mul_32f(
     let (p1, p2, pd, len) = binary_f32_operands("mul_32f", npp_ctx, src1, src2, dst)?;
 
     py.detach(|| -> PyResult<()> {
-        npp::sys::npps::load().map_err(|e| npp_unavailable("mul_32f", e))?;
+        nv_npp::sys::npps::load().map_err(|e| npp_unavailable("mul_32f", e))?;
         npp_enqueue(
             "mul_32f",
             "nppsMul_32f_Ctx",
@@ -1271,7 +1271,7 @@ fn mul_32f(
                 // SAFETY: all three device buffers hold `len` validated `f32` elements, `dst` is
                 // disjoint from both sources, and all are leased until the launch completes.
                 unsafe {
-                    npp::sys::nppsMul_32f_Ctx(
+                    nv_npp::sys::nppsMul_32f_Ctx(
                         p1 as *const f32,
                         p2 as *const f32,
                         pd as *mut f32,
@@ -1310,13 +1310,13 @@ fn sum_32f_scratch_bytes(
         ));
     }
     let npp_ctx = ctx.inner.clone();
-    py.detach(move || -> npp::Result<usize> {
-        npp::sys::npps::load().map_err(|e| npp::Error::Unavailable(e.to_string()))?;
+    py.detach(move || -> nv_npp::Result<usize> {
+        nv_npp::sys::npps::load().map_err(|e| nv_npp::Error::Unavailable(e.to_string()))?;
         npp_ctx.stream().context().bind_to_thread()?;
         let mut bytes = 0usize;
         // SAFETY: `bytes` is a valid host out-pointer.
         check_npp_status("nppsSumGetBufferSize_32f_Ctx", unsafe {
-            npp::sys::nppsSumGetBufferSize_32f_Ctx(length, &mut bytes, npp_ctx.raw())
+            nv_npp::sys::nppsSumGetBufferSize_32f_Ctx(length, &mut bytes, npp_ctx.raw())
         })?;
         Ok(bytes)
     })
@@ -1347,8 +1347,8 @@ fn sum_32f(
     let len = src.numel();
 
     py.detach(|| -> PyResult<()> {
-        let npp_err = |e: npp::Error| map_npp_err("sum_32f", e);
-        npp::sys::npps::load().map_err(|e| npp_unavailable("sum_32f", e))?;
+        let npp_err = |e: nv_npp::Error| map_npp_err("sum_32f", e);
+        nv_npp::sys::npps::load().map_err(|e| npp_unavailable("sum_32f", e))?;
         npp_ctx
             .stream()
             .context()
@@ -1357,11 +1357,11 @@ fn sum_32f(
         let mut needed = 0usize;
         // SAFETY: `needed` is a valid host out-pointer.
         check_npp_status("nppsSumGetBufferSize_32f_Ctx", unsafe {
-            npp::sys::nppsSumGetBufferSize_32f_Ctx(len, &mut needed, npp_ctx.raw())
+            nv_npp::sys::nppsSumGetBufferSize_32f_Ctx(len, &mut needed, npp_ctx.raw())
         })
         .map_err(npp_err)?;
         if bw < needed {
-            return Err(npp_err(npp::Error::Budget {
+            return Err(npp_err(nv_npp::Error::Budget {
                 requested: needed,
                 available: bw,
             }));
@@ -1380,7 +1380,7 @@ fn sum_32f(
                 // `scratch` at least `needed` bytes (non-null by `check_buf`), the three spans are
                 // disjoint, and all are leased until the launch completes.
                 unsafe {
-                    npp::sys::nppsSum_32f_Ctx(
+                    nv_npp::sys::nppsSum_32f_Ctx(
                         ps as *const f32,
                         len,
                         po as *mut f32,
@@ -1407,10 +1407,10 @@ fn sum_32f(
 // nv_rs.ngx
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_ngx_err, "ngx", ngx::Error, {
-    ngx::Error::Unsupported(_) => ErrorKind::LibraryNotFound,
-    ngx::Error::InvalidArgument(_) => ErrorKind::InvalidArgument,
-    ngx::Error::Ngx { .. } => ErrorKind::Cuda,
+py_err_mapper!(map_ngx_err, "ngx", nv_ngx::Error, {
+    nv_ngx::Error::Unsupported(_) => ErrorKind::LibraryNotFound,
+    nv_ngx::Error::InvalidArgument(_) => ErrorKind::InvalidArgument,
+    nv_ngx::Error::Ngx { .. } => ErrorKind::Cuda,
 });
 
 py_parse_enum!(parse_ngx_feature, "ngx", "parse_ngx_feature", (&'static str, Feature), "NGX feature", {
@@ -1486,7 +1486,7 @@ impl PyNgxCapabilities {
         )
     }
 
-    /// Lists all `ngx::Feature` identifiers and their raw SDK enum values.
+    /// Lists all `nv_ngx::Feature` identifiers and their raw SDK enum values.
     fn supported_features(&self) -> Vec<(&'static str, i32)> {
         vec![
             ("super_sampling", Feature::SuperSampling.to_raw()),

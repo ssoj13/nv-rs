@@ -17,7 +17,7 @@
 use super::common::{Ctx, Gpu, R, close, opts, same};
 use bytemuck::{Pod, Zeroable};
 use cuda_device::{ConstantMemory, constant, cuda_module, device, kernel};
-use optix::{
+use nv_optix::{
     Accel, BuildOptions, GeometryFlags, HitGroup, LinkOptions, ModuleOptions, PayloadSemantics, PayloadType, ProgramGroup, Programs, SbtRecord, Scratch, ShaderBindingTable, StackSizes,
     TriangleMesh,
 };
@@ -205,8 +205,8 @@ pub fn payload_types(g: &Gpu) -> R {
     let ch0 = ProgramGroup::new(&g.ctx, Programs::HitGroup(HitGroup { closest_hit: Some((&module, "__closesthit__pt0")), ..Default::default() }), Some(pt0)).ctx("hit 0")?;
     let ch1 = ProgramGroup::new(&g.ctx, Programs::HitGroup(HitGroup { closest_hit: Some((&module, "__closesthit__pt1")), ..Default::default() }), Some(pt1)).ctx("hit 1")?;
     let pipeline = g.pipeline(&o, LinkOptions::default(), &[raygen.clone(), ms0.clone(), ms1.clone(), ch0.clone(), ch1.clone()])?;
-    let misses = [SbtRecord::new(&ms0, 0u32), SbtRecord::new(&ms1, 0u32)].into_iter().collect::<optix::Result<Vec<_>>>().ctx("miss records")?;
-    let hits = [SbtRecord::new(&ch0, 0u32), SbtRecord::new(&ch1, 0u32)].into_iter().collect::<optix::Result<Vec<_>>>().ctx("hit records")?;
+    let misses = [SbtRecord::new(&ms0, 0u32), SbtRecord::new(&ms1, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("miss records")?;
+    let hits = [SbtRecord::new(&ch0, 0u32), SbtRecord::new(&ch1, 0u32)].into_iter().collect::<nv_optix::Result<Vec<_>>>().ctx("hit records")?;
     let sbt = ShaderBindingTable::new(&g.stream, &SbtRecord::new(&raygen, 0u32).ctx("rg")?, &misses, &hits).ctx("SBT")?;
     let gas = tri_gas(g)?;
     let out = g.zeros::<u32>(6 * N as usize)?;

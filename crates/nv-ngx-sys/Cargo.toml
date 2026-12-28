@@ -1,0 +1,29 @@
+[package]
+name = "nv-ngx-sys"
+description = "Raw NGX (DLSS) bindings: SDK types and the statically linked NGX API (Vulkan, D3D12, CUDA)"
+links = "ngx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+authors.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/nv-ngx-sys"
+readme.workspace = true
+keywords = ["nvidia", "ngx", "dlss", "upscaling", "ffi"]
+categories = ["graphics", "api-bindings"]
+exclude = ["AGENTS.md"]
+
+[lib]
+path = "src/nv_ngx_sys.rs"
+
+[build-dependencies]
+nv-bindgen.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+rustdoc-args = ["--cfg", "docsrs"]

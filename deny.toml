@@ -40,7 +40,7 @@ unknown-registry = "warn"
 # Anything outside allow-git is an unreviewed dependency source, so it fails the check.
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Exactly the git sources in Cargo.lock for this workspace: only public NVIDIA/cuda-rust.
+# Only NVIDIA/cuda-rust is allowed (via root [patch.crates-io] until cuda-bindings 0.5.2 ships MSVC fix).
 allow-git = [
     "https://github.com/NVIDIA/cuda-rust.git",
 ]

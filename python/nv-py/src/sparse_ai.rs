@@ -2,26 +2,26 @@
 //!
 //! **How.** Each call validates its buffers with `buf_util::check_buf` and runs the native work
 //! inside `buf_util::enqueue_leased`, so the Python buffers stay allocated until it completes.
-//! cuSPARSE SpMV and the cuSOLVER Dn calls go through the safe wrappers (`cusparse::spmv`,
-//! `cusolver::DnHandle::{getrf, getrs, potrf, potrs}`) on typed views (`compute::typed_view`).
-//! cuDNN activation/softmax go through `cudnn::activation_forward` / `softmax_forward` on typed
-//! views; the wrapper compares contexts by value (`cuda_core_ext::same_context`), so DLPack
+//! cuSPARSE SpMV and the cuSOLVER Dn calls go through the safe wrappers (`nv_cusparse::spmv`,
+//! `nv_cusolver::DnHandle::{getrf, getrs, potrf, potrs}`) on typed views (`compute::typed_view`).
+//! cuDNN activation/softmax go through `nv_cudnn::activation_forward` / `softmax_forward` on typed
+//! views; the wrapper compares contexts by value (`nv_cuda_ext::same_context`), so DLPack
 //! imports and buffers of another `Arc<Context>` for the same CUDA context are accepted.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cuda_core::Context;
-use cudnn::{
+use nv_cudnn::{
     ActivationDescriptor, ActivationMode, DataType as CudnnDataType, Handle as CudnnInnerHandle,
     NanPropagation, SoftmaxAlgo, SoftmaxMode, TensorDescriptor, TensorFormat,
 };
-use cusolver::dn::{validate_getrf, validate_getrs, validate_potrf, validate_potrs};
-use cusolver::{
+use nv_cusolver::dn::{validate_getrf, validate_getrs, validate_potrf, validate_potrs};
+use nv_cusolver::{
     DnHandle as CusolverDnInnerHandle, FillMode as CusolverFillMode, Op as CusolverOp,
     Scratch as CusolverScratch,
 };
-use cusparse::{
+use nv_cusparse::{
     DataType as CusparseDataType, DnVecDescr, Handle as CusparseInnerHandle, IndexBase,
     Op as CusparseOp, Scratch as CusparseScratch, SpMatDescr, SpMvAlg,
 };
@@ -39,22 +39,22 @@ use crate::errors::{ErrorKind, record_and_err};
 // nv_rs.cusparse
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_cusparse_err, "cusparse", cusparse::Error, {
-    cusparse::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    cusparse::Error::InvalidInput(_) | cusparse::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    cusparse::Error::Status { .. } | cusparse::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_cusparse_err, "cusparse", nv_cusparse::Error, {
+    nv_cusparse::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_cusparse::Error::InvalidInput(_) | nv_cusparse::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_cusparse::Error::Status { .. } | nv_cusparse::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 fn check_cusparse_status(
     call: &'static str,
-    code: cusparse::sys::cusparseStatus_t,
-) -> cusparse::Result<()> {
-    if code == cusparse::sys::cusparseStatus_t_CUSPARSE_STATUS_SUCCESS {
+    code: nv_cusparse::sys::cusparseStatus_t,
+) -> nv_cusparse::Result<()> {
+    if code == nv_cusparse::sys::cusparseStatus_t_CUSPARSE_STATUS_SUCCESS {
         Ok(())
     } else {
-        Err(cusparse::Error::Status {
+        Err(nv_cusparse::Error::Status {
             call,
-            code: cusparse::Status(code),
+            code: nv_cusparse::Status(code),
         })
     }
 }
@@ -67,17 +67,17 @@ fn check_cusparse_status(
 fn cusparse_version(py: Python<'_>) -> PyResult<i32> {
     let t0 = Instant::now();
     let ver = py
-        .detach(|| -> cusparse::Result<i32> {
-            cusparse::sys::load().map_err(|e| cusparse::Error::Unavailable(e.to_string()))?;
-            let property = |kind: cusparse::sys::libraryPropertyType| {
+        .detach(|| -> nv_cusparse::Result<i32> {
+            nv_cusparse::sys::load().map_err(|e| nv_cusparse::Error::Unavailable(e.to_string()))?;
+            let property = |kind: nv_cusparse::sys::libraryPropertyType| {
                 let mut value = 0;
                 // SAFETY: `value` is a valid out-pointer; the property query needs no handle.
-                let code = unsafe { cusparse::sys::cusparseGetProperty(kind, &mut value) };
+                let code = unsafe { nv_cusparse::sys::cusparseGetProperty(kind, &mut value) };
                 check_cusparse_status("cusparseGetProperty", code).map(|()| value)
             };
-            let major = property(cusparse::sys::libraryPropertyType_t_MAJOR_VERSION)?;
-            let minor = property(cusparse::sys::libraryPropertyType_t_MINOR_VERSION)?;
-            let patch = property(cusparse::sys::libraryPropertyType_t_PATCH_LEVEL)?;
+            let major = property(nv_cusparse::sys::libraryPropertyType_t_MAJOR_VERSION)?;
+            let minor = property(nv_cusparse::sys::libraryPropertyType_t_MINOR_VERSION)?;
+            let patch = property(nv_cusparse::sys::libraryPropertyType_t_PATCH_LEVEL)?;
             Ok(major * 1000 + minor * 100 + patch)
         })
         .map_err(|e| map_cusparse_err("version", e))?;
@@ -116,7 +116,7 @@ impl PyCusparseHandle {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> cusparse::Result<CusparseState> {
+            .detach(move || -> nv_cusparse::Result<CusparseState> {
                 let handle = CusparseInnerHandle::new(s.inner.context())?;
                 handle.set_stream(&s.inner)?;
                 let scratch = CusparseScratch::new(&s.inner);
@@ -300,7 +300,7 @@ impl PyCusparseHandle {
                     (y, Access::Write),
                 ],
                 || {
-                    cusparse::spmv(
+                    nv_cusparse::spmv(
                         handle,
                         stream,
                         op,
@@ -374,12 +374,12 @@ impl PyCusparseHandle {
 // nv_rs.cusolver
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_cusolver_err, "cusolver", cusolver::Error, {
-    cusolver::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
-    cusolver::Error::InvalidInput(_) | cusolver::Error::Budget { .. } => ErrorKind::InvalidArgument,
-    cusolver::Error::Status { .. }
-    | cusolver::Error::Cusparse { .. }
-    | cusolver::Error::Driver(_) => ErrorKind::Cuda,
+py_err_mapper!(map_cusolver_err, "cusolver", nv_cusolver::Error, {
+    nv_cusolver::Error::Unavailable(_) => ErrorKind::LibraryNotFound,
+    nv_cusolver::Error::InvalidInput(_) | nv_cusolver::Error::Budget { .. } => ErrorKind::InvalidArgument,
+    nv_cusolver::Error::Status { .. }
+    | nv_cusolver::Error::Cusparse { .. }
+    | nv_cusolver::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 struct CusolverDnState {
@@ -405,7 +405,7 @@ impl PyCusolverDnHandle {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> cusolver::Result<CusolverDnState> {
+            .detach(move || -> nv_cusolver::Result<CusolverDnState> {
                 let handle = CusolverDnInnerHandle::new(s.inner.context())?;
                 handle.set_stream(&s.inner)?;
                 let scratch = CusolverScratch::new(&s.inner);
@@ -819,12 +819,12 @@ impl PyCusolverDnHandle {
 // nv_rs.cudnn
 // ---------------------------------------------------------------------------
 
-py_err_mapper!(map_cudnn_err, "cudnn", cudnn::Error, {
-    cudnn::Error::Load(_) | cudnn::Error::Call(_) => ErrorKind::LibraryNotFound,
-    cudnn::Error::Invalid(_) | cudnn::Error::Budget { .. } | cudnn::Error::Unsupported(_) => {
+py_err_mapper!(map_cudnn_err, "cudnn", nv_cudnn::Error, {
+    nv_cudnn::Error::Load(_) | nv_cudnn::Error::Call(_) => ErrorKind::LibraryNotFound,
+    nv_cudnn::Error::Invalid(_) | nv_cudnn::Error::Budget { .. } | nv_cudnn::Error::Unsupported(_) => {
         ErrorKind::InvalidArgument
     },
-    cudnn::Error::Status { .. } | cudnn::Error::Driver(_) => ErrorKind::Cuda,
+    nv_cudnn::Error::Status { .. } | nv_cudnn::Error::Driver(_) => ErrorKind::Cuda,
 });
 
 py_parse_enum!(parse_activation_mode, "cudnn", "activation_forward_f32", ActivationMode, "activation mode (expected sigmoid|relu|tanh|clipped_relu|elu|identity|swish)", {
@@ -898,7 +898,7 @@ fn tensor_4d_elems(op: &str, shape: [usize; 4]) -> PyResult<usize> {
 fn cudnn_version(py: Python<'_>) -> PyResult<usize> {
     let t0 = Instant::now();
     let ver = py
-        .detach(cudnn::version)
+        .detach(nv_cudnn::version)
         .map_err(|e| map_cudnn_err("version", e))?;
 
     diag::record_event(
@@ -934,7 +934,7 @@ impl PyCudnnHandle {
         let t0 = Instant::now();
         let s = stream.clone();
         let state = py
-            .detach(move || -> cudnn::Result<CudnnState> {
+            .detach(move || -> nv_cudnn::Result<CudnnState> {
                 let mut handle = CudnnInnerHandle::new(s.inner.context())?;
                 handle.set_stream(&s.inner)?;
                 Ok(CudnnState { handle, stream: s })
@@ -1047,7 +1047,7 @@ impl PyCudnnHandle {
                 &stream,
                 [(x, Access::Read), (y, Access::Write)],
                 || {
-                    cudnn::activation_forward(
+                    nv_cudnn::activation_forward(
                         &mut guard.handle,
                         &stream,
                         &act_desc,
@@ -1128,7 +1128,7 @@ impl PyCudnnHandle {
                 &stream,
                 [(x, Access::Read), (y, Access::Write)],
                 || {
-                    cudnn::softmax_forward(
+                    nv_cudnn::softmax_forward(
                         &mut guard.handle,
                         &stream,
                         sm_algo,

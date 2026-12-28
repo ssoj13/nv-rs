@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nv_loader::diag::{self, Level};
-use nvcomp::{CompressedBuffer, CompressionManager, Format, FormatKind};
+use nv_comp::{CompressedBuffer, CompressionManager, Format, FormatKind};
 use pyo3::prelude::*;
 
 use crate::buf_util::{
@@ -48,12 +48,12 @@ fn format_kind_name(kind: FormatKind) -> &'static str {
     }
 }
 
-py_err_mapper!(map_nvcomp_err, "nvcomp", nvcomp::Error, {
-    nvcomp::Error::Load(_) | nvcomp::Error::Call(_) => ErrorKind::LibraryNotFound,
-    nvcomp::Error::Invalid(_) | nvcomp::Error::Unsupported(_) | nvcomp::Error::Budget { .. } => {
+py_err_mapper!(map_nvcomp_err, "nvcomp", nv_comp::Error, {
+    nv_comp::Error::Load(_) | nv_comp::Error::Call(_) => ErrorKind::LibraryNotFound,
+    nv_comp::Error::Invalid(_) | nv_comp::Error::Unsupported(_) | nv_comp::Error::Budget { .. } => {
         ErrorKind::InvalidArgument
     },
-    nvcomp::Error::Driver(_) | nvcomp::Error::Status { .. } | nvcomp::Error::BitcompStatus { .. } => {
+    nv_comp::Error::Driver(_) | nv_comp::Error::Status { .. } | nv_comp::Error::BitcompStatus { .. } => {
         ErrorKind::Cuda
     },
 });

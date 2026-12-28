@@ -15,7 +15,7 @@ The `device` workspace contains five members:
 - `device/optix-device-macros` — proc-macro crate providing `direct_call!` and `continuation_call!` as inline PTX indirect calls.
 - `device/cuda-tex-device` — bindless CUDA texture fetches and surface reads/writes (`#![no_std]`).
 - `device/optix-device-tests` — GPU integration tests driving `optix-device` and `cuda-tex-device` programs through the host `nv-optix` and `nv-cuda-ext` crates.
-- `device/verified-kernels` — Lean 4 formally verified (`#[launch_contract]` + `#[verify(no_oob_idx, disjoint_writes)]`, `0 sorryAx`) compute kernels mirroring `nv-kit` (`compute_psf_norm`, `normalize_psf_spectrum`, `freq_mul_psf_plane`, `rgba8_to_luma_bt709`), eliding 15 bounds checks before PTX lowering without imposing a Lean dependency on crates.io consumers.
+- `device/verified-kernels` — Lean 4 formally verified (`#[launch_contract]` + `#[verify(no_oob_idx, disjoint_writes)]`, `0 sorryAx`) compute kernels mirroring `nv-kit` (`compute_psf_norm`, `normalize_psf_spectrum`, `freq_mul_psf_plane`, `bright_pass_extract_1d`, `composite_bloom_plane`, `rgba8_to_luma_bt709`, `rgba8_to_nv12_uv_row`), eliding 37 bounds checks before PTX lowering (`sm_75` portable PTX + `sm_86` RTX verified) without imposing a Lean dependency on crates.io consumers.
 
 ## `optix-device`
 

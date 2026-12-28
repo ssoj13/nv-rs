@@ -24,4 +24,4 @@ sidebar:
 
 ## Audit Archive
 
-Closed historical audit ledgers (`docs/old/mastermind/`, `audit/2026-11-23/`, `audit/2026-11-24/`, `audit/2026-11-29/`, `audit/history/`) were pruned after consolidation into `PLAN.md` and `CHANGELOG.md` and remain preserved in git history.
+Closed historical plans and audit ledgers (`plan1.md`–`plan4.md`, `HANDOFF.md`, `wave_final.md`, `docs/old/mastermind/`, `audit/2026-11-23/`, `audit/2026-11-24/`, `audit/2026-11-29/`, `audit/history/`) were pruned after consolidation into `PLAN.md` and `CHANGELOG.md` and remain preserved in git history.

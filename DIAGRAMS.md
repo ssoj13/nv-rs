@@ -74,10 +74,10 @@ External memory shares storage. Timeline synchronization controls when either AP
 
 ```mermaid
 flowchart TD
-  UI["winit + egui UI + built-in glam orbit/fly camera"] --> IAS["Classic Stage IAS (Hero SDF Fractal + Glass Satellites + Floor + Neon Ring + OMM Halo)"]
-  IAS --> RT["OptiX 9 RT Cores (SER optixTraverse/optixReorder/optixInvoke, OMM Halo, NVRTC hot-reload)"]
+  UI["winit + egui UI + built-in glam orbit/fly camera"] --> IAS["Classic Stage IAS (Hero SDF Fractal + Glass Satellites + Floor + Neon Ring + NURBS Astral Rain OMM Veil)"]
+  IAS --> RT["OptiX 9 RT Cores (SER optixTraverse/optixReorder/optixInvoke, OMM Veil, NVRTC hot-reload)"]
   RT --> Tensor["Tensor Cores (OptiX AI Denoiser or NGX DLSS SR/RR)"]
-  Tensor --> Post["CUDA Compute (cuFFT 2D Diffraction Bloom -> ACES Tonemap)"]
+  Tensor --> Post["CUDA Compute (cuFFT 2D Diffraction Bloom w/ Lean-verified PTX spectrum -> ACES Tonemap)"]
   Post --> Fence["Single End-of-Frame stream.synchronize() + 3-slot cuEventQuery GpuPassProfiler"]
   Fence --> Present["Zero-Copy nv-wgpu SharedBuffer -> wgpu Display / NVENC MP4 / nvJPEG & PNG"]
 ```
@@ -91,24 +91,25 @@ flowchart TD
   OptixSdk["nv-loader::optix_sdk::include_dir()"] --> Kit["crates/nv-kit (default = [], optional ngx & wgpu)"]
   OptixSdk --> DemoBuild["nv-demo/build.rs (nvcc PTX)"]
   OptixSdk --> CsgBuild["csg-render-optix/build.rs (nvcc PTX)"]
-  Wrappers["cufft / nvenc / nvjpeg / nvrtc / nvml / cupti / opt. ngx"] --> Kit
-  Kit --> KitMods["mp4_muxer | gpu_export | fft_bloom | profiler | nvtx (+ nvtx_shim.c) | optix_sdk"]
+  Wrappers["nv-cufft / nv-enc / nv-jpeg / nv-rtc / nv-ml / nv-cupti / opt. nv-ngx"] --> Kit
+  Verified["device/verified-kernels (Lean 4 sm_75 PTX)"] --> Kit
+  Kit --> KitMods["mp4_muxer | gpu_export | fft_bloom | verified_ptx | profiler | nvtx (+ nvtx_shim.c) | optix_sdk"]
   KitMods --> NvDemo["nv-rs/crates/nv-demo (wgpu + opt. ngx)"]
   KitMods --> CsgOptix["csg-rs/crates/csg-render-optix (headless default, opt. wgpu)"]
 ```
 
 `nv-kit` eliminates ~5,500 LOC of duplicated utilities between `nv-demo` and `csg-render-optix` while preserving strict `--no-default-features` `wgpu`-free headless isolation in `csg-render-optix` and zero private git dependencies in `nv-rs`. See [`CHANGELOG.md`](CHANGELOG.md) (`10dd143`) for the closed 2026-12-09 `/bughunt` audit of this layer.
 
-## Systemic defects found by the workspace audit (`plan2_full.md`, 2026-11-23)
+## Systemic defects found by the workspace audit (closed, 2026-11-23..2026-12-28)
 
-Status (HEAD `a33d21f`): all three diagrams below are closed. They show the state at audit time; the fixed flows are given after each one. Gates: root workspace clippy clean, 500 passed / 0 failed / 207 ignored (`wave_final.md`); `python/` clippy clean, pytest 118 passed / 2 skipped; `device/` 15/15. Not verified: Linux runtime (compile only), CI execution, interactive `nv-demo` features (see `PLAN.md`).
+Status: all three flows below are closed and gated in CI and on RTX 3080 Ti (see `PLAN.md` for latest verification counts and remaining Linux/hardware items).
 
 Async work outlives a stream-ordered buffer used on another stream (audit-time hazard; real only for `DeviceBuffer::uninitialized_async` used across streams, measured 20/20 in Rust and 10/10 from Python):
 
 ```mermaid
 sequenceDiagram
     participant App as Caller (Rust / Python)
-    participant W as Safe wrapper (cublas, cufft, cusparse, npp, nvjpeg, ...)
+    participant W as Safe wrapper (nv-cublas, nv-curand, nv-cufft, nv-cusparse, ...)
     participant S1 as Stream A (work)
     participant S2 as Stream B (allocation)
     App->>W: op(&buf, stream A)
@@ -119,7 +120,7 @@ sequenceDiagram
     S1--xS1: kernel reads/writes freed device memory
 ```
 
-Fixed: `curand` and every `python/nv-py` binding take a `cuda-core` access lease (`cuda_core_ext::lease::enqueue_leased`); wrapper-internal scratch stays on one checked stream; `cusparse` SpSV/SpSM/SpGEMM own their buffers. Other wrappers deliberately take no lease (decision in `plan2_full.md`).
+Fixed: `nv-curand`, `nv-cublas` (`Handle` & `LtHandle`, `BLAS:LEASE`), and every `python/nv-py` binding take a `cuda-core` access lease (`nv_cuda_ext::lease::enqueue_leased`); wrapper-internal scratch stays on one checked stream; `nv-cusparse` SpSV/SpSM/SpGEMM own their buffers.
 
 Binding generation (`nv-bindgen::generate`), current flow. Before the repair any generator failure silently used prebuilt output and the fallback was sticky:
 

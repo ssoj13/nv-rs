@@ -40,12 +40,12 @@ cargo +1.99.1 test --workspace --lib
 
 ### GPU & Cross-Platform Verification
 
-- **CI workflow** (`.github/workflows/ci.yml`): Runs five jobs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest)` (full workspace `clippy` + `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). Documentation deploys automatically via `.github/workflows/pages.yml`.
-- **GPU integration tests**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu`, `cargo xtask gpu-test`, or `cargo +1.99.1 test -- --ignored`.
+- **CI workflow** (`.github/workflows/ci.yml`): Runs five jobs on every push to `main` and pull request — `check (ubuntu-latest / windows-latest)` (`cargo fmt --all -- --check`, `clippy`, `test` on SDK-free core crates, `cargo run -p xtask -- publish-plan --check`, and Python stub sync via `test_stub_sync.py`), `workspace (windows-latest)` (full workspace `clippy`, `nv-rs --all-features` `clippy`, `python/nv-py` `clippy`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, and `test` with `NV_RS_USE_PREBUILT=1` + pinned Vulkan/CUDA/OptiX/DLSS headers), `device build (cargo oxide)` on `ubuntu-26.04` (PTX build + `device/` workspace `clippy` against public `NVIDIA/cuda-rust`), and `cargo deny` (`advisories`, `bans`, `licenses`, `sources`). Documentation deploys automatically via `.github/workflows/pages.yml`.
+- **GPU integration tests & examples**: Tests requiring a physical NVIDIA GPU or runtime driver are marked `#[ignore]`. Run them serialized on a GPU-equipped host via `python bootstrap.py t --gpu` or `cargo +1.99.1 test -- --ignored --test-threads=1`. Key wrappers also include runnable examples (`cargo run -p nv-cublas --example sgemm`, `nv-cufft/fft2d`, `nv-rtc/saxpy`, `nv-wgpu/wgpu_interop`, `nv-optix/optix_triangle`).
 - **WSL2 / Linux verification**: When modifying Linux-targeted crates (`nv-nccl`, `nv-cufile`, `nv-loader`, `nv-bindgen`, `nv-wgpu`, `nv-ngx`), run `fmt`, `clippy --workspace --all-targets -- -D warnings`, and `test --workspace --lib` inside WSL2 or native Linux in addition to Windows.
 
 :::note[Windows MSVC & `cuda-bindings 0.5.1` on crates.io]
-All 47 publishable `nv-*` crates declare pure crates.io `cuda-core = "0.5"` and `cuda-bindings = "0.5"`. On **Linux**, `cuda-bindings 0.5.1` builds cleanly directly from crates.io. On **Windows MSVC**, `cuda-bindings 0.5.1` omitted the `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main`, causing 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1`. Until NVIDIA publishes `cuda-bindings 0.5.2+`, root `Cargo.toml`, `python/nv-py/Cargo.toml`, and `device/Cargo.toml` (and any Windows downstream workspace consuming `nv-*` from crates.io) carry this temporary patch:
+All 48 publishable `nv-*` crates (including the `nv-rs` umbrella crate) declare pure crates.io `cuda-core = "0.5"`, `cuda-bindings = "0.5"`, and `gpu-info-rs = "0.1.6"`. On **Linux**, `cuda-bindings 0.5.1` builds cleanly directly from crates.io. On **Windows MSVC**, `cuda-bindings 0.5.1` omitted the `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main` ([NVIDIA/cuda-rust#2013](https://github.com/NVIDIA/cuda-rust/issues/2013)), causing 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1`. Until NVIDIA publishes `cuda-bindings 0.5.2+`, root `Cargo.toml`, `python/nv-py/Cargo.toml`, and `device/Cargo.toml` (and any Windows downstream workspace consuming `nv-*` from crates.io) carry this temporary patch:
 
 ```toml
 [patch.crates-io]
@@ -55,6 +55,16 @@ cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "mai
 
 Once `cuda-bindings 0.5.2+` is published with the MSVC fix, remove those two lines — no changes are needed in any `nv-*` crate.
 :::
+
+## Crates.io Publish Readiness (`cargo xtask publish-plan`)
+
+`xtask` validates crates.io metadata, absence of git dependencies, and deterministic topological publish waves across all 48 publishable `nv-*` crates (without calling `cargo publish`):
+
+```bash
+cargo xtask publish-plan          # print 5 topological waves and readiness summary
+cargo xtask publish-plan --check  # fail non-zero on any metadata, git-dep, or cycle violation
+cargo xtask publish-plan --json   # machine-readable wave plan
+```
 
 ## Coverage Tracking (`cargo xtask coverage`)
 

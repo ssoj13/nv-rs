@@ -1,6 +1,6 @@
 # nv-rs — Unified NVIDIA Stack for Rust & Python
 
-*How trying to reach hardware RT cores from Rust turned into `nv-rs` — a 40+ crate ecosystem for CUDA, OptiX, DLSS, Video Codec, and zero-copy `wgpu` interop.*
+*How trying to reach hardware RT cores from Rust turned into `nv-rs` — a 48-crate ecosystem for CUDA, OptiX, DLSS, Video Codec, Lean-verified PTX kernels, and zero-copy `wgpu` interop.*
 
 ![Full RTX Frame on One Shared GPU Spine](docs/slides/rtx-pipeline.webp)
 
@@ -23,7 +23,13 @@ Instead of wrapping one API in isolation, `nv-rs` covers the full NVIDIA ecosyst
 * **AI & Compute:** cuDNN, NVRTC, NCCL
 * **Imaging & Video:** NPP, nvJPEG, NVENC, NVDEC, Optical Flow (NVOFA)
 * **Storage, Compression & Telemetry:** nvCOMP, cuFile, NVML, CUPTI, NVAPI
-* **Graphics Interop & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores via `nv-wgpu` and `nv-cuda-ext`), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
+* **Graphics Interop, Shared Kit & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores via `nv-wgpu` and `nv-cuda-ext`), `nv-kit` (shared headless RTX utilities with Lean 4 formally verified `sm_75` PTX bloom spectrum kernels), umbrella facade crate `nv-rs` (opt-in features for all 23 safe wrapper crates), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
+
+```toml
+# Single-crate entry point (opt in only to the SDKs you need):
+nv-rs = { version = "0.1", features = ["optix", "cufft", "wgpu"] }
+# Bundle shortcuts: "math", "media", "graphics", "telemetry", plus "kit"
+```
 
 ---
 
@@ -49,13 +55,13 @@ FFI is inherently unsafe, so the workspace enforces strict guardrails: `unsafe_o
 
 ![Safety and C-ABI Invariants Across Rust and CUDA/OptiX](docs/slides/safety-invariants.svg)
 
-### 5. Rust on the Device Side Too
-Writing OptiX kernels shouldn’t force you back into C++ if you don’t want it to. `nv-rs` includes a dedicated `device/` workspace for compiling CUDA/OptiX device code in Rust via `cuda-oxide`. Pushing Rust into OptiX device code also uncovered real compiler gaps — such as cooperative vectors, device globals, and SBT callables — which led to upstream fixes submitted to `NVIDIA/cuda-rust` (PRs #1818–#1821).
+### 5. Rust on the Device Side — Including Lean 4 Verified PTX
+Writing GPU kernels shouldn’t force you back into C++ if you don’t want it to. `nv-rs` includes a dedicated `device/` workspace for compiling CUDA/OptiX device code in Rust via `cuda-oxide`, including `device/verified-kernels` — seven `nv-kit` compute kernels proven memory-safe and data-race-free in Lean 4 (`0 sorryAx`, all 37 bounds checks elided, `0 trap` instructions) whose portable `sm_75` PTX is embedded directly into `nv-kit::verified_ptx` and executed in `FftBloomPass` (with zero Lean build dependency for downstream users). Pushing Rust into OptiX device code also led to upstream fixes in `NVIDIA/cuda-rust` (PRs #1818–#1821).
 
 ![OptiX Kernels in Pure Rust via cuda-oxide and Python Extension nv_rs](docs/slides/device-rust-python.svg)
 
 ### 6. Built for Real Workflows
-The repository ships with `xtask` tooling for coverage inventories, prebuilt artifacts, and runtime DLL deployment, alongside a full Astro/Starlight documentation site. It runs on **Windows and Linux**, across both **`x86_64` and `aarch64`**.
+The repository ships with `xtask` tooling for coverage inventories, prebuilt artifacts, crates.io topological publish verification (`cargo xtask publish-plan --check`, 48 crates in 5 waves), PEP 561 Python stubs, and runtime DLL deployment, alongside runnable `examples/` (`nv-cublas/sgemm`, `nv-cufft/fft2d`, `nv-rtc/saxpy`, `nv-wgpu/wgpu_interop`, `nv-optix/optix_triangle`) and a full Astro/Starlight documentation site. It runs on **Windows and Linux**, across both **`x86_64` and `aarch64`**.
 
 📖 **Documentation:** [https://ssoj13.github.io/nv-rs/](https://ssoj13.github.io/nv-rs/)
 
@@ -120,7 +126,7 @@ python bootstrap.py b -p nv-demo # build the full-stack nv-demo showcase
 
 GPU integration tests are marked `#[ignore]` and run via `-- --ignored` (or `python bootstrap.py t --gpu`) on an NVIDIA GPU host.
 
-> **Windows MSVC note (`cuda-bindings 0.5.1` on crates.io):** Every publishable `nv-*` crate declares pure crates.io `cuda-core = "0.5"` and `cuda-bindings = "0.5"`. Upstream `cuda-bindings 0.5.1` on crates.io omitted the Windows MSVC `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main`, which causes 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1` on Windows (Linux builds cleanly). Until NVIDIA publishes `cuda-bindings 0.5.2+`, this workspace (and Windows downstream consumers) applies a temporary `[patch.crates-io]` pointing `cuda-core` and `cuda-bindings` to `https://github.com/NVIDIA/cuda-rust.git` (`branch = "main"`). Once `0.5.2+` ships, drop the two `[patch.crates-io]` lines with zero changes to `nv-*` crates.
+> **Windows MSVC note (`cuda-bindings 0.5.1` on crates.io):** Every publishable `nv-*` crate declares pure crates.io `cuda-core = "0.5"` and `cuda-bindings = "0.5"`. Upstream `cuda-bindings 0.5.1` on crates.io omitted the Windows MSVC `positive_enums` fix that landed on `NVIDIA/cuda-rust` `main` (tracked in [NVIDIA/cuda-rust#2013](https://github.com/NVIDIA/cuda-rust/issues/2013)), which causes 15 `E0308` (`expected u32, found i32`) compile errors inside `cuda-core 0.5.1` on Windows (Linux builds cleanly). Until NVIDIA publishes `cuda-bindings 0.5.2+`, this workspace (and Windows downstream consumers) applies a temporary `[patch.crates-io]` pointing `cuda-core` and `cuda-bindings` to `https://github.com/NVIDIA/cuda-rust.git` (`branch = "main"`). Once `0.5.2+` ships, drop the two `[patch.crates-io]` lines with zero changes to `nv-*` crates.
 
 ---
 
@@ -130,7 +136,7 @@ A self-contained, 100% open-source interactive OptiX 9 RTX showcase (`crates/nv-
 
 ![nv-demo Interactive OptiX 9 Showcase and Telemetry](docs/slides/nv-demo-showcase.webp)
 
-- **Classic Procedural OptiX 9 Stage**: Hero analytical SDF fractals (**Mandelbulb**, **Mandelbox**, **KIFS Octahedron** with full TRS transform, spin, and iteration/power/scale controls), scratched metal stage floor (`TriangleMesh` with `random_vertex_access: true`), orbiting dielectric glass satellites, emissive neon accent ring, and dual-GAS **Opacity Micro-Map (`OMM Halo`: `Off | OMM | Any-Hit`)**.
+- **Classic Procedural OptiX 9 Stage**: Hero analytical SDF fractals (**Mandelbulb**, **Mandelbox**, **KIFS Octahedron** with full TRS transform, spin, and iteration/power/scale controls), scratched metal stage floor (`TriangleMesh` with `random_vertex_access: true`), orbiting dielectric glass satellites, emissive neon accent ring, and dual-GAS **Opacity Micro-Map** (`Off | OMM | Any-Hit`) sculpted periodic bicubic **NURBS hyperboloid astral rain veil** (analytical $C^2$ normals, 32-phase live `Accel::refit_triangles`).
 - **RT, Tensor & CUDA Compute Pipeline**: **Shader Execution Reordering (SER)** (`optixTraverse` / `optixReorder` / `optixInvoke`), **OptiX AI Denoiser**, **NGX DLSS Super Resolution & Ray Reconstruction (DLSS SR/RR)** (optional `ngx` feature with graceful fallback when DLSS DLLs are absent), **`nv-rtc`** live `.cu` → PTX shader hot-reload, and **`nv-cufft`** 2D optical diffraction bloom.
 - **Zero-Copy Presentation, Capture & Telemetry**: zero-copy **`nv-wgpu`** CUDA ↔ Vulkan presentation (with panic-free `InteropContext::wait_submission` and `DeviceLost` tracking), **`nv-enc`** MP4 and **`nv-jpeg`/PNG** still export, compact `egui` control panel with a built-in `glam` orbit/free-fly camera, and live **`nv-ml` / `nv-cupti` / `GpuPassProfiler` / `NVTX3`** hardware telemetry.
 

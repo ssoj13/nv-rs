@@ -30,14 +30,14 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 ## Workspace Layers
 
 <CardGrid>
-  <Card title="Infrastructure &amp; Shared RTX Kit" icon="setting">
-    `nv-loader` (shared runtime loader, `nv_loader::catalog`, `optix_sdk`), `nv-bindgen` (declarative `LibSpec` generator + prebuilt fallback), `nv-bindgen-fixture`, and `nv-kit` (headless RTX utilities: `fft_bloom`, `gpu_export`, `mp4_muxer`, `profiler`, `nvtx`).
+  <Card title="Infrastructure, Umbrella &amp; RTX Kit" icon="setting">
+    `nv-rs` (umbrella facade crate re-exporting all 23 safe `nv-*` crates behind opt-in features), `nv-loader` (shared runtime loader, `nv_loader::catalog`, `optix_sdk`), `nv-bindgen` (declarative `LibSpec` generator + prebuilt fallback), and `nv-kit` (headless RTX utilities: `fft_bloom`, `verified_ptx` Lean 4 `sm_75` PTX, `gpu_export`, `mp4_muxer`, `profiler`, `nvtx`).
   </Card>
   <Card title="Interop & Extensions" icon="puzzle">
     `nv-cuda-ext` (external memory/semaphores, arrays, textures/surfaces, green contexts, transfers, conditional graphs) and `nv-wgpu` (zero-copy CUDA &lt;-&gt; `wgpu` buffer/texture/semaphore interop).
   </Card>
   <Card title="Linear Algebra & Math" icon="rocket">
-    `nv-cublas` (`nv-cublas-sys`, `nv-cublaslt-sys`), `nv-cufft` (`nv-cufft-sys`), `nv-curand` (`nv-curand-sys`), `nv-cusolver` (`nv-cusolver-sys`, `nv-cusolvermg-sys`), and `nv-cusparse` (`nv-cusparse-sys`).
+    `nv-cublas` (`nv-cublas-sys`, `nv-cublaslt-sys`), `nv-cufft` (`nv-cufft-sys`), `nv-curand`, `nv-cusolver` (`nv-cusolver-sys`, `nv-cusolvermg-sys`), and `nv-cusparse` (`nv-cusparse-sys`).
   </Card>
   <Card title="Imaging, Video & Graphics" icon="laptop">
     `nv-npp` (`nv-npp-sys`), `nv-jpeg` (`nv-jpeg-sys`), `nv-dec` (`nv-cuvid-sys`), `nv-enc` (`nv-enc-sys`), `nv-ofa` (`nv-ofa-sys`), `nv-optix` (`nv-optix-sys`), and `nv-ngx` (`nv-ngx-sys`, statically linked with DLSS-SR/RR safe wrappers).
@@ -46,10 +46,10 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
     `nv-cudnn` (`nv-cudnn-sys`), `nv-comp` (`nv-comp-sys`), `nv-cufile` (`nv-cufile-sys`, Linux GPUDirect Storage), `nv-nccl` (`nv-nccl-sys`, Linux), `nv-rtc` (`nv-rtc-sys`), `nv-cupti` (`nv-cupti-sys`), `nv-ml` (`nv-ml-sys`), and `nv-api` (`nv-api-sys`, Windows).
   </Card>
   <Card title="Device, Python & Tooling" icon="wrench">
-    `device/optix-device`, `device/cuda-tex-device` (`cuda-oxide` device workspaces), `python/nv-py` (`nv_rs` with DLPack &amp; `__cuda_array_interface__`), `xtask` (`coverage collect|generate|check`, `prebuilt`, `stage-dlls`), and `bootstrap.py` for SDK provisioning and verification.
+    `device/optix-device`, `device/cuda-tex-device`, `device/verified-kernels` (Lean 4 `#[verify]` kernels via `cuda-oxide`), `python/nv-py` (`nv_rs` with DLPack &amp; `__cuda_array_interface__`), `xtask` (`coverage`, `prebuilt`, `publish-plan`, `py-stubs`, `stage-dlls`), and `bootstrap.py` for SDK provisioning and verification.
   </Card>
   <Card title="nv-demo Interactive RTX Showcase" icon="star">
-    Self-contained open-source **OptiX 9** classic RTX showcase (zero private git dependencies): Hero analytical SDF fractals (Mandelbulb, Mandelbox, KIFS Octahedron), brushed metal floor, dielectric glass satellites, dual-GAS **OMM Halo**, **SER**, OptiX `TemporalAov` AI Denoiser, **NGX DLSS SR/RR**, `nvrtc` live hot-reload, headerless NVRTC `cufft` 2D bloom, `nvjpeg`/`nvenc` MP4 export, zero-copy `nv-wgpu` interop, and 3-slot `GpuPassProfiler` telemetry. *(Pure-CSG city worlds & `csg-studio` live in companion repo `csg-rs`.)*
+    Self-contained open-source **OptiX 9** classic RTX showcase (zero private git dependencies): Hero analytical SDF fractals (Mandelbulb, Mandelbox, KIFS Octahedron), brushed metal floor, dielectric glass satellites, dual-GAS **NURBS astral rain OMM veil**, **SER**, OptiX `TemporalAov` AI Denoiser, **NGX DLSS SR/RR**, `nv-rtc` live hot-reload, `nv-cufft` 2D bloom with Lean-verified PTX spectrum kernels, `nv-jpeg`/`nv-enc` MP4 export, zero-copy `nv-wgpu` interop, and 3-slot `GpuPassProfiler` telemetry. *(Pure-CSG city worlds & `csg-studio` live in companion repo `csg-rs`.)*
   </Card>
 </CardGrid>
 

@@ -3,7 +3,7 @@
 # crates' toolchain.
 [workspace]
 resolver = "3"
-members = ["cuda-tex-device", "optix-device", "optix-device-macros", "optix-device-tests"]
+members = ["cuda-tex-device", "optix-device", "optix-device-macros", "optix-device-tests", "verified-kernels"]
 
 [workspace.package]
 version = "0.0.0"
@@ -27,3 +27,9 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+# Keep `device/` unified on the exact same `NVIDIA/cuda-rust` main commit as root `Cargo.toml`
+# (and avoid the broken Windows MSVC `cuda-bindings 0.5.1` crates.io release).
+[patch.crates-io]
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }
+cuda-bindings = { git = "https://github.com/NVIDIA/cuda-rust.git", branch = "main" }

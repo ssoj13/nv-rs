@@ -2,7 +2,7 @@
 
 > **Date**: `2026-12-27`
 > **Baseline**: `nv-rs@b65456b` (`main`, 16 commits ahead of `008783a`, `+20,008 / -353` LOC)
-> **Status**: **DRAFT — Awaiting execution order confirmation (`P1 → P2 → P3` vs `P2` first, and local Lean 4 setup for `P3`)**
+> **Status**: **COMPLETED (`2026-12-28`)** — all P1/P2/P3/P4 milestones verified on RTX 3080 Ti (`sm_86`, CUDA 13.3, Lean `v4.33.1`). `P5` (downstream consumer repo updates) and actual `cargo publish` remain gated on explicit human approval.
 > **Related**: [`PLAN.md`](PLAN.md), [`AGENTS.md`](AGENTS.md), [`CHANGELOG.md`](CHANGELOG.md)
 
 ---

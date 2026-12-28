@@ -9,12 +9,13 @@ Device-side Rust crates live in a separate Cargo workspace at `device/Cargo.toml
 
 ![OptiX Kernels in Pure Rust via cuda-oxide and Python Extension nv_rs](../../../../slides/device-rust-python.svg)
 
-The `device` workspace contains four members:
+The `device` workspace contains five members:
 
 - `device/optix-device` — OptiX device API (`#![no_std]`) for Rust ray-tracing programs.
 - `device/optix-device-macros` — proc-macro crate providing `direct_call!` and `continuation_call!` as inline PTX indirect calls.
 - `device/cuda-tex-device` — bindless CUDA texture fetches and surface reads/writes (`#![no_std]`).
 - `device/optix-device-tests` — GPU integration tests driving `optix-device` and `cuda-tex-device` programs through the host `nv-optix` and `nv-cuda-ext` crates.
+- `device/verified-kernels` — Lean 4 formally verified (`#[launch_contract]` + `#[verify(no_oob_idx, disjoint_writes)]`, `0 sorryAx`) compute kernels mirroring `nv-kit` (`compute_psf_norm`, `normalize_psf_spectrum`, `freq_mul_psf_plane`, `rgba8_to_luma_bt709`), eliding 15 bounds checks before PTX lowering without imposing a Lean dependency on crates.io consumers.
 
 ## `optix-device`
 

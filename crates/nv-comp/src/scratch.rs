@@ -85,6 +85,7 @@ pub struct BatchStaging {
     scratch: Scratch,
     dma_fence: Event,
     fence_armed: bool,
+    dma_untracked: bool,
     generation: u64,
 }
 
@@ -101,6 +102,7 @@ impl BatchStaging {
             scratch: Scratch::new(stream),
             dma_fence,
             fence_armed: false,
+            dma_untracked: false,
             generation: 0,
         })
     }
@@ -141,10 +143,27 @@ impl BatchStaging {
         self.generation
     }
 
-    /// Waits for any previous table DMA using `dma_fence` to complete so pinned host buffers can
-    /// be safely mutated without overwriting an in-flight transfer.
+    /// Marks that async host-table DMA is about to be enqueued on `self.stream` before a
+    /// `dma_fence` event covers it, so a mid-sequence error or drop must synchronize `self.stream`.
+    pub(crate) fn mark_dma_in_flight(&mut self) {
+        self.dma_untracked = true;
+    }
+
+    /// Clears pending host-table DMA tracking after `self.stream.synchronize()` succeeded.
+    pub(crate) fn clear_dma_synced(&mut self) {
+        self.dma_untracked = false;
+        self.fence_armed = false;
+    }
+
+    /// Waits for any previous table DMA (either an untracked stream transfer or `dma_fence`) to
+    /// complete so pinned host buffers can be safely mutated without overwriting an in-flight
+    /// transfer.
     pub(crate) fn sync_host_tables(&mut self) -> Result<()> {
-        if self.fence_armed {
+        if self.dma_untracked {
+            self.stream.synchronize()?;
+            self.dma_untracked = false;
+            self.fence_armed = false;
+        } else if self.fence_armed {
             self.dma_fence.synchronize()?;
             self.fence_armed = false;
         }
@@ -156,6 +175,7 @@ impl BatchStaging {
     pub(crate) fn arm_dma_fence(&mut self, stream: &Stream) -> Result<()> {
         self.dma_fence.record(stream)?;
         self.fence_armed = true;
+        self.dma_untracked = false;
         Ok(())
     }
 
@@ -263,12 +283,19 @@ impl BatchStaging {
 
 impl Drop for BatchStaging {
     fn drop(&mut self) {
-        if self.fence_armed {
-            // Prevent freeing pinned host buffers while an async HtoD table copy is active.
-            if let Err(err) = self.dma_fence.synchronize() {
-                self.ctx.record_err(Err::<(), _>(err));
-            }
-            self.fence_armed = false;
+        let sync_res = if self.dma_untracked {
+            Some(self.stream.synchronize())
+        } else if self.fence_armed {
+            Some(self.dma_fence.synchronize())
+        } else {
+            None
+        };
+        self.dma_untracked = false;
+        self.fence_armed = false;
+        if let Some(Err(err)) = sync_res {
+            self.ctx.record_err(Err::<(), _>(err));
+            // Never free pinned host buffers while an async GPU DMA could still reference them.
+            std::mem::forget(self.tables.take());
         }
     }
 }

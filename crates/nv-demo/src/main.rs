@@ -92,8 +92,12 @@ struct TonemapParams {
 @group(0) @binding(1) var dst_ldr: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> u: TonemapParams;
 
+fn is_finite_f32(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 fn sanitize_range(v: f32, hi: f32) -> f32 {
-    return select(0.0, min(v, hi), v >= 0.0);
+    return select(0.0, min(v, hi), is_finite_f32(v) && v >= 0.0);
 }
 
 fn aces_lin(v: f32) -> f32 {
@@ -125,8 +129,12 @@ struct TonemapParams {
 @group(0) @binding(1) var dst_scrgb: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u: TonemapParams;
 
+fn is_finite_f32(v: f32) -> bool {
+    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 fn sanitize_range(v: f32, hi: f32) -> f32 {
-    return select(0.0, min(v, hi), v >= 0.0);
+    return select(0.0, min(v, hi), is_finite_f32(v) && v >= 0.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -135,7 +143,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = textureLoad(src_hdr, vec2<i32>(gid.xy), 0);
     let e = sanitize_range(u.exposure, 1e6);
     let scaled = c.rgb * e;
-    var nits = select(vec3<f32>(0.0), min(scaled, vec3<f32>(1000.0)), scaled >= vec3<f32>(0.0)) * 203.0;
+    var nits = vec3<f32>(
+        sanitize_range(scaled.r, 1000.0),
+        sanitize_range(scaled.g, 1000.0),
+        sanitize_range(scaled.b, 1000.0),
+    ) * 203.0;
     let mx = max(nits.r, max(nits.g, nits.b));
     let knee = 750.0;
     let peak = 1000.0;

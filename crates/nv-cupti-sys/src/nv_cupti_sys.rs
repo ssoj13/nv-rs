@@ -16,8 +16,28 @@ nv_loader::exports_sys! {
     version: runtime_version,
 }
 
-/// Rejects a runtime whose CUPTI API version is older than the `CUPTI_API_VERSION` of the
-/// headers these bindings were generated from.
+/// Maps a `CUPTI_API_VERSION` value to its CUDA Toolkit major version.
+///
+/// Starting in CUDA 13.0, CUPTI switched from sequential integers (`13..=18` for CUDA 11.x,
+/// `19..=28` for CUDA 12.x) to `xxyyzz` (`130000` for CUDA 13.0, `130301` for CUDA 13.3.1).
+const fn cupti_cuda_major(api_version: u32) -> u32 {
+    if api_version >= 100_000 {
+        api_version / 10_000
+    } else if api_version >= 19 {
+        12
+    } else if api_version >= 13 {
+        11
+    } else {
+        0
+    }
+}
+
+/// Rejects a runtime whose CUDA Toolkit major version (mapped from `CUPTI_API_VERSION`) is older
+/// than the CUDA major version of the headers these bindings were generated from.
+///
+/// CUPTI preserves ABI compatibility within a CUDA Toolkit major release, so a binary bound
+/// against CUDA 13.3.1 (`130301`) accepts CUDA 13.0–13.3+ runtimes (`130000..`) while still
+/// rejecting CUDA 12.x runtimes (`19..=28`).
 fn runtime_version(lib: &api::CuptiApi) -> Result<(), Rejection> {
     let get = *lib
         .cuptiGetVersion
@@ -30,7 +50,10 @@ fn runtime_version(lib: &api::CuptiApi) -> Result<(), Rejection> {
     if status != CUptiResult_CUPTI_SUCCESS {
         return Err(format!("cuptiGetVersion returned {status}").into());
     }
-    nv_loader::check_version(CUPTI_API_VERSION, version)
+    nv_loader::check_version(
+        cupti_cuda_major(CUPTI_API_VERSION),
+        cupti_cuda_major(version),
+    )
 }
 
 #[cfg(test)]
@@ -50,6 +73,40 @@ mod tests {
     #[test]
     fn contexts_are_cuda_bindings_contexts() {
         let _: CUcontext = std::ptr::null_mut::<cuda_bindings::CUctx_st>();
+    }
+
+    #[test]
+    fn cupti_major_version_gate_allows_same_cuda_major() {
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(130301), cupti_cuda_major(130000)),
+            Ok(())
+        );
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(130301), cupti_cuda_major(130301)),
+            Ok(())
+        );
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(130301), cupti_cuda_major(28)),
+            Err(Rejection::TooOld {
+                required: 13,
+                found: 12,
+            })
+        );
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(26), cupti_cuda_major(19)),
+            Ok(())
+        );
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(26), cupti_cuda_major(18)),
+            Err(Rejection::TooOld {
+                required: 12,
+                found: 11,
+            })
+        );
+        assert_eq!(
+            nv_loader::check_version(cupti_cuda_major(26), cupti_cuda_major(130000)),
+            Ok(())
+        );
     }
 
     #[test]

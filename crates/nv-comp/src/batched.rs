@@ -56,20 +56,25 @@ impl BatchedCompressReceipt {
             return Ok(());
         }
         stream.context().bind_to_thread()?;
-        let (tables, _) = staging.tables_mut()?;
-        BatchStaging::download_prefix(
-            &mut tables.host_out_bytes,
-            &tables.dev_out_bytes,
-            self.num_chunks,
-            stream,
-        )?;
-        BatchStaging::download_prefix(
-            &mut tables.host_statuses,
-            &tables.dev_statuses,
-            self.num_chunks,
-            stream,
-        )?;
+        staging.mark_dma_in_flight();
+        {
+            let (tables, _) = staging.tables_mut()?;
+            BatchStaging::download_prefix(
+                &mut tables.host_out_bytes,
+                &tables.dev_out_bytes,
+                self.num_chunks,
+                stream,
+            )?;
+            BatchStaging::download_prefix(
+                &mut tables.host_statuses,
+                &tables.dev_statuses,
+                self.num_chunks,
+                stream,
+            )?;
+        }
         stream.synchronize()?;
+        staging.clear_dma_synced();
+        let (tables, _) = staging.tables_mut()?;
 
         for &raw_status in &tables.host_statuses.as_slice()[..self.num_chunks] {
             if !NvcompStatus(raw_status).is_success() {
@@ -111,20 +116,25 @@ impl BatchedDecompressReceipt {
             return Ok(());
         }
         stream.context().bind_to_thread()?;
-        let (tables, _) = staging.tables_mut()?;
-        BatchStaging::download_prefix(
-            &mut tables.host_out_bytes,
-            &tables.dev_out_bytes,
-            self.num_chunks,
-            stream,
-        )?;
-        BatchStaging::download_prefix(
-            &mut tables.host_statuses,
-            &tables.dev_statuses,
-            self.num_chunks,
-            stream,
-        )?;
+        staging.mark_dma_in_flight();
+        {
+            let (tables, _) = staging.tables_mut()?;
+            BatchStaging::download_prefix(
+                &mut tables.host_out_bytes,
+                &tables.dev_out_bytes,
+                self.num_chunks,
+                stream,
+            )?;
+            BatchStaging::download_prefix(
+                &mut tables.host_statuses,
+                &tables.dev_statuses,
+                self.num_chunks,
+                stream,
+            )?;
+        }
         stream.synchronize()?;
+        staging.clear_dma_synced();
+        let (tables, _) = staging.tables_mut()?;
 
         for &raw_status in &tables.host_statuses.as_slice()[..self.num_chunks] {
             check("nvcompBatchedDecompressAsync[chunk]", raw_status)?;
@@ -303,6 +313,7 @@ fn upload_compress_tables_and_launch(
     num_chunks: usize,
     max_chunk: usize,
 ) -> Result<()> {
+    staging.mark_dma_in_flight();
     {
         let (tables, _) = staging.tables_mut()?;
         let cu_stream = stream;
@@ -386,6 +397,7 @@ pub fn query_decompress_sizes_async(
         }
     }
     enqueue_leased(stream, [(compressed.storage(), Access::Read)], || {
+        staging.mark_dma_in_flight();
         {
             let (tables, _) = staging.tables_mut()?;
             let StagingTables {
@@ -399,18 +411,22 @@ pub fn query_decompress_sizes_async(
             BatchStaging::upload_prefix(host_in_bytes, dev_in_bytes, num_chunks, stream)?;
         }
         staging.arm_dma_fence(stream)?;
-        let (tables, _) = staging.tables_mut()?;
-        // SAFETY: `dev_in_ptrs`, `dev_in_bytes`, and `dev_out_bytes` hold `>= num_chunks` slots,
-        // the context is bound, and `compressed` is leased on `stream` until completion.
-        unsafe {
-            format.launch_get_decompress_size_async(
-                tables.dev_in_ptrs.cu_deviceptr() as *const *const c_void,
-                tables.dev_in_bytes.cu_deviceptr() as *const usize,
-                tables.dev_out_bytes.cu_deviceptr() as *mut usize,
-                num_chunks,
-                stream.cu_stream(),
-            )?;
+        {
+            let (tables, _) = staging.tables_mut()?;
+            // SAFETY: `dev_in_ptrs`, `dev_in_bytes`, and `dev_out_bytes` hold `>= num_chunks` slots,
+            // the context is bound, and `compressed` is leased on `stream` until completion.
+            unsafe {
+                format.launch_get_decompress_size_async(
+                    tables.dev_in_ptrs.cu_deviceptr() as *const *const c_void,
+                    tables.dev_in_bytes.cu_deviceptr() as *const usize,
+                    tables.dev_out_bytes.cu_deviceptr() as *mut usize,
+                    num_chunks,
+                    stream.cu_stream(),
+                )?;
+            }
         }
+        staging.mark_dma_in_flight();
+        let (tables, _) = staging.tables_mut()?;
         BatchStaging::download_prefix(
             &mut tables.host_out_bytes,
             &tables.dev_out_bytes,
@@ -419,6 +435,7 @@ pub fn query_decompress_sizes_async(
         )
     })?;
     stream.synchronize()?;
+    staging.clear_dma_synced();
     let (tables, _) = staging.tables_mut()?;
     Ok(tables.host_out_bytes.as_slice()[..num_chunks].to_vec())
 }
@@ -524,6 +541,7 @@ pub fn decompress_batched_async(
             (output.storage(), Access::Write),
         ],
         || {
+            staging.mark_dma_in_flight();
             {
                 let (tables, _) = staging.tables_mut()?;
                 let StagingTables {

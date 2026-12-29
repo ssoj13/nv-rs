@@ -442,6 +442,50 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux CUDA GPU(s) and libnccl"]
+    fn t2_group_retains_leases_until_group_end() {
+        const LEN: usize = 1 << 18;
+        let ctx = Context::new(0).unwrap();
+        let stream_a = ctx.new_stream().unwrap();
+        let stream_b = ctx.new_stream().unwrap();
+        let comms = Comm::init_all(std::slice::from_ref(&ctx)).unwrap();
+        let comm = &comms[0];
+
+        let expected: Vec<f32> = (0..LEN).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        let poison = vec![-999.0f32; LEN];
+        let mut recv = DeviceBuffer::<f32>::zeroed(&stream_a, LEN).unwrap();
+
+        // Allocate stream-ordered `send` on stream B and fill it before entering the group.
+        // SAFETY: populated via `copy_from_host` on `stream_b` and synchronized before `stream_a`
+        // reads it.
+        let mut send = unsafe { DeviceBuffer::<f32>::uninitialized_async(&stream_b, LEN) }.unwrap();
+        send.copy_from_host(&stream_b, &expected).unwrap();
+        stream_b.synchronize().unwrap();
+
+        let other = group(|| {
+            comm.all_reduce(&send, &mut recv, LEN, DataType::F32, RedOp::Sum, &stream_a)?;
+            // Drop `send` BEFORE `group` ends (before `ncclGroupEnd` launches the kernel).
+            // Without deferred group lease retention, `send` is freed immediately onto `stream_b`
+            // and reused by `other` below, clobbering the input before `all_reduce` executes.
+            drop(send);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+
+            // SAFETY: immediately overwritten with `poison` on `stream_b` and synchronized.
+            let mut other = unsafe { DeviceBuffer::<f32>::uninitialized_async(&stream_b, LEN) }?;
+            other.copy_from_host(&stream_b, &poison)?;
+            stream_b.synchronize()?;
+            Ok(other)
+        })
+        .unwrap();
+
+        stream_a.synchronize().unwrap();
+        drop(other);
+        assert_eq!(comm.async_error().unwrap(), AsyncState::Ok);
+        assert_eq!(recv.to_host_vec(&stream_a).unwrap(), expected);
+    }
+
     #[test]
     fn t0_device_span_sealed_and_internal_impls() {
         fn assert_device_span<T: DeviceSpan>() {}

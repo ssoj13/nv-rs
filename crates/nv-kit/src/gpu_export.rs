@@ -1310,7 +1310,9 @@ impl JpegExporter {
             .map_err(|e| format!("nvJPEG retrieve_bitstream failed: {e}"))?;
 
         let sync_res = stream.synchronize();
-        stream_guard.disarm();
+        if sync_res.is_ok() {
+            stream_guard.disarm();
+        }
         drop(stream_guard);
         sync_res.map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
 

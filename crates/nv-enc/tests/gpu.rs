@@ -241,3 +241,219 @@ fn set_io_streams_retains_streams() {
     let pkt = output.lock().expect("lock bitstream");
     assert!(!pkt.data().is_empty(), "empty packet");
 }
+
+/// Hardware verification of `ReorderQueue` across both multi-B-frame bursting (`frameIntervalP = 3`,
+/// `lookahead = 0`) and lookahead windowing (`frameIntervalP = 1`, `lookahead = 4`).
+#[test]
+#[ignore = "GPU: needs NVIDIA driver with NVENC; run with --ignored"]
+fn encode_with_two_b_frames_and_lookahead() {
+    let cuda = Context::new(0).expect("CUDA device 0");
+    let (width, height) = (256u32, 256u32);
+
+    // Case 1: 2 B-frames (IBBP, frameIntervalP = 3, lookahead = 0).
+    {
+        let num_frames = 8u32;
+        const RING: usize = 6;
+        let mut session = EncodeSession::open(&cuda).expect("open NVENC session");
+        let max_b = session
+            .caps(
+                EncCodec::H264,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_NUM_MAX_BFRAMES,
+            )
+            .expect("caps(NUM_MAX_BFRAMES)");
+        if max_b < 2 {
+            eprintln!("skipped 2-B-frame case: GPU reports NUM_MAX_BFRAMES = {max_b} (< 2)");
+        } else {
+            let mut preset = session
+                .preset_config(EncCodec::H264, Preset::P4, Tuning::HighQuality)
+                .expect("preset_config");
+            preset.set_gop_length(30);
+            preset.set_frame_interval_p(3);
+            let mut cfg = SessionConfig::new(EncCodec::H264, width, height, 30, 1);
+            cfg.encode_config = Some(preset);
+            session.initialize(&cfg).expect("initialize IBBP encoder");
+
+            let mut inputs: Vec<InputBuffer> = (0..RING)
+                .map(|_| {
+                    InputBuffer::new(&session, width, height, BufferFormat::Nv12).expect("input")
+                })
+                .collect();
+            let mut outputs: Vec<OutputBitstream> = (0..RING)
+                .map(|_| OutputBitstream::new(&session).expect("output"))
+                .collect();
+            let mut pending: VecDeque<usize> = VecDeque::new();
+            let mut packets = 0usize;
+            let mut buffered = 0usize;
+            let mut saw_burst_of_three = false;
+
+            for frame_idx in 0..num_frames {
+                let slot = frame_idx as usize % RING;
+                fill_nv12(&mut inputs[slot], width, height, frame_idx);
+                let outcome = session
+                    .encode_picture(
+                        EncodeInput::Buffer(&inputs[slot]),
+                        &mut outputs[slot],
+                        frame_idx,
+                        u64::from(frame_idx),
+                        idr_flags(frame_idx),
+                    )
+                    .expect("encode_picture IBBP");
+                pending.push_back(slot);
+                match outcome {
+                    EncodeOutcome::NeedMoreInput => {
+                        buffered += 1;
+                        assert!(
+                            outputs[slot].lock().is_err(),
+                            "buffered B-frame slot {slot} must refuse to lock before P arrives"
+                        );
+                    }
+                    EncodeOutcome::Ready => {
+                        if pending.len() == 3 {
+                            saw_burst_of_three = true;
+                        }
+                        while let Some(s) = pending.pop_front() {
+                            let pkt = outputs[s]
+                                .lock()
+                                .expect("lock released IBBP bitstream in burst");
+                            assert!(!pkt.data().is_empty(), "released IBBP packet is empty");
+                            packets += 1;
+                        }
+                    }
+                }
+                assert!(pending.len() < RING, "reorder depth exceeded ring");
+            }
+            session.flush_eos().expect("flush_eos IBBP");
+            while let Some(s) = pending.pop_front() {
+                let pkt = outputs[s].lock().expect("lock IBBP bitstream after EOS");
+                assert!(!pkt.data().is_empty(), "IBBP packet after EOS is empty");
+                packets += 1;
+            }
+            assert!(
+                buffered >= 2,
+                "IBBP GOP expected >= 2 NeedMoreInput frames, got {buffered}"
+            );
+            assert!(
+                saw_burst_of_three,
+                "IBBP P-frame Ready must release all 3 pending outputs (B1, B2, P) together"
+            );
+            assert_eq!(
+                packets, num_frames as usize,
+                "IBBP: every frame must yield one packet"
+            );
+        }
+    }
+
+    // Case 2: IPP + lookahead = 4 (frameIntervalP = 1, enableLookahead = 1, lookaheadDepth = 4).
+    {
+        let num_frames = 8u32;
+        const LOOKAHEAD: u16 = 4;
+        let lookahead = usize::from(LOOKAHEAD);
+        const RING: usize = 8;
+        let mut session = EncodeSession::open(&cuda).expect("open NVENC session");
+        let supports_la = session
+            .caps(
+                EncCodec::H264,
+                nv_enc::sys::_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
+            )
+            .expect("caps(SUPPORT_LOOKAHEAD)");
+        if supports_la == 0 {
+            eprintln!("skipped lookahead-4 case: GPU reports SUPPORT_LOOKAHEAD = 0");
+            return;
+        }
+        let mut preset = session
+            .preset_config(EncCodec::H264, Preset::P4, Tuning::HighQuality)
+            .expect("preset_config");
+        preset.set_gop_length(30);
+        preset.set_frame_interval_p(1);
+        preset.raw.rcParams.set_enableLookahead(1);
+        preset.raw.rcParams.lookaheadDepth = LOOKAHEAD;
+        let mut cfg = SessionConfig::new(EncCodec::H264, width, height, 30, 1);
+        cfg.encode_config = Some(preset);
+        session
+            .initialize(&cfg)
+            .expect("initialize lookahead encoder");
+
+        let mut inputs: Vec<InputBuffer> = (0..RING)
+            .map(|_| InputBuffer::new(&session, width, height, BufferFormat::Nv12).expect("input"))
+            .collect();
+        let mut outputs: Vec<OutputBitstream> = (0..RING)
+            .map(|_| OutputBitstream::new(&session).expect("output"))
+            .collect();
+        let mut pending: VecDeque<usize> = VecDeque::new();
+        let mut packets = 0usize;
+
+        for frame_idx in 0..num_frames {
+            let slot = frame_idx as usize;
+            fill_nv12(&mut inputs[slot], width, height, frame_idx);
+            let outcome = session
+                .encode_picture(
+                    EncodeInput::Buffer(&inputs[slot]),
+                    &mut outputs[slot],
+                    frame_idx,
+                    u64::from(frame_idx),
+                    idr_flags(frame_idx),
+                )
+                .expect("encode_picture lookahead");
+            pending.push_back(slot);
+
+            if slot < lookahead {
+                assert_eq!(
+                    outcome,
+                    EncodeOutcome::NeedMoreInput,
+                    "frame {frame_idx} inside initial lookahead window must return NeedMoreInput"
+                );
+                assert!(
+                    outputs[slot].lock().is_err(),
+                    "lookahead-buffered slot {slot} must refuse to lock"
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    EncodeOutcome::Ready,
+                    "frame {frame_idx} once lookahead window is full must return Ready"
+                );
+                while pending.len() > lookahead {
+                    let s = pending.pop_front().expect("pending slot");
+                    let pkt = outputs[s]
+                        .lock()
+                        .expect("lock lookahead-released bitstream");
+                    assert!(
+                        !pkt.data().is_empty(),
+                        "lookahead-released packet {s} is empty"
+                    );
+                    packets += 1;
+                }
+                if frame_idx == u32::from(LOOKAHEAD) {
+                    assert!(
+                        outputs[1].lock().is_err(),
+                        "slot 1 still inside lookahead window must refuse to lock on frame 4 Ready"
+                    );
+                    assert!(
+                        outputs[4].lock().is_err(),
+                        "slot 4 (current Ready frame) still inside lookahead window must refuse to lock"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            pending.len(),
+            lookahead,
+            "lookahead window must still hold 4 buffered slots before EOS"
+        );
+        session.flush_eos().expect("flush_eos lookahead");
+        while let Some(s) = pending.pop_front() {
+            let pkt = outputs[s]
+                .lock()
+                .expect("lock lookahead bitstream after EOS");
+            assert!(
+                !pkt.data().is_empty(),
+                "lookahead packet {s} after EOS is empty"
+            );
+            packets += 1;
+        }
+        assert_eq!(
+            packets, num_frames as usize,
+            "lookahead: every frame must yield one packet"
+        );
+    }
+}

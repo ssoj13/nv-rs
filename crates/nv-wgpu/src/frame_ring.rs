@@ -45,7 +45,9 @@ use crate::VULKAN_SUBMIT_TIMEOUT;
 use crate::buffer::{SharedBuffer, SharedBufferDescriptor, validate_buffer_descriptor};
 use crate::error::{Error, Result};
 use crate::format::aligned_row_pitch;
-use crate::platform::{TEARDOWN_STEP_FAILED, record_drop_failure, wait_for_submission};
+use crate::platform::{
+    StagedSubmitGuard, TEARDOWN_STEP_FAILED, record_drop_failure, wait_submission_bounded,
+};
 use crate::sync::InteropSemaphore;
 
 /// Minimum ring depth (double-buffered so CUDA and `wgpu` can overlap).
@@ -238,17 +240,22 @@ impl RingScheduler {
     }
 
     fn peek_next_cuda(&self) -> Result<(usize, u64)> {
-        if self.depth == 0 || self.slot_wgpu_done.len() != self.depth {
+        if self.depth == 0
+            || self.slot_wgpu_done.len() != self.depth
+            || self.slot_cuda_done.len() != self.depth
+        {
             return Err(Error::InvalidInput("frame ring has no allocated slots"));
         }
         let slot_index = self.cursor % self.depth;
-        let wait_wgpu_done = self.slot_wgpu_done[slot_index];
+        // Wait on the later of the last wgpu consumption and the last CUDA write on this slot so
+        // reusing an unpresented slot on a different CUDA stream still orders after the prior write.
+        let wait_value = self.slot_wgpu_done[slot_index].max(self.slot_cuda_done[slot_index]);
         // Verify a timeline value is available before handing out the slot.
         let _ = self
             .next_timeline
             .checked_add(1)
             .ok_or(Error::InvalidInput("frame ring timeline value overflow"))?;
-        Ok((slot_index, wait_wgpu_done))
+        Ok((slot_index, wait_value))
     }
 
     /// Monotonically consumes the next timeline value *before* calling `InteropSemaphore`
@@ -413,6 +420,7 @@ impl Drop for SharedFrameRing {
             );
             return;
         }
+        let mut timed_out = false;
         if self.sched.highest_submitted > 0 {
             let timeout_ns = u64::try_from(VULKAN_SUBMIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
             if let Err(err) = self
@@ -420,14 +428,39 @@ impl Drop for SharedFrameRing {
                 .wait_on_host(self.sched.highest_submitted, timeout_ns)
             {
                 record_drop_failure("SharedFrameRing::drop(wait_on_host)", &err);
+                if matches!(err, Error::Timeout { .. }) {
+                    // Hung GPU: bound teardown to one timeout instead of multiplying across
+                    // `wait_submission_bounded` and `InteropSemaphore::drop`.
+                    timed_out = true;
+                    self.semaphore.mark_drop_timed_out();
+                }
             }
         }
-        wait_for_submission(
-            &self.device,
-            self.last_submission.take(),
-            "SharedFrameRing::drop(wait_submission)",
-        );
+        if !timed_out
+            && let Some(sub_idx) = self.last_submission.take()
+            && let Err(err) = wait_submission_bounded(
+                &self.device,
+                Some(sub_idx),
+                "SharedFrameRing::drop(wait_submission)",
+            )
+        {
+            record_drop_failure("SharedFrameRing::drop(wait_submission)", &err);
+            if matches!(err, Error::Timeout { .. }) {
+                self.semaphore.mark_drop_timed_out();
+            }
+        }
     }
+}
+
+/// Computes an optional deadline without panicking when `now + timeout` overflows `Instant`.
+fn deadline_for(now: Instant, timeout: Duration) -> Option<Instant> {
+    now.checked_add(timeout)
+}
+
+/// Computes remaining time before `deadline`, falling back to `timeout` when `deadline` overflowed
+/// `Instant` (for example `Duration::MAX`).
+fn remaining_budget(deadline: Option<Instant>, now: Instant, timeout: Duration) -> Duration {
+    deadline.map_or(timeout, |d| d.saturating_duration_since(now))
 }
 
 impl SharedFrameRing {
@@ -542,12 +575,12 @@ impl SharedFrameRing {
                 "CUDA stream context does not match SharedFrameRing owning context",
             ));
         }
-        let (slot_index, wait_wgpu_done) = self.sched.peek_next_cuda()?;
+        let (slot_index, wait_value) = self.sched.peek_next_cuda()?;
         if slot_index >= self.slots.len() {
             return Err(Error::InvalidInput("frame ring has no allocated slots"));
         }
-        if wait_wgpu_done > 0 {
-            self.semaphore.wait_in_cuda(stream, wait_wgpu_done)?;
+        if wait_value > 0 {
+            self.semaphore.wait_in_cuda(stream, wait_value)?;
         }
         Ok(CudaWriteSlot {
             ring: self,
@@ -595,16 +628,12 @@ impl SharedFrameRing {
         // Reserve the timeline value before staging so a failed signal or panicking submit never
         // desynchronizes `sched.next_timeline` from `InteropSemaphore::last_signal`.
         let wgpu_signal = self.sched.reserve_timeline()?;
-        self.semaphore
-            .stage_wait_in_wgpu(queue, ticket.cuda_done_value)?;
-        if let Err(err) = self.semaphore.stage_signal_in_wgpu(queue, wgpu_signal) {
-            if let Err(uerr) = self.semaphore.unstage_wait_in_wgpu(queue) {
-                record_drop_failure("SharedFrameRing::unstage_wait", &uerr);
-            }
-            return Err(err);
-        }
-
-        let sub_idx = queue.submit(std::iter::once(cmd));
+        let sub_idx = {
+            let mut staged = StagedSubmitGuard::new(queue, "SharedFrameRing::present_to_wgpu_with");
+            staged.stage_wait(&self.semaphore, ticket.cuda_done_value)?;
+            staged.stage_signal(&self.semaphore, wgpu_signal)?;
+            queue.submit(std::iter::once(cmd))
+        };
         self.sched.commit_wgpu(ticket.slot_index, wgpu_signal);
         self.last_submission = Some(sub_idx.clone());
         Ok((result, sub_idx))
@@ -683,14 +712,14 @@ impl SharedFrameRing {
                 code: vk::Result::ERROR_DEVICE_LOST,
             });
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_for(Instant::now(), timeout);
         if self.sched.highest_submitted > 0 {
             let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
             self.semaphore
                 .wait_on_host(self.sched.highest_submitted, timeout_ns)?;
         }
         if let Some(sub_idx) = self.last_submission.clone() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = remaining_budget(deadline, Instant::now(), timeout);
             ctx.wait_submission(Some(sub_idx), remaining, "SharedFrameRing::drain")?;
             self.last_submission = None;
         }
@@ -907,6 +936,53 @@ mod tests {
             sched.validate_ticket(active_ticket, layout),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn ring_scheduler_waits_on_unpresented_cuda_write_and_handles_max_timeout() {
+        let mut sched = RingScheduler::new(2);
+
+        // Commit slot 0 and slot 1 from CUDA without presenting slot 0 to wgpu.
+        let (slot0, wait0) = sched.peek_next_cuda().expect("peek slot 0");
+        assert_eq!((slot0, wait0), (0, 0));
+        let cuda0 = sched.reserve_timeline().expect("reserve cuda 0");
+        sched.commit_cuda(slot0, cuda0);
+
+        let (slot1, wait1) = sched.peek_next_cuda().expect("peek slot 1");
+        assert_eq!((slot1, wait1), (1, 0));
+        let cuda1 = sched.reserve_timeline().expect("reserve cuda 1");
+        sched.commit_cuda(slot1, cuda1);
+        let wgpu1 = sched.reserve_timeline().expect("reserve wgpu 1");
+        sched.commit_wgpu(slot1, wgpu1);
+
+        // Wrapping back to unpresented slot 0 must still wait on `slot_cuda_done[0]`.
+        let (slot0_again, wait0_again) = sched.peek_next_cuda().expect("peek slot 0 again");
+        assert_eq!(slot0_again, 0);
+        assert_eq!(wait0_again, cuda0);
+
+        // Advancing past slot 0 to presented slot 1 waits on `max(wgpu1, cuda1) == wgpu1`.
+        let cuda0_next = sched.reserve_timeline().expect("reserve cuda 0 next");
+        sched.commit_cuda(slot0_again, cuda0_next);
+        let (slot1_again, wait1_again) = sched.peek_next_cuda().expect("peek slot 1 again");
+        assert_eq!(slot1_again, 1);
+        assert_eq!(wait1_again, wgpu1);
+
+        // `Duration::MAX` must never panic in `drain`'s deadline calculation.
+        let now = Instant::now();
+        let max_deadline = deadline_for(now, Duration::MAX);
+        assert_eq!(max_deadline, None);
+        assert_eq!(
+            remaining_budget(max_deadline, now, Duration::MAX),
+            Duration::MAX
+        );
+
+        let finite = Duration::from_secs(5);
+        let finite_deadline = deadline_for(now, finite).expect("finite deadline");
+        assert_eq!(remaining_budget(Some(finite_deadline), now, finite), finite);
+        assert_eq!(
+            remaining_budget(Some(now), finite_deadline, finite),
+            Duration::ZERO
+        );
     }
 
     #[test]

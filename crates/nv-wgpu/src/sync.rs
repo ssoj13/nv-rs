@@ -24,12 +24,13 @@
 //!
 //! Used by callers and integration tests to coordinate CUDA streams and `wgpu::Queue`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::{khr, vk};
 use cuda_core::{Context, Stream};
 use nv_cuda_ext::ExternalSemaphore;
+use nv_cuda_ext::teardown::{self, Library};
 #[cfg(windows)]
 use wgpu::hal::api::Dx12;
 use wgpu::hal::api::Vulkan;
@@ -43,8 +44,8 @@ use windows::Win32::{
 use crate::device::{InteropBackend, effective_api_version, verify_device_interop_support};
 use crate::error::{Error, Result};
 use crate::platform::{
-    ExternalSemaphoreKind, export_vk_semaphore, record_drop_failure,
-    vk_external_semaphore_handle_type, wait_submission_bounded,
+    ExternalSemaphoreKind, StagedSubmitGuard, TEARDOWN_STEP_FAILED, export_vk_semaphore,
+    record_drop_failure, vk_external_semaphore_handle_type, wait_submission_bounded,
 };
 
 #[cfg(windows)]
@@ -66,6 +67,9 @@ pub struct InteropSemaphore {
     queues: Mutex<Vec<wgpu::Queue>>,
     /// Highest value signalled through this wrapper.
     last_signal: AtomicU64,
+    /// Set by an owning wrapper (e.g. `SharedFrameRing::drop`) once a teardown wait already timed
+    /// out so `Drop` still unstages from queues but skips multiplying the hung-GPU wait.
+    skip_drop_wait: AtomicBool,
     _device: wgpu::Device,
 }
 
@@ -114,13 +118,31 @@ impl Drop for InteropSemaphore {
         }
         for queue in &queues {
             // A staged entry left behind would make the next `wgpu::Queue::submit` reference a
-            // destroyed semaphore.
-            if let Err(err) = self
-                .unstage_wait_in_wgpu(queue)
-                .and_then(|_| self.unstage_signal_in_wgpu(queue))
-            {
-                record_drop_failure("InteropSemaphore::drop (unstage from wgpu queue)", &err);
+            // destroyed semaphore. Unstage wait and signal independently so an error on one
+            // cannot skip removing the other.
+            if let Err(err) = self.unstage_wait_in_wgpu(queue) {
+                record_drop_failure(
+                    "InteropSemaphore::drop (unstage wait from wgpu queue)",
+                    &err,
+                );
             }
+            if let Err(err) = self.unstage_signal_in_wgpu(queue) {
+                record_drop_failure(
+                    "InteropSemaphore::drop (unstage signal from wgpu queue)",
+                    &err,
+                );
+            }
+        }
+        if std::thread::panicking() {
+            teardown::record(
+                Library::NvWgpu,
+                "InteropSemaphore::drop",
+                TEARDOWN_STEP_FAILED,
+            );
+            return;
+        }
+        if self.skip_drop_wait.load(Ordering::Acquire) {
+            return;
         }
         // Every submission that used this semaphore went through `wgpu::Queue::submit`, so one
         // wait for the most recent submission covers all of them.
@@ -226,6 +248,7 @@ impl InteropSemaphore {
             })),
             queues: Mutex::new(Vec::new()),
             last_signal: AtomicU64::new(initial_value),
+            skip_drop_wait: AtomicBool::new(false),
             _device: device.clone(),
         })
     }
@@ -257,8 +280,16 @@ impl InteropSemaphore {
             native: NativeSemaphore::Dx12 { fence },
             queues: Mutex::new(Vec::new()),
             last_signal: AtomicU64::new(initial_value),
+            skip_drop_wait: AtomicBool::new(false),
             _device: device.clone(),
         })
+    }
+
+    /// Marks that an owning wrapper's teardown wait already timed out, instructing
+    /// [`Drop::drop`] to still unstage from `wgpu` queues but skip blocking on another
+    /// `VULKAN_SUBMIT_TIMEOUT`.
+    pub(crate) fn mark_drop_timed_out(&self) {
+        self.skip_drop_wait.store(true, Ordering::Release);
     }
 
     /// Remembers `queue` so `Drop` can unstage this semaphore from it and wait for its work.
@@ -409,7 +440,8 @@ impl InteropSemaphore {
     /// Immediately flushes a signal (`value`) on `queue` after all previously
     /// staged waits and `wgpu::Queue` writes (`write_buffer` / `write_texture`).
     pub fn signal_from_wgpu(&self, queue: &wgpu::Queue, value: u64) -> Result<()> {
-        self.stage_signal_in_wgpu(queue, value)?;
+        let mut staged = StagedSubmitGuard::new(queue, "InteropSemaphore::signal_from_wgpu");
+        staged.stage_signal(self, value)?;
         queue.submit(core::iter::empty());
         Ok(())
     }

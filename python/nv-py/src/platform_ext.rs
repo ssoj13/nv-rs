@@ -7,12 +7,10 @@
 //!
 //! **Buffers (Linux).** NCCL and cuFile take Python buffers (nv_rs-owned or DLPack imports) as a
 //! byte-typed `DeviceBuffer` over the buffer's own storage ([`byte_span`]: same allocation and
-//! access tracker, no copy); a completion lease (`buf_util::enqueue_leased`) makes each access
-//! exclusive and keeps the memory allocated until the work completes.
-//! **NCCL groups.** Inside `group_start()` / `group_end()` NCCL defers every collective to the
-//! outermost `group_end`, after the call returned. The binding mirrors the per-thread group depth
-//! ([`NCCL_GROUP`]) and holds the leases of each grouped collective until that `group_end` has
-//! queued it, then retains them until the work completes ([`settle_group`]).
+//! access tracker, no copy). `nv-nccl` itself owns completion leasing for NCCL collectives
+//! (including deferring leases and stream retention across `group_start()` / `group_end()` until
+//! the outermost `group_end` queues the work); cuFile sync calls lease their buffer through
+//! `buf_util::enqueue_leased`.
 //! **Mutexes** recover from poisoning (as in `sys_ext`): each guards one handle's ownership.
 
 use std::time::Instant;
@@ -25,14 +23,12 @@ use crate::core::{PyContext, PyDeviceBuffer, PyStream};
 use crate::errors::{ErrorKind, record_and_err};
 
 #[cfg(target_os = "linux")]
-use std::cell::RefCell;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[cfg(target_os = "linux")]
-use cuda_core::{AllocationLease, DeviceBuffer as CudaDeviceBuffer, Stream};
+use cuda_core::{DeviceBuffer as CudaDeviceBuffer, Stream};
 
 #[cfg(target_os = "linux")]
 use crate::buf_util::{Access, check_buf, enqueue_leased};
@@ -67,9 +63,12 @@ fn unsupported_windows(op: &str) -> PyErr {
 py_err_mapper!(map_nccl_err, "nccl", nv_nccl::Error, {
     nv_nccl::Error::Load(_) => ErrorKind::LibraryNotFound,
     nv_nccl::Error::Invalid(_) | nv_nccl::Error::Unsupported(_) => ErrorKind::InvalidArgument,
-    nv_nccl::Error::Driver(_) | nv_nccl::Error::Status { .. } | nv_nccl::Error::Call(_) => {
-        ErrorKind::Cuda
-    }
+    nv_nccl::Error::Driver(e) => match e.0 {
+        cuda_bindings::cudaError_enum_CUDA_ERROR_NOT_READY
+        | cuda_bindings::cudaError_enum_CUDA_ERROR_INVALID_CONTEXT => ErrorKind::InvalidArgument,
+        _ => ErrorKind::Cuda,
+    },
+    nv_nccl::Error::Status { .. } | nv_nccl::Error::Call(_) => ErrorKind::Cuda,
 });
 
 #[cfg(target_os = "linux")]
@@ -104,8 +103,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Validates `buf` for native call `category`/`op` on `stream` and returns a byte-typed
 /// `DeviceBuffer` over its own storage (same allocation and access tracker; nothing is copied or
-/// allocated). The NCCL and cuFile wrappers take such owned spans; exclusivity of the access comes
-/// from the completion lease the caller takes on `buf` (`enqueue_leased`).
+/// allocated). The NCCL and cuFile wrappers take such owned spans; exclusivity of each access
+/// comes from completion leases (`nv-nccl` for NCCL collectives, `enqueue_leased` for cuFile).
 #[cfg(target_os = "linux")]
 fn byte_span(
     category: &str,
@@ -124,32 +123,6 @@ fn byte_span(
         .map_err(|e| record_and_err(category, op, e, ErrorKind::InvalidArgument))
 }
 
-/// Leases of one collective issued inside an open NCCL group, held until the outermost
-/// `group_end` queues the collective (see the module docs).
-#[cfg(target_os = "linux")]
-struct GroupedOp {
-    stream: Arc<Stream>,
-    leases: Vec<AllocationLease>,
-}
-
-#[cfg(target_os = "linux")]
-struct GroupState {
-    depth: usize,
-    ops: Vec<GroupedOp>,
-}
-
-#[cfg(target_os = "linux")]
-thread_local! {
-    /// Mirror of NCCL's per-thread group nesting (`ncclGroupStart` / `ncclGroupEnd`) as entered
-    /// through `nv_rs.nccl.group_start` / `group_end`.
-    static NCCL_GROUP: RefCell<GroupState> = const {
-        RefCell::new(GroupState {
-            depth: 0,
-            ops: Vec::new(),
-        })
-    };
-}
-
 #[cfg(target_os = "linux")]
 fn live_comm<'a>(slot: &'a Option<nv_nccl::Comm>, op: &str) -> PyResult<&'a nv_nccl::Comm> {
     slot.as_ref().ok_or_else(|| {
@@ -160,68 +133,19 @@ fn live_comm<'a>(slot: &'a Option<nv_nccl::Comm>, op: &str) -> PyResult<&'a nv_n
     })
 }
 
-/// Runs collective `run` on `stream` with completion leases on `buffers`.
+/// Runs collective `run` on a live communicator.
 ///
-/// Outside a group the leases cover the queued collective. Inside a group `run` only records the
-/// collective, so a second set of leases is held until the outermost `group_end` (taken even when
-/// `run` failed: NCCL may have recorded part of the work).
+/// Completion leasing (including deferring leases and stream retention across `group_start` /
+/// `group_end`) is owned directly by `nv-nccl`.
 #[cfg(target_os = "linux")]
-fn submit<const N: usize>(
+fn submit(
     comm: &Mutex<Option<nv_nccl::Comm>>,
     op: &'static str,
-    stream: &Arc<Stream>,
-    buffers: [(&PyDeviceBuffer, Access); N],
     run: impl FnOnce(&nv_nccl::Comm) -> nv_nccl::Result<()>,
 ) -> PyResult<()> {
     let guard = lock(comm);
     let comm = live_comm(&guard, op)?;
-    let grouped = NCCL_GROUP.with(|g| g.borrow().depth > 0);
-    let mut ran = false;
-    let queued = enqueue_leased("nccl", op, stream, buffers, || {
-        ran = true;
-        run(comm).map_err(|e| map_nccl_err(op, e))
-    });
-    if !(grouped && ran) {
-        return queued;
-    }
-    let mut held = Ok(());
-    let mut leases = Vec::with_capacity(N);
-    for (buf, access) in buffers {
-        match buf.storage().acquire(stream, access == Access::Write, false) {
-            Ok(lease) => leases.push(lease),
-            Err(e) => {
-                held = held.and(Err(record_and_err("nccl", op, e, ErrorKind::Cuda)));
-            }
-        }
-    }
-    NCCL_GROUP.with(|g| {
-        g.borrow_mut().ops.push(GroupedOp {
-            stream: stream.clone(),
-            leases,
-        })
-    });
-    queued.and(held)
-}
-
-/// Retains the leases of the collectives of a closed outermost group until the work queued on
-/// their streams so far, which now includes those collectives, completes.
-#[cfg(target_os = "linux")]
-fn settle_group(ops: Vec<GroupedOp>) -> PyResult<()> {
-    let mut settled = Ok(());
-    for GroupedOp { stream, leases } in ops {
-        for lease in leases {
-            // On failure `cuda-core` leaks the lease: the memory stays allocated.
-            if let Err(e) = lease.retain_until_complete(&stream) {
-                settled = settled.and(Err(record_and_err(
-                    "nccl",
-                    "group_end",
-                    e,
-                    ErrorKind::Cuda,
-                )));
-            }
-        }
-    }
-    settled
+    run(comm).map_err(|e| map_nccl_err(op, e))
 }
 
 /// Returns the loaded NCCL library version integer (`MAJOR * 10000 + MINOR * 100 + PATCH`).
@@ -284,11 +208,7 @@ fn nccl_unique_id(py: Python<'_>) -> PyResult<Py<PyBytes>> {
 fn nccl_group_start(py: Python<'_>) -> PyResult<()> {
     #[cfg(target_os = "linux")]
     {
-        py.detach(|| {
-            nv_nccl::group_start().map_err(|e| map_nccl_err("group_start", e))?;
-            NCCL_GROUP.with(|g| g.borrow_mut().depth += 1);
-            Ok(())
-        })
+        py.detach(|| nv_nccl::group_start().map_err(|e| map_nccl_err("group_start", e)))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -304,23 +224,7 @@ fn nccl_group_start(py: Python<'_>) -> PyResult<()> {
 fn nccl_group_end(py: Python<'_>) -> PyResult<()> {
     #[cfg(target_os = "linux")]
     {
-        py.detach(|| {
-            let ended = nv_nccl::group_end().map_err(|e| map_nccl_err("group_end", e));
-            let ops = NCCL_GROUP.with(|g| {
-                let mut g = g.borrow_mut();
-                // `ncclGroupEnd` leaves the group even when launching fails; only a call outside
-                // any group changes nothing.
-                g.depth = g.depth.saturating_sub(1);
-                if g.depth == 0 {
-                    std::mem::take(&mut g.ops)
-                } else {
-                    Vec::new()
-                }
-            });
-            // Settled whatever `ncclGroupEnd` returned: part of the group may have been queued.
-            let settled = settle_group(ops);
-            ended.and(settled)
-        })
+        py.detach(|| nv_nccl::group_end().map_err(|e| map_nccl_err("group_end", e)))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -576,13 +480,9 @@ impl PyNcclComm {
             let send_span = byte_span("nccl", "all_reduce", "send", send, s)?;
             let mut recv_span = byte_span("nccl", "all_reduce", "recv", recv, s)?;
             py.detach(|| {
-                submit(
-                    &self.inner,
-                    "all_reduce",
-                    s,
-                    [(send, Access::Read), (recv, Access::Write)],
-                    |c| c.all_reduce(&send_span, &mut recv_span, count, dt, red_op, s),
-                )
+                submit(&self.inner, "all_reduce", |c| {
+                    c.all_reduce(&send_span, &mut recv_span, count, dt, red_op, s)
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -626,19 +526,9 @@ impl PyNcclComm {
                 .transpose()?;
             let mut recv_span = byte_span("nccl", "broadcast", "recv", recv, s)?;
             py.detach(|| {
-                let run = |c: &nv_nccl::Comm| {
+                submit(&self.inner, "broadcast", |c| {
                     c.broadcast(send_span.as_ref(), &mut recv_span, count, dt, root, s)
-                };
-                match send {
-                    Some(b) => submit(
-                        &self.inner,
-                        "broadcast",
-                        s,
-                        [(b, Access::Read), (recv, Access::Write)],
-                        run,
-                    ),
-                    None => submit(&self.inner, "broadcast", s, [(recv, Access::Write)], run),
-                }
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -684,7 +574,7 @@ impl PyNcclComm {
                 .map(|b| byte_span("nccl", "reduce", "recv", b, s))
                 .transpose()?;
             py.detach(|| {
-                let run = |c: &nv_nccl::Comm| {
+                submit(&self.inner, "reduce", |c| {
                     c.reduce(
                         &send_span,
                         recv_span.as_mut(),
@@ -694,17 +584,7 @@ impl PyNcclComm {
                         root,
                         s,
                     )
-                };
-                match recv {
-                    Some(b) => submit(
-                        &self.inner,
-                        "reduce",
-                        s,
-                        [(send, Access::Read), (b, Access::Write)],
-                        run,
-                    ),
-                    None => submit(&self.inner, "reduce", s, [(send, Access::Read)], run),
-                }
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -741,13 +621,9 @@ impl PyNcclComm {
             let send_span = byte_span("nccl", "all_gather", "send", send, s)?;
             let mut recv_span = byte_span("nccl", "all_gather", "recv", recv, s)?;
             py.detach(|| {
-                submit(
-                    &self.inner,
-                    "all_gather",
-                    s,
-                    [(send, Access::Read), (recv, Access::Write)],
-                    |c| c.all_gather(&send_span, &mut recv_span, send_count, dt, s),
-                )
+                submit(&self.inner, "all_gather", |c| {
+                    c.all_gather(&send_span, &mut recv_span, send_count, dt, s)
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -790,13 +666,9 @@ impl PyNcclComm {
             let send_span = byte_span("nccl", "reduce_scatter", "send", send, s)?;
             let mut recv_span = byte_span("nccl", "reduce_scatter", "recv", recv, s)?;
             py.detach(|| {
-                submit(
-                    &self.inner,
-                    "reduce_scatter",
-                    s,
-                    [(send, Access::Read), (recv, Access::Write)],
-                    |c| c.reduce_scatter(&send_span, &mut recv_span, recv_count, dt, red_op, s),
-                )
+                submit(&self.inner, "reduce_scatter", |c| {
+                    c.reduce_scatter(&send_span, &mut recv_span, recv_count, dt, red_op, s)
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -832,13 +704,9 @@ impl PyNcclComm {
             let s = &stream.inner;
             let send_span = byte_span("nccl", "send", "send", send, s)?;
             py.detach(|| {
-                submit(
-                    &self.inner,
-                    "send",
-                    s,
-                    [(send, Access::Read)],
-                    |c| c.send(&send_span, count, dt, peer, s),
-                )
+                submit(&self.inner, "send", |c| {
+                    c.send(&send_span, count, dt, peer, s)
+                })
             })?;
             diag::record_event(
                 Level::Info,
@@ -874,13 +742,9 @@ impl PyNcclComm {
             let s = &stream.inner;
             let mut recv_span = byte_span("nccl", "recv", "recv", recv, s)?;
             py.detach(|| {
-                submit(
-                    &self.inner,
-                    "recv",
-                    s,
-                    [(recv, Access::Write)],
-                    |c| c.recv(&mut recv_span, count, dt, peer, s),
-                )
+                submit(&self.inner, "recv", |c| {
+                    c.recv(&mut recv_span, count, dt, peer, s)
+                })
             })?;
             diag::record_event(
                 Level::Info,

@@ -37,7 +37,7 @@ static __forceinline__ __device__ float sanitize_radiance(float v) {
 }
 
 static __forceinline__ __device__ float sanitize_f16_composite(float v) {
-    if (isnan(v) || v <= 0.0f) {
+    if (!isfinite(v) || v <= 0.0f) {
         return 0.0f;
     }
     return fminf(v, 65504.0f);

@@ -394,13 +394,19 @@ impl PictureType {
 /// Successful result of [`EncodeSession::encode_picture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeOutcome {
-    /// Encoded data is ready: lock every output bitstream still pending from earlier
-    /// [`Self::NeedMoreInput`] submissions, then this call's output, in submission order.
+    /// Encoded data is ready: lock every output bitstream released from the reorder/lookahead
+    /// window in submission order.
+    ///
+    /// When lookahead is disabled (`lookaheadDepth == 0`), all previously buffered
+    /// [`Self::NeedMoreInput`] outputs and this call's output are released together in submission
+    /// order. When lookahead is enabled (`enableLookahead != 0`), NVENC keeps the newest
+    /// `lookaheadDepth` submitted outputs (including this call's output) buffered until later
+    /// `Ready` submissions advance the window or [`EncodeSession::flush_eos`] drains them.
     Ready,
-    /// `NV_ENC_ERR_NEED_MORE_INPUT`: the frame was accepted and buffered for B-frame reordering.
-    /// Do not lock this call's output bitstream yet (it refuses with [`Error::Invalid`]); keep its
-    /// input surface alive (see [`EncodeInput`]) and submit the next frame with another output
-    /// bitstream, or call [`EncodeSession::flush_eos`].
+    /// `NV_ENC_ERR_NEED_MORE_INPUT`: the frame was accepted and buffered for B-frame or lookahead
+    /// reordering. Do not lock this call's output bitstream yet (it refuses with
+    /// [`Error::Invalid`]); keep its input surface alive (see [`EncodeInput`]) and submit the
+    /// next frame with another output bitstream, or call [`EncodeSession::flush_eos`].
     NeedMoreInput,
 }
 
@@ -592,28 +598,43 @@ pub struct PacketInfo {
     pub size_bytes: usize,
 }
 
-/// FIFO release tracker for frames buffered by B-frame / lookahead reordering
+/// Release tracker for frames buffered by B-frame and lookahead reordering
 /// (`NV_ENC_ERR_NEED_MORE_INPUT`).
 ///
-/// Invariant: `released_seq <= submitted_seq`. Every `NeedMoreInput` assigns the next sequence
-/// number (`submitted_seq`); each subsequent `Ready` unlocks at most one pending buffered frame
-/// in FIFO order, and `flush_eos` unlocks all remaining buffered frames.
+/// Invariant: `released_seq <= submitted_seq`. Every `encode_picture` submission advances
+/// `submitted_seq` by one:
+/// - `NeedMoreInput` leaves `released_seq` unchanged and marks the output pending at `seq`.
+/// - `Ready` advances `released_seq` to `max(released_seq, submitted_seq.saturating_sub(lookahead_depth))`.
+///   With `lookahead_depth == 0` (IPP, IBP, IBBP), `Ready` releases all pending B-frame outputs
+///   plus the current frame in one burst; with `lookahead_depth > 0`, it releases only outputs
+///   that exited the lookahead window while keeping the newest `lookahead_depth` outputs
+///   (including the current `Ready` submission's output) blocked until later `Ready` calls or
+///   `flush_eos`.
+/// - `flush_eos` sets `released_seq = submitted_seq`, releasing all remaining buffered outputs.
 #[derive(Default, Debug)]
 struct ReorderQueue {
     submitted_seq: u64,
     released_seq: u64,
+    lookahead_depth: u64,
 }
 
 impl ReorderQueue {
+    fn configure(&mut self, lookahead_depth: u64) {
+        self.lookahead_depth = lookahead_depth;
+    }
+
     fn on_need_more_input(&mut self) -> u64 {
         self.submitted_seq = self.submitted_seq.saturating_add(1);
         self.submitted_seq
     }
 
-    fn on_ready(&mut self) {
-        if self.released_seq < self.submitted_seq {
-            self.released_seq += 1;
+    fn on_ready(&mut self) -> u64 {
+        self.submitted_seq = self.submitted_seq.saturating_add(1);
+        let target = self.submitted_seq.saturating_sub(self.lookahead_depth);
+        if target > self.released_seq {
+            self.released_seq = target;
         }
+        self.submitted_seq
     }
 
     fn on_flush_eos(&mut self) {
@@ -816,6 +837,15 @@ impl EncodeSession {
             let status = unsafe { init_fn(this.raw, &mut params) };
             check("nvEncInitializeEncoder", status, Some(this.raw), this.list)?;
         }
+        let lookahead_depth = cfg
+            .encode_config
+            .as_ref()
+            .filter(|ec| ec.raw.rcParams.enableLookahead() != 0)
+            .map_or(0u64, |ec| u64::from(ec.raw.rcParams.lookaheadDepth));
+        this.reorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .configure(lookahead_depth);
         this.initialized = true;
         Ok(())
     }
@@ -924,11 +954,9 @@ impl EncodeSession {
         let outcome = encode_outcome(status, Some(self.raw), self.list)?;
         match outcome {
             EncodeOutcome::Ready => {
-                self.reorder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .on_ready();
-                output.buffered_seq = None;
+                let mut q = self.reorder.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = q.on_ready();
+                output.buffered_seq = if q.is_released(seq) { None } else { Some(seq) };
             }
             EncodeOutcome::NeedMoreInput => {
                 let seq = self
@@ -1427,8 +1455,8 @@ impl OutputBitstream {
 
     /// Locks the bitstream buffer, blocking until hardware encoding finishes, and returns an RAII guard.
     ///
-    /// Fails with [`Error::Invalid`] while the buffer holds a frame reported as
-    /// [`EncodeOutcome::NeedMoreInput`] that no later `Ready` submission or EOS has released
+    /// Fails with [`Error::Invalid`] while the buffer holds a frame still buffered for B-frame or
+    /// lookahead reordering that no later `Ready` submission or EOS has released
     /// (`nvEncodeAPI.h`: the client "cannot call ::NvEncLockBitstream()" on such a buffer).
     pub fn lock(&mut self) -> Result<BitstreamLock<'_>> {
         if let Some(seq) = self.buffered_seq
@@ -1440,7 +1468,7 @@ impl OutputBitstream {
                 .is_released(seq)
         {
             return Err(Error::Invalid(
-                "output bitstream holds a frame buffered for B-frame reordering; submit more frames or flush_eos first",
+                "output bitstream holds a frame buffered for B-frame or lookahead reordering; submit more frames or flush_eos first",
             ));
         }
         self.session.cuda.bind_to_thread()?;
@@ -1735,40 +1763,67 @@ mod tests {
 
     #[test]
     fn reorder_queue_unlocks_multi_bframe_outputs_in_fifo_order() {
+        // (a) lookahead_depth = 0 with 2 B-frames (IBBP): a Ready P-frame releases all buffered
+        // B-frames plus itself in one burst, and never pre-unlocks later NeedMoreInput frames.
         let mut q = ReorderQueue::default();
+        let f0 = q.on_ready();
+        assert!(q.is_released(f0));
 
-        // Leading Ready (e.g. initial I-frame) must never pre-unlock later buffered B-frames.
-        q.on_ready();
         let b1 = q.on_need_more_input();
         let b2 = q.on_need_more_input();
-        let b3 = q.on_need_more_input();
         assert!(!q.is_released(b1));
         assert!(!q.is_released(b2));
-        assert!(!q.is_released(b3));
 
-        // First Ready unlocks only the oldest buffered frame (b1), not b2 or b3.
-        q.on_ready();
+        let p3 = q.on_ready();
         assert!(q.is_released(b1));
-        assert!(!q.is_released(b2));
-        assert!(!q.is_released(b3));
-
-        // Second Ready unlocks b2 while b3 remains pending.
-        q.on_ready();
         assert!(q.is_released(b2));
-        assert!(!q.is_released(b3));
+        assert!(q.is_released(p3));
 
-        // flush_eos unlocks all remaining buffered outputs at once.
+        // Trailing NeedMoreInput stays blocked until flush_eos, and a later NeedMoreInput after
+        // flush_eos stays blocked until a subsequent Ready or flush_eos.
         let b4 = q.on_need_more_input();
-        assert!(!q.is_released(b3));
         assert!(!q.is_released(b4));
         q.on_flush_eos();
-        assert!(q.is_released(b3));
         assert!(q.is_released(b4));
-
-        // A later NeedMoreInput after flush_eos is still blocked until a new Ready or flush_eos.
         let b5 = q.on_need_more_input();
         assert!(!q.is_released(b5));
-        q.on_ready();
+        let p6 = q.on_ready();
         assert!(q.is_released(b5));
+        assert!(q.is_released(p6));
+
+        // (b) lookahead_depth = 4: Ready releases only frames that exited the 4-frame lookahead
+        // window, keeping the newest 4 outputs (including the Ready call's own output) blocked
+        // until later Ready calls or flush_eos.
+        let mut la = ReorderQueue::default();
+        la.configure(4);
+        let s0 = la.on_need_more_input();
+        let s1 = la.on_need_more_input();
+        let s2 = la.on_need_more_input();
+        let s3 = la.on_need_more_input();
+        for s in [s0, s1, s2, s3] {
+            assert!(!la.is_released(s));
+        }
+
+        let s4 = la.on_ready();
+        assert!(la.is_released(s0));
+        for s in [s1, s2, s3, s4] {
+            assert!(!la.is_released(s));
+        }
+
+        let s5 = la.on_need_more_input();
+        assert!(!la.is_released(s1));
+        assert!(!la.is_released(s5));
+
+        let s6 = la.on_ready();
+        assert!(la.is_released(s1));
+        assert!(la.is_released(s2));
+        for s in [s3, s4, s5, s6] {
+            assert!(!la.is_released(s));
+        }
+
+        la.on_flush_eos();
+        for s in [s3, s4, s5, s6] {
+            assert!(la.is_released(s));
+        }
     }
 }

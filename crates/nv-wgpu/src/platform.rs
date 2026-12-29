@@ -617,6 +617,57 @@ pub(crate) fn queue_backend_kind(queue: &wgpu::Queue) -> wgpu::Backend {
     wgpu::Backend::Noop
 }
 
+/// RAII guard that removes any still-staged wait/signal semaphore from `queue` on scope exit.
+///
+/// Why: `unstage_{wait,signal}_in_wgpu` is a cheap `Ok(false)` no-op once `wgpu::Queue::submit`
+/// drains the staged entries into the HAL submit. Letting this guard drop on both normal return
+/// and unwind cleans up dangling staged semaphores if `stage_signal_in_wgpu` fails, if
+/// `queue.submit` panics before reaching the HAL, or if the HAL returns without consuming them.
+pub(crate) struct StagedSubmitGuard<'a> {
+    queue: &'a wgpu::Queue,
+    wait: Option<&'a InteropSemaphore>,
+    signal: Option<&'a InteropSemaphore>,
+    label: &'static str,
+}
+
+impl<'a> StagedSubmitGuard<'a> {
+    pub(crate) fn new(queue: &'a wgpu::Queue, label: &'static str) -> Self {
+        Self {
+            queue,
+            wait: None,
+            signal: None,
+            label,
+        }
+    }
+
+    pub(crate) fn stage_wait(&mut self, sem: &'a InteropSemaphore, value: u64) -> Result<()> {
+        sem.stage_wait_in_wgpu(self.queue, value)?;
+        self.wait = Some(sem);
+        Ok(())
+    }
+
+    pub(crate) fn stage_signal(&mut self, sem: &'a InteropSemaphore, value: u64) -> Result<()> {
+        sem.stage_signal_in_wgpu(self.queue, value)?;
+        self.signal = Some(sem);
+        Ok(())
+    }
+}
+
+impl Drop for StagedSubmitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(wait) = self.wait
+            && let Err(err) = wait.unstage_wait_in_wgpu(self.queue)
+        {
+            record_drop_failure(self.label, &err);
+        }
+        if let Some(signal) = self.signal
+            && let Err(err) = signal.unstage_signal_in_wgpu(self.queue)
+        {
+            record_drop_failure(self.label, &err);
+        }
+    }
+}
+
 /// Flushes optional staged wait and signal operations through `wgpu::Queue::submit(empty)`
 /// so `wgpu`'s pending writes flush first and `wait` executes before `signal`.
 pub(crate) fn flush_wgpu_wait_signal(
@@ -624,18 +675,12 @@ pub(crate) fn flush_wgpu_wait_signal(
     wait: Option<(&InteropSemaphore, u64)>,
     signal: Option<(&InteropSemaphore, u64)>,
 ) -> Result<()> {
+    let mut staged = StagedSubmitGuard::new(queue, "flush_wgpu_wait_signal");
     if let Some((sem, val)) = wait {
-        sem.stage_wait_in_wgpu(queue, val)?;
+        staged.stage_wait(sem, val)?;
     }
-    if let Some((sem, val)) = signal
-        && let Err(err) = sem.stage_signal_in_wgpu(queue, val)
-    {
-        if let Some((waited, _)) = wait
-            && let Err(uerr) = waited.unstage_wait_in_wgpu(queue)
-        {
-            record_drop_failure("flush_wgpu_wait_signal::unstage_wait", &uerr);
-        }
-        return Err(err);
+    if let Some((sem, val)) = signal {
+        staged.stage_signal(sem, val)?;
     }
     if wait.is_some() || signal.is_some() {
         queue.submit(core::iter::empty());
@@ -687,18 +732,12 @@ pub(crate) fn submit_vulkan_raw<R>(
         }
     };
     let commands = encoder.finish();
+    let mut staged = StagedSubmitGuard::new(queue, "submit_vulkan_raw");
     if let Some((sem, val)) = wait {
-        sem.stage_wait_in_wgpu(queue, val)?;
+        staged.stage_wait(sem, val)?;
     }
-    if let Some((sem, val)) = signal
-        && let Err(err) = sem.stage_signal_in_wgpu(queue, val)
-    {
-        if let Some((waited, _)) = wait
-            && let Err(uerr) = waited.unstage_wait_in_wgpu(queue)
-        {
-            record_drop_failure("submit_vulkan_raw::unstage_wait", &uerr);
-        }
-        return Err(err);
+    if let Some((sem, val)) = signal {
+        staged.stage_signal(sem, val)?;
     }
     let index = queue.submit([commands]);
     Ok((value, index))

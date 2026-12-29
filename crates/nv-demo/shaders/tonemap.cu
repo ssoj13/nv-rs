@@ -1,7 +1,7 @@
 // CUDA tonemapping, HDR10 scRGB grading, and DLSS-RR FP16 AOV packing kernels for `nv-demo`.
 
 static __forceinline__ __device__ float sanitize_range(float v, float lo, float hi) {
-    if (!(v == v)) return 0.0f;
+    if (!isfinite(v)) return 0.0f;
     return fmaxf(lo, fminf(hi, v));
 }
 

@@ -8,8 +8,12 @@ use cuda_core::{Context, DeviceBuffer, Stream};
 use nv_cuda_ext::same_context;
 
 #[cfg(target_os = "linux")]
+use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::ffi::c_void;
 
+#[cfg(target_os = "linux")]
+use cuda_core::{AllocationLease, RawDeviceBuffer};
 #[cfg(target_os = "linux")]
 use nv_cuda_ext::lease::{Access, enqueue_leased_slice};
 
@@ -87,10 +91,117 @@ pub enum AsyncState {
     Failed(NcclStatus),
 }
 
+/// Tracks per-thread `ncclGroupStart` / `ncclGroupEnd` nesting depth and buffers deferred
+/// per-collective payloads until the outermost `ncclGroupEnd`.
+#[cfg(any(target_os = "linux", test))]
+struct GroupTracker<T> {
+    depth: usize,
+    ops: Vec<T>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> GroupTracker<T> {
+    const fn new() -> Self {
+        Self {
+            depth: 0,
+            ops: Vec::new(),
+        }
+    }
+
+    fn enter(&mut self) {
+        self.depth += 1;
+    }
+
+    fn is_grouped(&self) -> bool {
+        self.depth > 0
+    }
+
+    fn push(&mut self, op: T) {
+        self.ops.push(op);
+    }
+
+    /// Leaves one group nesting level and returns all buffered operations when the outermost
+    /// group closes.
+    fn leave(&mut self) -> Vec<T> {
+        // `ncclGroupEnd` leaves the group even when launching fails; only a call outside any
+        // group changes nothing.
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            std::mem::take(&mut self.ops)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Stream and completion leases of one collective issued inside an open NCCL group, held until
+/// the outermost `ncclGroupEnd` launches the collective.
+#[cfg(target_os = "linux")]
+struct GroupedOp {
+    stream: Arc<Stream>,
+    leases: Vec<AllocationLease>,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Per-thread NCCL group nesting (`ncclGroupStart` / `ncclGroupEnd`) and deferred completion
+    /// leases for collectives whose kernel launch is delayed until the outermost `ncclGroupEnd`.
+    static NCCL_GROUP: RefCell<GroupTracker<GroupedOp>> =
+        const { RefCell::new(GroupTracker::new()) };
+}
+
+/// Retires deferred leases for a closed outermost group, recording every driver error onto its
+/// stream's CUDA context (used in `Drop` and when `ncclGroupEnd` already returned a primary error).
+#[cfg(target_os = "linux")]
+fn retain_grouped_ops_to_ctx(ops: Vec<GroupedOp>) {
+    for GroupedOp { stream, leases } in ops {
+        for lease in leases {
+            // On failure `cuda-core` leaks the lease rather than freeing memory still in use.
+            if let Err(err) = lease.retain_until_complete(&stream) {
+                stream.context().record_err::<()>(Err(err));
+            }
+        }
+    }
+}
+
+/// RAII guard that pushes deferred leases into [`NCCL_GROUP`] even if the FFI enqueue call fails
+/// or unwinds, so `GroupGuard::drop` or `group_end` always retains them after `ncclGroupEnd`.
+#[cfg(target_os = "linux")]
+struct DeferGroupLeasesOnDrop {
+    stream: Arc<Stream>,
+    leases: Option<Vec<AllocationLease>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DeferGroupLeasesOnDrop {
+    fn drop(&mut self) {
+        let mut leases = self.leases.take();
+        let pushed = NCCL_GROUP
+            .try_with(|g| {
+                if let Some(leases) = leases.take() {
+                    g.borrow_mut().push(GroupedOp {
+                        stream: Arc::clone(&self.stream),
+                        leases,
+                    });
+                }
+            })
+            .is_ok();
+        if !pushed && let Some(leases) = leases {
+            for lease in leases {
+                if let Err(err) = lease.retain_until_complete(&self.stream) {
+                    self.stream.context().record_err::<()>(Err(err));
+                }
+            }
+        }
+    }
+}
+
 /// RAII guard for a fused NCCL group (`ncclGroupStart` / `ncclGroupEnd`).
 ///
-/// Dropping an unclosed guard automatically invokes `ncclGroupEnd` without panicking; any
-/// non-success status during `Drop` is recorded in `nv_cuda_ext::teardown` under `Library::Nccl`.
+/// Dropping an unclosed guard automatically invokes `ncclGroupEnd` without panicking and retires
+/// any deferred buffer leases once the outermost group closes; any non-success NCCL status during
+/// `Drop` is recorded in `nv_cuda_ext::teardown` under `Library::Nccl`, and any lease-retirement
+/// driver error is recorded on the owning stream's [`Context`].
 /// Call [`GroupGuard::finish`] to observe any group-end error directly. Ending the group launches
 /// every operation enqueued in it so far, so on an error path the peers must still post matching
 /// operations, or the communicators must be aborted.
@@ -131,18 +242,27 @@ impl Drop for GroupGuard {
                 // thread-local NCCL group is active on this thread.
                 let status = unsafe { nv_nccl_sys::ncclGroupEnd() };
                 record_teardown("ncclGroupEnd", status);
+                let ops = NCCL_GROUP.with(|g| g.borrow_mut().leave());
+                // Retain deferred leases even when `ncclGroupEnd` failed: partial collectives may
+                // have been queued.
+                retain_grouped_ops_to_ctx(ops);
             }
         }
     }
 }
 
 /// Begins a fused NCCL operation group (`ncclGroupStart`).
+///
+/// Collectives enqueued inside an open group hold their operand leases and owning streams in
+/// thread-local state until the matching outermost [`group_end`] launches them.
 pub fn group_start() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         nv_nccl_sys::load()?;
         // SAFETY: `ncclGroupStart` takes no arguments and toggles thread-local group nesting.
-        check("ncclGroupStart", unsafe { nv_nccl_sys::ncclGroupStart() })
+        check("ncclGroupStart", unsafe { nv_nccl_sys::ncclGroupStart() })?;
+        NCCL_GROUP.with(|g| g.borrow_mut().enter());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -151,12 +271,34 @@ pub fn group_start() -> Result<()> {
 }
 
 /// Ends a fused NCCL operation group (`ncclGroupEnd`).
+///
+/// When the outermost group on the calling thread closes, every deferred buffer lease collected
+/// inside the group is retired onto its collective's stream via `retain_until_complete` (even if
+/// `ncclGroupEnd` reports an error, because partial collectives may have been queued).
 pub fn group_end() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         nv_nccl_sys::load()?;
         // SAFETY: `ncclGroupEnd` ends the innermost thread-local NCCL group.
-        check("ncclGroupEnd", unsafe { nv_nccl_sys::ncclGroupEnd() })
+        let ended = check("ncclGroupEnd", unsafe { nv_nccl_sys::ncclGroupEnd() });
+        let ops = NCCL_GROUP.with(|g| g.borrow_mut().leave());
+        if ended.is_err() {
+            retain_grouped_ops_to_ctx(ops);
+            return ended;
+        }
+        let mut retained: Result<()> = Ok(());
+        for GroupedOp { stream, leases } in ops {
+            for lease in leases {
+                if let Err(err) = lease.retain_until_complete(&stream) {
+                    if retained.is_err() {
+                        stream.context().record_err::<()>(Err(err));
+                    } else {
+                        retained = Err(Error::Driver(err));
+                    }
+                }
+            }
+        }
+        ended.and(retained)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -225,19 +367,40 @@ fn check_elem_span(count: usize, dtype: DataType, bytes: usize, label: &'static 
 
 #[cfg(target_os = "linux")]
 fn enqueue_nccl(
-    stream: &Stream,
-    send: Option<&cuda_core::RawDeviceBuffer>,
-    recv: Option<&cuda_core::RawDeviceBuffer>,
+    stream: &Arc<Stream>,
+    send: Option<&RawDeviceBuffer>,
+    recv: Option<&RawDeviceBuffer>,
     enqueue: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    match (send, recv) {
-        (Some(s), Some(r)) => {
-            enqueue_leased_slice(stream, &[(s, Access::Read), (r, Access::Write)], enqueue)
-        }
-        (Some(s), None) => enqueue_leased_slice(stream, &[(s, Access::Read)], enqueue),
-        (None, Some(r)) => enqueue_leased_slice(stream, &[(r, Access::Write)], enqueue),
-        (None, None) => enqueue_leased_slice(stream, &[], enqueue),
+    let grouped = NCCL_GROUP.with(|g| g.borrow().is_grouped());
+    if !grouped {
+        return match (send, recv) {
+            (Some(s), Some(r)) => {
+                enqueue_leased_slice(stream, &[(s, Access::Read), (r, Access::Write)], enqueue)
+            }
+            (Some(s), None) => enqueue_leased_slice(stream, &[(s, Access::Read)], enqueue),
+            (None, Some(r)) => enqueue_leased_slice(stream, &[(r, Access::Write)], enqueue),
+            (None, None) => enqueue_leased_slice(stream, &[], enqueue),
+        };
     }
+
+    // Inside `ncclGroupStart`..`ncclGroupEnd`, NCCL defers kernel launches until the outermost
+    // `ncclGroupEnd`. Acquire all leases before running `enqueue` (if a later acquire or context
+    // bind fails, earlier leases drop cleanly without queuing work), then defer both the `Arc<Stream>`
+    // and leases into `NCCL_GROUP` on drop so `ncclGroupEnd` always retires them onto `stream`.
+    let mut leases = Vec::with_capacity(usize::from(send.is_some()) + usize::from(recv.is_some()));
+    if let Some(s) = send {
+        leases.push(s.acquire(stream, false, false)?);
+    }
+    if let Some(r) = recv {
+        leases.push(r.acquire(stream, true, false)?);
+    }
+    stream.context().bind_to_thread()?;
+    let _defer = DeferGroupLeasesOnDrop {
+        stream: Arc::clone(stream),
+        leases: Some(leases),
+    };
+    enqueue()
 }
 
 impl Comm {
@@ -539,7 +702,7 @@ impl Comm {
         count: usize,
         dtype: DataType,
         op: RedOp,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -603,7 +766,7 @@ impl Comm {
         count: usize,
         dtype: DataType,
         op: RedOp,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()> {
         same_ctx(stream, &self.ctx)?;
         if !same_context(buf.context(), &self.ctx) {
@@ -660,7 +823,7 @@ impl Comm {
         count: usize,
         dtype: DataType,
         root: usize,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -756,7 +919,7 @@ impl Comm {
         dtype: DataType,
         op: RedOp,
         root: usize,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -843,7 +1006,7 @@ impl Comm {
         recv: &mut DeviceBuffer<R>,
         send_count: usize,
         dtype: DataType,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -907,7 +1070,7 @@ impl Comm {
         recv_count: usize,
         dtype: DataType,
         op: RedOp,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -972,7 +1135,7 @@ impl Comm {
         count: usize,
         dtype: DataType,
         peer: usize,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         S: DeviceSpan + ?Sized,
@@ -1029,7 +1192,7 @@ impl Comm {
         count: usize,
         dtype: DataType,
         peer: usize,
-        stream: &Stream,
+        stream: &Arc<Stream>,
     ) -> Result<()>
     where
         R: Sized,
@@ -1152,5 +1315,35 @@ mod tests {
         struct IsSync;
         impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
         <GroupGuard as AmbiguousIfSync<_>>::check();
+    }
+
+    #[test]
+    fn t0_group_tracker_depth_and_deferred_ops() {
+        let mut tracker: GroupTracker<u32> = GroupTracker::new();
+        assert!(!tracker.is_grouped());
+        // Leaving outside any group is a safe no-op.
+        assert!(tracker.leave().is_empty());
+        assert!(!tracker.is_grouped());
+
+        // Outer group starts; nested inner group buffers ops until the outermost leave().
+        tracker.enter();
+        assert!(tracker.is_grouped());
+        tracker.push(1);
+
+        tracker.enter();
+        assert!(tracker.is_grouped());
+        tracker.push(2);
+        tracker.push(3);
+
+        // Inner leave decrements depth (2 -> 1) without releasing deferred ops.
+        assert!(tracker.leave().is_empty());
+        assert!(tracker.is_grouped());
+
+        tracker.push(4);
+
+        // Outermost leave (1 -> 0) returns all buffered ops in enqueue order and clears state.
+        assert_eq!(tracker.leave(), vec![1, 2, 3, 4]);
+        assert!(!tracker.is_grouped());
+        assert!(tracker.leave().is_empty());
     }
 }

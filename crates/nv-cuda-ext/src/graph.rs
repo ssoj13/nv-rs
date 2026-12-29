@@ -658,6 +658,23 @@ impl Graph {
         })
     }
 
+    /// Internal unlocked implementation of [`Self::add_kernel_node`]; caller must hold
+    /// `self.owner.lock_graph_idle()`.
+    unsafe fn add_kernel_node_locked(
+        &self,
+        deps: &[GraphNode],
+        params: &sys::CUDA_KERNEL_NODE_PARAMS,
+    ) -> Result<GraphNode, DriverError> {
+        self.owner.ctx.bind_to_thread()?;
+        let mut node: sys::CUgraphNode = std::ptr::null_mut();
+        // SAFETY: upheld by caller contract.
+        unsafe {
+            sys::cuGraphAddKernelNode_v2(&mut node, self.raw, deps_ptr(deps), deps.len(), params)
+        }
+        .result()?;
+        Ok(GraphNode { raw: node })
+    }
+
     /// Adds a kernel node (`cuGraphAddKernelNode_v2`).
     ///
     /// # Safety
@@ -671,14 +688,8 @@ impl Graph {
         params: &sys::CUDA_KERNEL_NODE_PARAMS,
     ) -> Result<GraphNode, DriverError> {
         let _guard = self.owner.lock_graph_idle()?;
-        self.owner.ctx.bind_to_thread()?;
-        let mut node: sys::CUgraphNode = std::ptr::null_mut();
-        // SAFETY: upheld by caller contract.
-        unsafe {
-            sys::cuGraphAddKernelNode_v2(&mut node, self.raw, deps_ptr(deps), deps.len(), params)
-        }
-        .result()?;
-        Ok(GraphNode { raw: node })
+        // SAFETY: `_guard` holds `self.owner.lock_graph_idle()`; caller upholds `params` contract.
+        unsafe { self.add_kernel_node_locked(deps, params) }
     }
 
     /// Adds a 3D memcpy node (`cuGraphAddMemcpyNode`).
@@ -820,18 +831,20 @@ impl CaptureGuard<'_, '_> {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         let _guard = self.graph.owner.lock_graph();
-        // Once attempted, end must not be repeated and sibling handles may operate again.
+        // Once attempted, end must not be repeated even if binding or ending fails.
         self.active = false;
-        self.graph.owner.capturing.store(false, Ordering::Release);
         // bind_to_thread checks the sticky error before binding. Preserve it
         // separately so it cannot prevent the matching cuStreamEndCapture.
         let pending = self.graph.owner.ctx.check_err();
         if let Err(error) = self.graph.owner.ctx.bind_to_thread() {
+            // Keep `capturing` set: `cuStreamEndCapture` never ran, so sibling `Graph` handles
+            // must remain blocked from mutating or instantiating an actively capturing graph.
             return pending.and(Err(error));
         }
         let mut out_graph: sys::CUgraph = std::ptr::null_mut();
         // SAFETY: `self.stream` is actively capturing into `self.graph` on this thread.
         let ended = unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut out_graph) };
+        self.graph.owner.capturing.store(false, Ordering::Release);
         pending.and(ended.result())
     }
 }
@@ -1103,10 +1116,16 @@ impl SlotPredicateKernels {
             kern: std::ptr::null_mut(),
             ctx: std::ptr::null_mut(),
         };
-        // SAFETY: `raw_func` belongs to `self.ctx == graph.context()`, `kernel_params` matches the
-        // exact PTX entry signature and is copied by `cuGraphAddKernelNode_v2` before return, and
-        // every referenced allocation is retained on `graph.owner` and leased during `launch`.
-        let node = unsafe { graph.add_kernel_node(deps, &params) }?;
+        // Hold `lock_graph_idle` across both node insertion and module/buffer retention so a
+        // concurrent `Graph::instantiate()` or `GraphExec::update()` cannot observe the new
+        // kernel node before its backing `Module` and `RawDeviceBuffer`s are recorded in
+        // `graph.owner` (lock order: `owner.lock` -> `owner.retained_*`).
+        let _guard = graph.owner.lock_graph_idle()?;
+        // SAFETY: `_guard` holds `graph.owner.lock_graph_idle()`, `raw_func` belongs to
+        // `self.ctx == graph.context()`, `kernel_params` matches the exact PTX entry signature
+        // and is copied by `cuGraphAddKernelNode_v2` before return, and every referenced
+        // allocation is retained on `graph.owner` before releasing `_guard`.
+        let node = unsafe { graph.add_kernel_node_locked(deps, &params) }?;
         graph.owner.retain_module(&self.module);
         for &(buf, write) in buffers {
             graph.owner.retain_buffer(buf, write);

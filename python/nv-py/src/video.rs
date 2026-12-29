@@ -824,8 +824,15 @@ impl PyNvencEncoder {
                 },
             );
             if let Err(e) = submitted {
-                // The frame was not accepted: `input` unmaps and releases it on drop.
-                st.spare.push(output);
+                if outcome.is_some() {
+                    // `nvEncEncodePicture` accepted the frame before lease retirement failed:
+                    // keep `input` mapped and `output` in `pending` rather than `spare`.
+                    st.frame_idx = st.frame_idx.wrapping_add(1);
+                    st.pending.push_back(PendingFrame { input, output });
+                } else {
+                    // The frame was not accepted: `input` unmaps and releases it on drop.
+                    st.spare.push(output);
+                }
                 return Err(e);
             }
             st.frame_idx = st.frame_idx.wrapping_add(1);

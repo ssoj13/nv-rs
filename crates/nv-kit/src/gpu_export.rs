@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use cuda_core::{
     Context as CudaContext, DeviceBuffer, Function, Module, Stream, launch_kernel_on_stream,
 };
+use nv_cuda_ext::{CaptureMode, Graph, GraphExec};
 use nv_enc::{
     BufferFormat, Codec, EncodeFlags, EncodeInput, EncodeOutcome, EncodeSession, OutputBitstream,
     Preset, RegisteredResource, SessionConfig, Tuning,
@@ -178,7 +179,8 @@ pub fn unpack_pitched_to_rgba8(
         .checked_mul(h as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| "RGBA8 output size overflow".to_string())?;
-    dst.resize(out_len, 0);
+    dst.clear();
+    dst.reserve(out_len);
 
     let w_usize = w as usize;
     match fmt {
@@ -187,7 +189,7 @@ pub fn unpack_pitched_to_rgba8(
             for y in 0..(h as usize) {
                 let s0 = y * row_stride;
                 let d0 = y * row_bytes;
-                dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                dst.extend_from_slice(&src[s0..s0 + row_bytes]);
                 // Force opaque alpha so PNG viewers never show semi-transparent UI chrome.
                 for px in dst[d0..d0 + row_bytes].as_chunks_mut::<4>().0 {
                     px[3] = 255;
@@ -198,61 +200,42 @@ pub fn unpack_pitched_to_rgba8(
             let row_bytes = w_usize * 4;
             for y in 0..(h as usize) {
                 let s_row = &src[y * row_stride..y * row_stride + row_bytes];
-                let d_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
-                for (s_px, d_px) in s_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(d_row.as_chunks_mut::<4>().0)
-                {
-                    d_px[0] = s_px[2];
-                    d_px[1] = s_px[1];
-                    d_px[2] = s_px[0];
-                    d_px[3] = 255;
+                for s_px in s_row.as_chunks::<4>().0 {
+                    dst.extend_from_slice(&[s_px[2], s_px[1], s_px[0], 255]);
                 }
             }
         }
         SourcePixelFormat::ScrgbF16 => {
             let row_bytes_in = w_usize * 8;
-            let row_bytes_out = w_usize * 4;
             for y in 0..(h as usize) {
                 let s_row = &src[y * row_stride..y * row_stride + row_bytes_in];
-                let d_row = &mut dst[y * row_bytes_out..(y + 1) * row_bytes_out];
-                for (s_px, d_px) in s_row
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .zip(d_row.as_chunks_mut::<4>().0)
-                {
+                for s_px in s_row.as_chunks::<8>().0 {
                     let r = f16_bits_to_f32(u16::from_le_bytes([s_px[0], s_px[1]]));
                     let g = f16_bits_to_f32(u16::from_le_bytes([s_px[2], s_px[3]]));
                     let b = f16_bits_to_f32(u16::from_le_bytes([s_px[4], s_px[5]]));
-                    d_px[0] = scrgb_channel_to_srgb_u8(r);
-                    d_px[1] = scrgb_channel_to_srgb_u8(g);
-                    d_px[2] = scrgb_channel_to_srgb_u8(b);
-                    d_px[3] = 255;
+                    dst.extend_from_slice(&[
+                        scrgb_channel_to_srgb_u8(r),
+                        scrgb_channel_to_srgb_u8(g),
+                        scrgb_channel_to_srgb_u8(b),
+                        255,
+                    ]);
                 }
             }
         }
         SourcePixelFormat::LinearRgbaF32 => {
             let row_bytes_in = w_usize * 16;
-            let row_bytes_out = w_usize * 4;
             for y in 0..(h as usize) {
                 let s_row = &src[y * row_stride..y * row_stride + row_bytes_in];
-                let d_row = &mut dst[y * row_bytes_out..(y + 1) * row_bytes_out];
-                for (s_px, d_px) in s_row
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .zip(d_row.as_chunks_mut::<4>().0)
-                {
+                for s_px in s_row.as_chunks::<16>().0 {
                     let r = f32::from_le_bytes([s_px[0], s_px[1], s_px[2], s_px[3]]);
                     let g = f32::from_le_bytes([s_px[4], s_px[5], s_px[6], s_px[7]]);
                     let b = f32::from_le_bytes([s_px[8], s_px[9], s_px[10], s_px[11]]);
-                    d_px[0] = scrgb_channel_to_srgb_u8(r);
-                    d_px[1] = scrgb_channel_to_srgb_u8(g);
-                    d_px[2] = scrgb_channel_to_srgb_u8(b);
-                    d_px[3] = 255;
+                    dst.extend_from_slice(&[
+                        scrgb_channel_to_srgb_u8(r),
+                        scrgb_channel_to_srgb_u8(g),
+                        scrgb_channel_to_srgb_u8(b),
+                        255,
+                    ]);
                 }
             }
         }
@@ -381,7 +364,7 @@ __device__ __forceinline__ float f16_to_f32(unsigned short h) {
 }
 
 __device__ __forceinline__ unsigned char clamp_u8(float v) {
-    if (v < 0.0f) return 0u;
+    if (!(v >= 0.0f)) return 0u;
     if (v > 255.0f) return 255u;
     return static_cast<unsigned char>(v + 0.5f);
 }
@@ -805,7 +788,7 @@ fn prune_ptx_cache_dir(dir: &Path, keep_path: &Path, max_bytes: u64, max_files: 
 
 /// Compiles `src` with NVRTC (supplying virtual in-memory `headers`) and stores the PTX in the
 /// cache entry (best effort: a read-only cache directory never fails compilation), enforcing the
-/// `256 MiB` / `128-file` mtime-LRU cap.
+/// `512 MiB` / `256-file` mtime-LRU cap.
 fn compile_and_store_ptx(
     src: &str,
     unit_name: &str,
@@ -1204,9 +1187,18 @@ impl JpegExporter {
                     .synchronize()
                     .map_err(|e| format!("CUDA stream sync before RGB8 resize failed: {e}"))?;
             }
-            // `DeviceBuffer::zeroed` already synchronizes `stream` before returning.
-            let new_buf = DeviceBuffer::<u8>::zeroed(stream, alloc_bytes)
-                .map_err(|e| format!("CUDA RGB8 allocation failed: {e}"))?;
+            // Allocate without eager zeroing (`uninitialized_async` on the context default stream
+            // followed by sync so the memory is immediately visible to any caller `stream`).
+            let alloc_stream = self.cuda.default_stream();
+            // SAFETY: the conversion kernel overwrites every byte of `[0..rgb_bytes)` on `stream`
+            // before `nvJPEG` reads it, and `stream.synchronize()` (or `StreamRefSyncOnError`)
+            // completes before this call returns so `rgb_buf` is idle before reuse or drop.
+            let new_buf =
+                unsafe { DeviceBuffer::<u8>::uninitialized_async(&alloc_stream, alloc_bytes) }
+                    .map_err(|e| format!("CUDA RGB8 allocation failed: {e}"))?;
+            alloc_stream
+                .synchronize()
+                .map_err(|e| format!("CUDA RGB8 allocation sync failed: {e}"))?;
             self.rgb_buf = Some(new_buf);
             self.rgb_cap_bytes = alloc_bytes;
         }
@@ -1334,71 +1326,205 @@ impl JpegExporter {
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8], tmp_ext: &str) -> Result<(), String> {
     use std::io::Write as _;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let raw = path.as_os_str().to_string_lossy();
-    if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
-        return Err(format!(
-            "output path '{}' ends with a directory separator",
-            path.display()
-        ));
-    }
-    if tmp_ext.is_empty() {
-        return Err("atomic write temporary extension must be non-empty".to_string());
-    }
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("output path '{}' has no file name", path.display()))?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all {} failed: {e}", parent.display()))?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".{}-{seq}.{tmp_ext}", std::process::id()));
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("create {} failed: {e}", tmp_path.display()))?;
+    let (mut file, mut partial) = crate::mp4_muxer::PartialFile::create(path, tmp_ext)?;
+    let tmp = partial.tmp_path();
     let written = file
         .write_all(bytes)
-        .map_err(|e| format!("write {} failed: {e}", tmp_path.display()))
+        .map_err(|e| format!("write {} failed: {e}", tmp.display()))
         .and_then(|()| {
             file.flush()
-                .map_err(|e| format!("flush {} failed: {e}", tmp_path.display()))
+                .map_err(|e| format!("flush {} failed: {e}", tmp.display()))
         })
         .and_then(|()| {
             file.sync_all()
-                .map_err(|e| format!("sync_all {} failed: {e}", tmp_path.display()))
+                .map_err(|e| format!("sync_all {} failed: {e}", tmp.display()))
         });
     drop(file);
-    let result = written.and_then(|()| {
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("atomic rename to {} failed: {e}", path.display()))
-    });
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) => match std::fs::remove_file(&tmp_path) {
-            Ok(()) => Err(err),
-            Err(rm_err) => Err(format!(
-                "{err}; removing temp {} also failed: {rm_err}",
-                tmp_path.display()
-            )),
-        },
+    written?;
+    partial.commit()
+}
+
+/// Maximum number of `(src_dev_ptr, src_pitch_px)`-keyed CUDA graphs cached for verified NV12 conversion.
+const MAX_NV12_GRAPH_CACHE: usize = 8;
+
+/// Validated byte geometry for launching the Lean 4 verified `rgba8_to_luma_bt709` +
+/// `rgba8_to_nv12_uv_row` kernels against a concrete `yuv_buf_len`.
+struct VerifiedNv12Layout {
+    tightly_packed: bool,
+    n_pixels: u32,
+    rgba_len: usize,
+    row_rgba_len: usize,
+    n_pairs: u32,
+    uv_base_off: u64,
+    src_row_bytes: u64,
+    dst_row_bytes: u64,
+}
+
+fn validate_verified_nv12_layout(
+    yuv_buf_len: usize,
+    width: u32,
+    height: u32,
+    src_pitch_px: u32,
+    yuv_pitch_elems: u32,
+) -> Result<VerifiedNv12Layout, String> {
+    let src_row_bytes = u64::from(src_pitch_px) * 4;
+    let dst_row_bytes = u64::from(yuv_pitch_elems);
+    let row_rgba_len = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "video RGBA row byte length overflow".to_string())?;
+    let tightly_packed = src_pitch_px == width && yuv_pitch_elems == width;
+    let (n_pixels, rgba_len) = if tightly_packed {
+        let n_px = width
+            .checked_mul(height)
+            .ok_or_else(|| "video pixel count overflow".to_string())?;
+        let len = (n_px as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "video RGBA byte length overflow".to_string())?;
+        // `src_dev_ptr` bounds (`src_pitch_px * height * 4` B) are caller-proven by `push_frame`;
+        // `yuv_buf_len` is the actual `self.yuv_buf.len()` allocation size.
+        crate::verified_ptx::check_rgba8_to_luma_contract(len, yuv_buf_len, n_px)?;
+        (n_px, len)
+    } else {
+        let last_y = u64::from(height - 1);
+        let last_dst_off = usize::try_from(last_y * dst_row_bytes)
+            .map_err(|_| "video luma row offset overflow".to_string())?;
+        let luma_rem = yuv_buf_len
+            .checked_sub(last_dst_off)
+            .ok_or_else(|| "video YUV buffer smaller than luma plane offset".to_string())?;
+        crate::verified_ptx::check_rgba8_to_luma_contract(row_rgba_len, luma_rem, width)?;
+        (width, row_rgba_len)
+    };
+    let n_pairs = width / 2;
+    let uv_base_off = u64::from(height) * dst_row_bytes;
+    let last_pair_y = u64::from(height / 2 - 1);
+    let last_uv_off = usize::try_from(uv_base_off + last_pair_y * dst_row_bytes)
+        .map_err(|_| "video UV row offset overflow".to_string())?;
+    let uv_rem = yuv_buf_len
+        .checked_sub(last_uv_off)
+        .ok_or_else(|| "video YUV buffer smaller than UV plane offset".to_string())?;
+    crate::verified_ptx::check_rgba8_to_nv12_uv_row_contract(
+        row_rgba_len,
+        row_rgba_len,
+        uv_rem,
+        n_pairs,
+    )?;
+    Ok(VerifiedNv12Layout {
+        tightly_packed,
+        n_pixels,
+        rgba_len,
+        row_rgba_len,
+        n_pairs,
+        uv_base_off,
+        src_row_bytes,
+        dst_row_bytes,
+    })
+}
+
+/// Launches the verified `rgba8_to_luma_bt709` + `rgba8_to_nv12_uv_row` sequence on `stream`.
+///
+/// # Safety
+/// `layout` must have been validated against the live `dst_base` buffer of size `yuv_buf_len`,
+/// and `src_dev_ptr` must satisfy `push_frame`'s safety contract for `src_pitch_px * height * 4`
+/// bytes on `stream`'s CUDA context until `stream` completes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares verified Y/UV kernel launch logic across CUDA graph capture and direct fallback"
+)]
+unsafe fn launch_verified_nv12(
+    fn_luma: &Function,
+    fn_uv_row: &Function,
+    stream: &Stream,
+    src_dev_ptr: u64,
+    dst_base: u64,
+    width: u32,
+    height: u32,
+    layout: &VerifiedNv12Layout,
+) -> Result<(), String> {
+    if layout.tightly_packed {
+        let mut src_ptr = src_dev_ptr;
+        let mut src_len = layout.rgba_len as u64;
+        let mut dst_ptr = dst_base;
+        let mut dst_len = u64::from(layout.n_pixels);
+        let mut n_px = layout.n_pixels;
+        let mut args: [*mut c_void; 5] = [
+            (&raw mut src_ptr).cast(),
+            (&raw mut src_len).cast(),
+            (&raw mut dst_ptr).cast(),
+            (&raw mut dst_len).cast(),
+            (&raw mut n_px).cast(),
+        ];
+        // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` (block 256x1x1) verified in
+        // `validate_verified_nv12_layout`; caller guarantees buffer lifetimes.
+        unsafe {
+            launch_kernel_on_stream(
+                fn_luma,
+                (layout.n_pixels.div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
+    } else {
+        let mut src_len = layout.row_rgba_len as u64;
+        let mut dst_len = u64::from(width);
+        let mut n_px = width;
+        let grid = (width.div_ceil(256), 1, 1);
+        for y in 0..u64::from(height) {
+            let mut src_ptr = src_dev_ptr + y * layout.src_row_bytes;
+            let mut dst_ptr = dst_base + y * layout.dst_row_bytes;
+            let mut args: [*mut c_void; 5] = [
+                (&raw mut src_ptr).cast(),
+                (&raw mut src_len).cast(),
+                (&raw mut dst_ptr).cast(),
+                (&raw mut dst_len).cast(),
+                (&raw mut n_px).cast(),
+            ];
+            // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` verified in
+            // `validate_verified_nv12_layout` for the furthest scanline `height - 1`.
+            unsafe { launch_kernel_on_stream(fn_luma, grid, (256, 1, 1), 0, stream, &mut args) }
+                .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
+        }
     }
+
+    let uv_base = dst_base + layout.uv_base_off;
+    let mut r0_len = layout.row_rgba_len as u64;
+    let mut r1_len = layout.row_rgba_len as u64;
+    let mut uv_len = u64::from(width);
+    let mut pairs = layout.n_pairs;
+    let uv_grid = (layout.n_pairs.div_ceil(256), 1, 1);
+    for pair_y in 0..u64::from(height / 2) {
+        let mut r0_ptr = src_dev_ptr + (2 * pair_y) * layout.src_row_bytes;
+        let mut r1_ptr = src_dev_ptr + (2 * pair_y + 1) * layout.src_row_bytes;
+        let mut uv_ptr = uv_base + pair_y * layout.dst_row_bytes;
+        let mut args: [*mut c_void; 7] = [
+            (&raw mut r0_ptr).cast(),
+            (&raw mut r0_len).cast(),
+            (&raw mut r1_ptr).cast(),
+            (&raw mut r1_len).cast(),
+            (&raw mut uv_ptr).cast(),
+            (&raw mut uv_len).cast(),
+            (&raw mut pairs).cast(),
+        ];
+        // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_nv12_uv_row` (block 256x1x1) verified
+        // in `validate_verified_nv12_layout` for the furthest UV row `height / 2 - 1`.
+        unsafe { launch_kernel_on_stream(fn_uv_row, uv_grid, (256, 1, 1), 0, stream, &mut args) }
+            .map_err(|e| format!("verified rgba8_to_nv12_uv_row launch failed: {e}"))?;
+    }
+    Ok(())
 }
 
 enum YuvConverter {
     /// Lean 4 formally verified `sm_75` PTX kernels (`rgba8_to_luma_bt709` +
     /// `rgba8_to_nv12_uv_row`) from [`crate::verified_ptx`], eliminating runtime NVRTC compilation
-    /// for `SourcePixelFormat::Rgba8` SDR H.264 recording.
+    /// for `SourcePixelFormat::Rgba8` SDR H.264 recording and caching per-`(src_dev_ptr, pitch)`
+    /// CUDA graphs so steady-state frames replay in a single `cuGraphLaunch`.
     VerifiedRgba8 {
+        // Drop order invariant: cached `GraphExec`s reference functions from `_module` (and
+        // `VideoRecorder::yuv_buf`, declared after `converter`), so they must drop first.
+        graph_cache: Vec<(u64, u32, GraphExec)>,
+        capture_warned: bool,
         _module: Arc<Module>,
         fn_luma: Function,
         fn_uv_row: Function,
@@ -1445,6 +1571,12 @@ impl VideoRecorder {
                 "4:2:0 video dimensions ({w}x{h}) must be non-zero and even"
             ));
         }
+        if w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+            return Err(format!(
+                "video dimensions ({w}x{h}) exceed MP4 u16::MAX ({})",
+                u16::MAX
+            ));
+        }
         if fps == 0 {
             return Err("video FPS must be non-zero".to_string());
         }
@@ -1463,6 +1595,8 @@ impl VideoRecorder {
                 })?;
                 (
                     YuvConverter::VerifiedRgba8 {
+                        graph_cache: Vec::with_capacity(MAX_NV12_GRAPH_CACHE),
+                        capture_warned: false,
                         _module: module,
                         fn_luma,
                         fn_uv_row,
@@ -1638,7 +1772,8 @@ impl VideoRecorder {
     /// `src_dev_ptr` must be a valid CUDA device allocation on `self`'s CUDA context aligned to
     /// the pixel type of the configured [`SourcePixelFormat`] (8 B for `ScrgbF16`, 16 B for
     /// `LinearRgbaF32`), spanning at least `src_pitch_px * height * bpp` bytes, and remain live
-    /// until this call returns.
+    /// until this call returns. On the `VerifiedRgba8` path, `(src_dev_ptr, src_pitch_px)` keys a
+    /// bounded CUDA graph cache replayed only when the caller passes that exact pair again.
     pub unsafe fn push_frame(
         &mut self,
         src_dev_ptr: u64,
@@ -1664,133 +1799,105 @@ impl VideoRecorder {
             .bind_to_thread()
             .map_err(|e| format!("CUDA bind failed: {e}"))?;
 
-        match &self.converter {
+        // Synchronize `self.stream` on any error/unwind once GPU work referencing caller-owned
+        // `src_dev_ptr` and `self.yuv_buf` has been enqueued (`BH5-17`).
+        let mut stream_guard = StreamRefSyncOnError::new(&self.stream);
+
+        match &mut self.converter {
             YuvConverter::VerifiedRgba8 {
-                fn_luma, fn_uv_row, ..
+                graph_cache,
+                capture_warned,
+                fn_luma,
+                fn_uv_row,
+                ..
             } => {
                 let dst_base = self.yuv_buf.cu_deviceptr();
-                let src_row_bytes = u64::from(src_pitch_px) * 4;
-                let dst_row_bytes = u64::from(self.yuv_pitch_elems);
-                if src_pitch_px == self.width && self.yuv_pitch_elems == self.width {
-                    // Tightly packed fast path: convert entire Y plane in one verified 1D launch.
-                    let n_pixels = self
-                        .width
-                        .checked_mul(self.height)
-                        .ok_or_else(|| "video pixel count overflow".to_string())?;
-                    let rgba_len = (n_pixels as usize)
-                        .checked_mul(4)
-                        .ok_or_else(|| "video RGBA byte length overflow".to_string())?;
-                    crate::verified_ptx::check_rgba8_to_luma_contract(
-                        rgba_len,
-                        n_pixels as usize,
-                        n_pixels,
-                    )?;
-                    let mut src_ptr = src_dev_ptr;
-                    let mut src_len = rgba_len as u64;
-                    let mut dst_ptr = dst_base;
-                    let mut dst_len = u64::from(n_pixels);
-                    let mut n_px = n_pixels;
-                    let mut args: [*mut c_void; 5] = [
-                        (&raw mut src_ptr).cast(),
-                        (&raw mut src_len).cast(),
-                        (&raw mut dst_ptr).cast(),
-                        (&raw mut dst_len).cast(),
-                        (&raw mut n_px).cast(),
-                    ];
-                    // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` (block
-                    // 256x1x1) verified above; buffers stay live until `self.stream.synchronize()`.
-                    unsafe {
-                        launch_kernel_on_stream(
-                            fn_luma,
-                            (n_pixels.div_ceil(256), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
-                    }
-                    .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
-                } else {
-                    // Pitched path: launch one verified luma kernel per scanline.
-                    let row_rgba_len = (self.width as usize) * 4;
-                    let row_luma_len = self.width as usize;
-                    crate::verified_ptx::check_rgba8_to_luma_contract(
-                        row_rgba_len,
-                        row_luma_len,
-                        self.width,
-                    )?;
-                    let mut src_len = row_rgba_len as u64;
-                    let mut dst_len = row_luma_len as u64;
-                    let mut n_px = self.width;
-                    let grid = (self.width.div_ceil(256), 1, 1);
-                    for y in 0..u64::from(self.height) {
-                        let mut src_ptr = src_dev_ptr + y * src_row_bytes;
-                        let mut dst_ptr = dst_base + y * dst_row_bytes;
-                        let mut args: [*mut c_void; 5] = [
-                            (&raw mut src_ptr).cast(),
-                            (&raw mut src_len).cast(),
-                            (&raw mut dst_ptr).cast(),
-                            (&raw mut dst_len).cast(),
-                            (&raw mut n_px).cast(),
-                        ];
-                        // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_luma_bt709` verified
-                        // above for each scanline row within `0..height`.
-                        unsafe {
-                            launch_kernel_on_stream(
-                                fn_luma,
-                                grid,
-                                (256, 1, 1),
-                                0,
-                                &self.stream,
-                                &mut args,
-                            )
-                        }
-                        .map_err(|e| format!("verified rgba8_to_luma_bt709 launch failed: {e}"))?;
-                    }
-                }
-
-                // Subsampled 4:2:0 UV plane using Lean 4 verified `rgba8_to_nv12_uv_row`.
-                let n_pairs = self.width / 2;
-                let row_u8_len = (self.width as usize) * 4;
-                let uv_row_u8_len = self.width as usize;
-                crate::verified_ptx::check_rgba8_to_nv12_uv_row_contract(
-                    row_u8_len,
-                    row_u8_len,
-                    uv_row_u8_len,
-                    n_pairs,
+                let yuv_buf_len = self.yuv_buf.len();
+                let layout = validate_verified_nv12_layout(
+                    yuv_buf_len,
+                    self.width,
+                    self.height,
+                    src_pitch_px,
+                    self.yuv_pitch_elems,
                 )?;
-                let uv_base = dst_base + u64::from(self.height) * dst_row_bytes;
-                let mut r0_len = row_u8_len as u64;
-                let mut r1_len = row_u8_len as u64;
-                let mut uv_len = uv_row_u8_len as u64;
-                let mut pairs = n_pairs;
-                let uv_grid = (n_pairs.div_ceil(256), 1, 1);
-                for pair_y in 0..u64::from(self.height / 2) {
-                    let mut r0_ptr = src_dev_ptr + (2 * pair_y) * src_row_bytes;
-                    let mut r1_ptr = src_dev_ptr + (2 * pair_y + 1) * src_row_bytes;
-                    let mut uv_ptr = uv_base + pair_y * dst_row_bytes;
-                    let mut args: [*mut c_void; 7] = [
-                        (&raw mut r0_ptr).cast(),
-                        (&raw mut r0_len).cast(),
-                        (&raw mut r1_ptr).cast(),
-                        (&raw mut r1_len).cast(),
-                        (&raw mut uv_ptr).cast(),
-                        (&raw mut uv_len).cast(),
-                        (&raw mut pairs).cast(),
-                    ];
-                    // SAFETY: Lean 4 `#[launch_contract]` for `rgba8_to_nv12_uv_row` (block
-                    // 256x1x1) verified above; `height` is even so `2*pair_y + 1 < height`.
-                    unsafe {
-                        launch_kernel_on_stream(
-                            fn_uv_row,
-                            uv_grid,
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut args,
-                        )
+                if let Some(pos) = graph_cache
+                    .iter()
+                    .position(|(ptr, pitch, _)| *ptr == src_dev_ptr && *pitch == src_pitch_px)
+                {
+                    let entry = graph_cache.remove(pos);
+                    graph_cache.push(entry);
+                    if let Some((_, _, exec)) = graph_cache.last() {
+                        exec.launch(&self.stream)
+                            .map_err(|e| format!("verified NV12 CUDA graph launch failed: {e}"))?;
                     }
-                    .map_err(|e| format!("verified rgba8_to_nv12_uv_row launch failed: {e}"))?;
+                } else {
+                    let captured: Result<GraphExec, String> = if self.stream.cu_stream().is_null() {
+                        Err("stream is the legacy default stream".to_string())
+                    } else {
+                        let mut graph = Graph::new(&self.cuda)
+                            .map_err(|e| format!("cuGraphCreate failed: {e}"))?;
+                        let cap_res = (|| -> Result<(), String> {
+                            let guard = graph
+                                .begin_capture_to_graph(&self.stream, &[], CaptureMode::ThreadLocal)
+                                .map_err(|e| format!("cuStreamBeginCaptureToGraph failed: {e}"))?;
+                            // SAFETY: `layout` verified above against `self.yuv_buf.len()`; caller
+                            // guarantees `src_dev_ptr` bounds/lifetime for this call.
+                            let launch_res = unsafe {
+                                launch_verified_nv12(
+                                    fn_luma,
+                                    fn_uv_row,
+                                    &self.stream,
+                                    src_dev_ptr,
+                                    dst_base,
+                                    self.width,
+                                    self.height,
+                                    &layout,
+                                )
+                            };
+                            let end_res = guard
+                                .end()
+                                .map_err(|e| format!("cuStreamEndCapture failed: {e}"));
+                            launch_res.and(end_res)
+                        })();
+                        cap_res.and_then(|()| {
+                            graph
+                                .instantiate()
+                                .map_err(|e| format!("cuGraphInstantiateWithFlags failed: {e}"))
+                        })
+                    };
+                    match captured {
+                        Ok(exec) => {
+                            exec.launch(&self.stream).map_err(|e| {
+                                format!("verified NV12 CUDA graph launch failed: {e}")
+                            })?;
+                            if graph_cache.len() >= MAX_NV12_GRAPH_CACHE {
+                                graph_cache.remove(0);
+                            }
+                            graph_cache.push((src_dev_ptr, src_pitch_px, exec));
+                        }
+                        Err(cap_err) => {
+                            if !*capture_warned {
+                                *capture_warned = true;
+                                eprintln!(
+                                    "nv-kit: verified NV12 CUDA graph capture unavailable ({cap_err}); falling back to direct launches"
+                                );
+                            }
+                            // SAFETY: `layout` verified above and `stream_guard` remains armed
+                            // until `self.stream.synchronize()` succeeds.
+                            unsafe {
+                                launch_verified_nv12(
+                                    fn_luma,
+                                    fn_uv_row,
+                                    &self.stream,
+                                    src_dev_ptr,
+                                    dst_base,
+                                    self.width,
+                                    self.height,
+                                    &layout,
+                                )
+                            }?;
+                        }
+                    }
                 }
             }
             YuvConverter::Nvrtc { kernel, swap_rb } => {
@@ -1830,9 +1937,12 @@ impl VideoRecorder {
             }
         }
 
-        self.stream
-            .synchronize()
-            .map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
+        let sync_res = self.stream.synchronize();
+        if sync_res.is_ok() {
+            stream_guard.disarm();
+        }
+        drop(stream_guard);
+        sync_res.map_err(|e| format!("CUDA stream synchronize failed: {e}"))?;
 
         let mapped = self
             .yuv_res

@@ -79,6 +79,16 @@ impl Handle {
         &self.cuda
     }
 
+    /// Ensures `stream` belongs to this handle's CUDA context.
+    pub(crate) fn check_stream(&self, stream: &Stream) -> Result<()> {
+        if !nv_cuda_ext::same_context(stream.context(), &self.cuda) {
+            return Err(Error::InvalidInput(
+                "stream belongs to a different CUDA context than the nvJPEG handle",
+            ));
+        }
+        Ok(())
+    }
+
     /// Parses image dimensions, component count, and chroma subsampling without decoding
     /// (`nvjpegGetImageInfo`).
     pub fn image_info(&self, data: &[u8]) -> Result<ImageInfo> {
@@ -221,6 +231,7 @@ impl PinnedBuffer {
     ///
     /// Fails with [`Error::InvalidInput`] while the buffer is attached to a [`JpegState`].
     pub fn resize(&self, size: usize, stream: &Stream) -> Result<()> {
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         let raw = self.raw.lock().unwrap_or_else(|e| e.into_inner());
         if self.attached.load(Ordering::Acquire) {
@@ -301,6 +312,7 @@ impl NvjpegDeviceBuffer {
     ///
     /// Fails with [`Error::InvalidInput`] while the buffer is attached to a [`JpegState`].
     pub fn resize(&self, size: usize, stream: &Stream) -> Result<()> {
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         let raw = self.raw.lock().unwrap_or_else(|e| e.into_inner());
         if self.attached.load(Ordering::Acquire) {
@@ -567,6 +579,7 @@ impl JpegState {
         }
         let geom = DecodeGeometry::from_info(&self.handle.image_info(data)?)?;
         format.validate_layout(dst.layout(), &geom)?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `data` is valid for `data.len()` bytes, `dst` has device planes that cover the
         // image `data` decodes to in `format` (checked against its parsed geometry), and
@@ -604,6 +617,7 @@ impl JpegState {
             ));
         }
         format.validate_layout(dst.layout(), &jpeg_stream.geometry()?)?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` is a decoder-bound state, `jpeg_stream` holds its own copy of a fully
         // parsed bitstream, `params` has the checked output format, `dst` has device planes that

@@ -27,7 +27,7 @@ use nv_kit::{fft_bloom, gpu_export, nvtx, optix_sdk, profiler};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -92,18 +92,22 @@ struct TonemapParams {
 @group(0) @binding(1) var dst_ldr: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> u: TonemapParams;
 
+fn sanitize_range(v: f32, hi: f32) -> f32 {
+    return select(0.0, min(v, hi), v >= 0.0);
+}
+
 fn aces_lin(v: f32) -> f32 {
-    let x = max(v, 0.0);
+    let x = sanitize_range(v, 1e6);
     let num = x * (2.51 * x + 0.03);
     let den = x * (2.43 * x + 0.59) + 0.14;
-    return clamp(num / den, 0.0, 1.0);
+    return sanitize_range(num / den, 1.0);
 }
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) { return; }
     let c = textureLoad(src_hdr, vec2<i32>(gid.xy), 0);
-    let e = max(u.exposure, 0.0);
+    let e = sanitize_range(u.exposure, 1e6);
     let lin = vec3<f32>(aces_lin(c.r * e), aces_lin(c.g * e), aces_lin(c.b * e));
     let rgb = pow(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
     textureStore(dst_ldr, vec2<i32>(gid.xy), vec4<f32>(rgb, 1.0));
@@ -121,12 +125,17 @@ struct TonemapParams {
 @group(0) @binding(1) var dst_scrgb: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> u: TonemapParams;
 
+fn sanitize_range(v: f32, hi: f32) -> f32 {
+    return select(0.0, min(v, hi), v >= 0.0);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) { return; }
     let c = textureLoad(src_hdr, vec2<i32>(gid.xy), 0);
-    let e = max(u.exposure, 0.0);
-    var nits = max(c.rgb * e, vec3<f32>(0.0)) * 203.0;
+    let e = sanitize_range(u.exposure, 1e6);
+    let scaled = c.rgb * e;
+    var nits = select(vec3<f32>(0.0), min(scaled, vec3<f32>(1000.0)), scaled >= vec3<f32>(0.0)) * 203.0;
     let mx = max(nits.r, max(nits.g, nits.b));
     let knee = 750.0;
     let peak = 1000.0;
@@ -398,8 +407,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let output_view = view_of(&output);
 
             let ngx_q = DLSS_QUALITY_MODES[dlss_quality_index(quality)].ngx;
-            let flags =
-                nv_ngx::DlssFeatureFlags::MV_LOW_RES | nv_ngx::DlssFeatureFlags::DO_SHARPENING;
+            let flags = nv_ngx::DlssFeatureFlags::MV_LOW_RES;
             let mut create_res = None;
             interop
                 .submit_vulkan_commands(|cmd| {
@@ -877,77 +885,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // --- Background Still & NVENC Video Export Worker ---
 
-struct OwnedDeviceBuf {
-    cuda: Arc<cuda_core::Context>,
-    ptr: u64,
-    capacity: usize,
+fn copy_raw_to_device_buf(
+    cuda: &Arc<cuda_core::Context>,
+    stream: &cuda_core::Stream,
+    dst: &cuda_core::DeviceBuffer<u8>,
+    src_ptr: u64,
+    bytes: usize,
+) -> Result<(), String> {
+    if src_ptr == 0 || bytes == 0 {
+        return Err("CUDA D2D copy source pointer or size is zero".to_string());
+    }
+    if bytes > dst.len() {
+        return Err(format!(
+            "CUDA D2D copy size ({bytes}) exceeds buffer capacity ({})",
+            dst.len()
+        ));
+    }
+    cuda.bind_to_thread()
+        .map_err(|e| format!("CUDA bind failed: {e}"))?;
+    // SAFETY: `src_ptr` and `dst` are valid CUDA device allocations of at least `bytes`
+    // bytes on `cuda`, ordered on the dedicated non-blocking `stream` and synchronized
+    // before handing `dst` across threads to `ExportWorker`.
+    let cp = unsafe {
+        cuda_bindings::cuMemcpyDtoDAsync_v2(dst.cu_deviceptr(), src_ptr, bytes, stream.cu_stream())
+    };
+    if cp != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
+        return Err(format!("cuMemcpyDtoDAsync_v2 failed ({cp:?})"));
+    }
+    stream
+        .synchronize()
+        .map_err(|e| format!("export copy_stream synchronize failed: {e}"))
 }
 
-impl OwnedDeviceBuf {
-    fn alloc(cuda: &Arc<cuda_core::Context>, bytes: usize) -> Result<Self, String> {
-        cuda.bind_to_thread()
-            .map_err(|e| format!("CUDA bind failed: {e}"))?;
-        let alloc_bytes = bytes.max(4);
-        let mut ptr: u64 = 0;
-        // SAFETY: `cuda` is bound and `ptr` receives a fresh device allocation.
-        let rc = unsafe { cuda_bindings::cuMemAlloc_v2(&mut ptr, alloc_bytes) };
-        if rc != cuda_bindings::cudaError_enum_CUDA_SUCCESS || ptr == 0 {
-            return Err(format!("cuMemAlloc_v2({alloc_bytes}) failed ({rc:?})"));
-        }
-        Ok(Self {
-            cuda: Arc::clone(cuda),
-            ptr,
-            capacity: alloc_bytes,
-        })
-    }
-
-    fn copy_from_on_stream(
-        &self,
-        stream: &cuda_core::Stream,
-        src_ptr: u64,
-        bytes: usize,
-    ) -> Result<(), String> {
-        if src_ptr == 0 || bytes == 0 {
-            return Err("CUDA D2D copy source pointer or size is zero".to_string());
-        }
-        if bytes > self.capacity {
-            return Err(format!(
-                "CUDA D2D copy size ({bytes}) exceeds buffer capacity ({})",
-                self.capacity
-            ));
-        }
-        self.cuda
-            .bind_to_thread()
-            .map_err(|e| format!("CUDA bind failed: {e}"))?;
-        // SAFETY: `src_ptr` and `self.ptr` are valid CUDA device allocations of at least `bytes`
-        // bytes on `self.cuda`, ordered on the dedicated non-blocking `stream` and synchronized
-        // before handing `self` across threads to `ExportWorker`.
-        let cp = unsafe {
-            cuda_bindings::cuMemcpyDtoDAsync_v2(self.ptr, src_ptr, bytes, stream.cu_stream())
-        };
-        if cp != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-            return Err(format!("cuMemcpyDtoDAsync_v2 failed ({cp:?})"));
-        }
-        stream
-            .synchronize()
-            .map_err(|e| format!("export copy_stream synchronize failed: {e}"))
-    }
-}
-
-impl Drop for OwnedDeviceBuf {
-    fn drop(&mut self) {
-        if self.ptr != 0 && self.cuda.bind_to_thread().is_ok() {
-            // SAFETY: `self.ptr` was allocated with `cuMemAlloc_v2` on `self.cuda`.
-            let rc = unsafe { cuda_bindings::cuMemFree_v2(self.ptr) };
-            if rc != cuda_bindings::cudaError_enum_CUDA_SUCCESS {
-                eprintln!("nv-demo: OwnedDeviceBuf cuMemFree_v2 failed ({rc:?})");
-            }
-            self.ptr = 0;
-        }
-    }
-}
-
-fn return_buf_to_pool(pool: &Mutex<Vec<OwnedDeviceBuf>>, buf: OwnedDeviceBuf) {
+fn return_buf_to_pool(
+    pool: &Mutex<Vec<cuda_core::DeviceBuffer<u8>>>,
+    buf: cuda_core::DeviceBuffer<u8>,
+) {
     let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
     if guard.len() <= MAX_VIDEO_FRAMES_IN_FLIGHT {
         guard.push(buf);
@@ -964,7 +937,7 @@ enum ExportJob {
         path: PathBuf,
     },
     SaveJpeg {
-        dev: OwnedDeviceBuf,
+        dev: cuda_core::DeviceBuffer<u8>,
         w: u32,
         h: u32,
         pitch_px: u32,
@@ -982,7 +955,7 @@ enum ExportJob {
         gen_id: u64,
     },
     VideoFrame {
-        dev: OwnedDeviceBuf,
+        dev: cuda_core::DeviceBuffer<u8>,
         pitch_px: u32,
         duration_secs: f64,
         gen_id: u64,
@@ -996,13 +969,14 @@ enum ExportJob {
 struct ExportWorker {
     cuda: Arc<cuda_core::Context>,
     copy_stream: Arc<cuda_core::Stream>,
-    device_pool: Arc<Mutex<Vec<OwnedDeviceBuf>>>,
+    device_pool: Arc<Mutex<Vec<cuda_core::DeviceBuffer<u8>>>>,
     tx: mpsc::Sender<ExportJob>,
     status_rx: mpsc::Receiver<String>,
     in_flight: Arc<(Mutex<usize>, Condvar)>,
     recorded_frames: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
-    video_failed: Arc<AtomicBool>,
+    /// Generation identifier of the most recent failed recording (`0` = none).
+    failed_gen: Arc<AtomicU64>,
     video_gen: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
@@ -1012,6 +986,9 @@ impl ExportWorker {
         let copy_stream = cuda
             .new_stream()
             .map_err(|e| format!("failed to create export copy stream: {e}"))?;
+        let jpeg_stream = cuda
+            .new_stream()
+            .map_err(|e| format!("failed to create export JPEG stream: {e}"))?;
         let device_pool = Arc::new(Mutex::new(Vec::with_capacity(
             MAX_VIDEO_FRAMES_IN_FLIGHT + 1,
         )));
@@ -1020,19 +997,16 @@ impl ExportWorker {
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
         let recorded_frames = Arc::new(AtomicU64::new(0));
         let dropped_frames = Arc::new(AtomicU64::new(0));
-        let video_failed = Arc::new(AtomicBool::new(false));
+        let failed_gen = Arc::new(AtomicU64::new(0));
         let cuda_w = Arc::clone(&cuda);
         let pool_w = Arc::clone(&device_pool);
         let in_flight_w = Arc::clone(&in_flight);
         let rec_frames_w = Arc::clone(&recorded_frames);
         let dropped_w = Arc::clone(&dropped_frames);
-        let video_failed_w = Arc::clone(&video_failed);
+        let failed_gen_w = Arc::clone(&failed_gen);
         let join = thread::Builder::new()
             .name("nv-demo-export".to_string())
             .spawn(move || {
-                let jpeg_stream = cuda_w
-                    .new_stream()
-                    .unwrap_or_else(|_| cuda_w.default_stream());
                 let mut jpeg_exporter: Option<JpegExporter> = None;
                 let mut recorder: Option<(VideoRecorder, PathBuf, u64)> = None;
                 let mut png_scratch = Vec::new();
@@ -1084,7 +1058,7 @@ impl ExportWorker {
                                     unsafe {
                                         exp.save_jpeg_from_rgba8(
                                             &jpeg_stream,
-                                            dev.ptr,
+                                            dev.cu_deviceptr(),
                                             w,
                                             h,
                                             &path,
@@ -1098,7 +1072,7 @@ impl ExportWorker {
                                     unsafe {
                                         exp.save_jpeg_from_pitched(
                                             &jpeg_stream,
-                                            dev.ptr,
+                                            dev.cu_deviceptr(),
                                             w,
                                             h,
                                             pitch_px,
@@ -1141,7 +1115,7 @@ impl ExportWorker {
                                     recorder = Some((rec, path, gen_id));
                                 }
                                 Err(e) => {
-                                    video_failed_w.store(true, Ordering::Release);
+                                    failed_gen_w.fetch_max(gen_id, Ordering::AcqRel);
                                     let _ = status_tx.send(format!("NVENC start failed: {e}"));
                                     recorder = None;
                                 }
@@ -1159,12 +1133,14 @@ impl ExportWorker {
                                 // SAFETY: `dev` is an owned device buffer on `cuda_w` sized for
                                 // `pitch_px * rec.height * bpp` bytes and stays live until
                                 // `push_frame` synchronizes and returns.
-                                match unsafe { rec.push_frame(dev.ptr, pitch_px, duration_secs) } {
+                                match unsafe {
+                                    rec.push_frame(dev.cu_deviceptr(), pitch_px, duration_secs)
+                                } {
                                     Ok(()) => {
                                         rec_frames_w.store(rec.frame_count(), Ordering::Relaxed);
                                     }
                                     Err(e) => {
-                                        video_failed_w.store(true, Ordering::Release);
+                                        failed_gen_w.fetch_max(gen_id, Ordering::AcqRel);
                                         let _ = status_tx.send(format!("NVENC encode failed: {e}"));
                                         recorder = None;
                                     }
@@ -1217,18 +1193,22 @@ impl ExportWorker {
             in_flight,
             recorded_frames,
             dropped_frames,
-            video_failed,
+            failed_gen,
             video_gen: AtomicU64::new(0),
             join: Some(join),
         })
     }
 
-    fn acquire_copy_buf(&self, src_ptr: u64, byte_len: usize) -> Result<OwnedDeviceBuf, String> {
+    fn acquire_copy_buf(
+        &self,
+        src_ptr: u64,
+        byte_len: usize,
+    ) -> Result<cuda_core::DeviceBuffer<u8>, String> {
         let mut pooled = None;
         {
             let mut guard = self.device_pool.lock().unwrap_or_else(|p| p.into_inner());
             while let Some(buf) = guard.pop() {
-                if buf.capacity >= byte_len {
+                if buf.len() >= byte_len {
                     pooled = Some(buf);
                     break;
                 }
@@ -1236,9 +1216,12 @@ impl ExportWorker {
         }
         let buf = match pooled {
             Some(b) => b,
-            None => OwnedDeviceBuf::alloc(&self.cuda, byte_len)?,
+            None => cuda_core::DeviceBuffer::<u8>::zeroed(&self.copy_stream, byte_len.max(4))
+                .map_err(|e| format!("export buffer alloc failed: {e}"))?,
         };
-        if let Err(e) = buf.copy_from_on_stream(&self.copy_stream, src_ptr, byte_len) {
+        if let Err(e) =
+            copy_raw_to_device_buf(&self.cuda, &self.copy_stream, &buf, src_ptr, byte_len)
+        {
             return_buf_to_pool(&self.device_pool, buf);
             return Err(e);
         }
@@ -1302,11 +1285,16 @@ impl ExportWorker {
         fmt: SourcePixelFormat,
         path: PathBuf,
     ) -> u64 {
-        let gen_id = self
+        let mut gen_id = self
             .video_gen
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        self.video_failed.store(false, Ordering::Release);
+        if gen_id == 0 {
+            gen_id = self
+                .video_gen
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+        }
         self.recorded_frames.store(0, Ordering::Relaxed);
         self.dropped_frames.store(0, Ordering::Relaxed);
         let _ = self.tx.send(ExportJob::StartVideo {
@@ -1379,8 +1367,10 @@ impl ExportWorker {
         self.recorded_frames.load(Ordering::Relaxed)
     }
 
-    fn take_video_failed(&self) -> bool {
-        self.video_failed.swap(false, Ordering::AcqRel)
+    fn take_video_failed(&self, gen_id: u64) -> bool {
+        self.failed_gen
+            .compare_exchange(gen_id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     fn shutdown(&mut self) {
@@ -1677,12 +1667,21 @@ fn copy_buf_to_tex(
     height: u32,
     bpp: u32,
 ) {
+    let Some(bytes_per_row) = width
+        .checked_mul(bpp)
+        .filter(|bpr| bpr.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+    else {
+        panic!(
+            "copy_buf_to_tex requires {}-byte aligned rows without overflow (width={width}, bpp={bpp})",
+            wgpu::COPY_BYTES_PER_ROW_ALIGNMENT,
+        );
+    };
     encoder.copy_buffer_to_texture(
         wgpu::TexelCopyBufferInfo {
             buffer: src.wgpu_buffer(),
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * bpp),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(height),
             },
         },
@@ -1727,12 +1726,20 @@ enum BoundViewportTex {
 
 /// Returns `(run_ldr, run_hdr)` tonemap dispatches required for DLSS-RR on the current frame.
 ///
-/// When recording HDR10 PQ10 on an SDR monitor (`!display_hdr_on && record_hdr_pq`), both LDR
-/// (for viewport presentation) and HDR (for PQ10 NVENC capture) must be produced.
+/// Ensures both display presentation and active MP4 recording targets are produced:
+/// - SDR display + PQ10 recording (`!display_hdr_on && record_hdr_pq`) runs both LDR and HDR.
+/// - HDR display + SDR H.264 recording (`display_hdr_on && record_sdr`) runs both LDR and HDR.
 #[cfg(any(feature = "ngx", test))]
 #[inline]
-fn dlss_rr_tonemap_targets(display_hdr_on: bool, record_hdr_pq: bool) -> (bool, bool) {
-    (!display_hdr_on, display_hdr_on || record_hdr_pq)
+fn dlss_rr_tonemap_targets(
+    display_hdr_on: bool,
+    record_sdr: bool,
+    record_hdr_pq: bool,
+) -> (bool, bool) {
+    (
+        !display_hdr_on || record_sdr,
+        display_hdr_on || record_hdr_pq,
+    )
 }
 
 /// Returns `true` when HDR10 PQ10 MP4 recording is supported for the active AI/AOV pipeline.
@@ -2159,10 +2166,7 @@ impl DemoApp {
             wait_ok = false;
         }
         if should_return_buffer_after_wait(self.interop.is_device_lost(), wait_ok) {
-            self.render_handle.send(WorkerCmd::ReturnBuffer {
-                idx,
-                gen_id: self.targets_gen,
-            });
+            self.render_handle.return_buffer(idx, self.targets_gen);
         }
     }
 
@@ -2662,7 +2666,11 @@ impl DemoApp {
         while let Some(msg) = self.export_worker.poll_status() {
             self.status_msg = msg;
         }
-        if self.export_worker.take_video_failed() {
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|rec| self.export_worker.take_video_failed(rec.gen_id))
+        {
             self.recording = None;
         }
 
@@ -2762,6 +2770,11 @@ impl DemoApp {
             let b = rep.buf_idx;
             let hdr_on = self.settings.hdr_display && self.hdr_supported;
             #[cfg(feature = "ngx")]
+            let record_sdr = self
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.profile == VideoProfile::SdrH264);
+            #[cfg(feature = "ngx")]
             let record_hdr_pq = self
                 .recording
                 .as_ref()
@@ -2856,7 +2869,8 @@ impl DemoApp {
                             self.settings.ai_mode = AiMode::Optix;
                         }
                     } else {
-                        let (run_ldr, run_hdr) = dlss_rr_tonemap_targets(hdr_on, record_hdr_pq);
+                        let (run_ldr, run_hdr) =
+                            dlss_rr_tonemap_targets(hdr_on, record_sdr, record_hdr_pq);
                         if run_ldr {
                             self.hdr_tonemap.dispatch(
                                 self.interop.queue(),
@@ -3788,10 +3802,12 @@ mod tests {
 
     #[test]
     fn dlss_rr_tonemap_targets_dispatches_hdr_for_pq10_on_sdr_display() {
-        assert_eq!(dlss_rr_tonemap_targets(false, false), (true, false));
-        assert_eq!(dlss_rr_tonemap_targets(false, true), (true, true));
-        assert_eq!(dlss_rr_tonemap_targets(true, false), (false, true));
-        assert_eq!(dlss_rr_tonemap_targets(true, true), (false, true));
+        assert_eq!(dlss_rr_tonemap_targets(false, false, false), (true, false));
+        assert_eq!(dlss_rr_tonemap_targets(false, true, false), (true, false));
+        assert_eq!(dlss_rr_tonemap_targets(false, false, true), (true, true));
+        assert_eq!(dlss_rr_tonemap_targets(true, false, false), (false, true));
+        assert_eq!(dlss_rr_tonemap_targets(true, false, true), (false, true));
+        assert_eq!(dlss_rr_tonemap_targets(true, true, false), (true, true));
     }
 
     #[test]

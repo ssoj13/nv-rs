@@ -23,8 +23,8 @@
 pub use nv_ofa_sys as sys;
 
 use cuda_core::{Context, DriverError, Stream};
-use nv_cuda_ext::media;
 use nv_cuda_ext::teardown::{self, Library};
+use nv_cuda_ext::{media, same_context};
 use std::ffi::CStr;
 use std::fmt;
 use std::mem::zeroed;
@@ -555,8 +555,10 @@ impl OpticalFlowSession {
 
     /// Queries an NVOFA capability (`nvOFGetCaps`) into `out_vals`, returning the count written.
     pub fn caps(&self, cap: sys::NV_OF_CAPS, out_vals: &mut [u32]) -> Result<u32> {
+        let mut size = u32::try_from(out_vals.len())
+            .map_err(|_| Error::Invalid("capability buffer length exceeds u32::MAX"))?;
+        self.cuda.bind_to_thread()?;
         let caps_fn = entry!(self.list, nvOFGetCaps);
-        let mut size = out_vals.len() as u32;
         let ptr = if out_vals.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -633,6 +635,13 @@ impl OpticalFlowSession {
     /// [`OfBuffer::upload_plane0`] / [`OfBuffer::download_plane0`] wait for the work queued on
     /// them before copying.
     pub fn set_io_streams(&self, input: &Arc<Stream>, output: &Arc<Stream>) -> Result<()> {
+        if !same_context(input.context(), &self.cuda) || !same_context(output.context(), &self.cuda)
+        {
+            return Err(Error::Invalid(
+                "I/O streams must belong to the optical flow session's CUDA context",
+            ));
+        }
+        self.cuda.bind_to_thread()?;
         let set_fn = entry!(self.list, nvOFSetIOCudaStreams);
         let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `self.raw` is live, access is serialized by `io`, and both CUDA stream handles
@@ -822,6 +831,7 @@ impl OfBuffer {
 
     /// Queries the hardware plane strides of this buffer.
     pub fn stride_info(&self) -> Result<StrideInfo> {
+        self.session.cuda.bind_to_thread()?;
         let stride_fn = entry!(self.session.list, nvOFGPUBufferGetStrideInfo);
         // SAFETY: all-zero bit pattern is valid for `NV_OF_CUDA_BUFFER_STRIDE_INFO`.
         let mut info: sys::NV_OF_CUDA_BUFFER_STRIDE_INFO = unsafe { zeroed() };
@@ -923,6 +933,11 @@ impl OfBuffer {
         height: usize,
         src: &[u8],
     ) -> Result<()> {
+        if !same_context(stream.context(), &self.session.cuda) {
+            return Err(Error::Invalid(
+                "upload stream must belong to the optical flow session's CUDA context",
+            ));
+        }
         let dev_ptr = self
             .cu_deviceptr()
             .ok_or(Error::Invalid("upload_plane0 requires CuDevicePtr buffer"))?;
@@ -953,6 +968,11 @@ impl OfBuffer {
         height: usize,
         dst: &mut [u8],
     ) -> Result<()> {
+        if !same_context(stream.context(), &self.session.cuda) {
+            return Err(Error::Invalid(
+                "download stream must belong to the optical flow session's CUDA context",
+            ));
+        }
         let dev_ptr = self.cu_deviceptr().ok_or(Error::Invalid(
             "download_plane0 requires CuDevicePtr buffer",
         ))?;

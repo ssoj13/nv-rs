@@ -107,6 +107,61 @@ pub fn check_freq_mul_plane_contract(
     Ok(())
 }
 
+/// Validates the Lean 4 `#[launch_contract]` preconditions for `bright_pass_extract_1d`:
+/// `rgba_f32_len >= 4 * n_pixels` and `out_{r,g,b}_f32_len >= n_pixels`.
+#[inline]
+pub fn check_bright_pass_extract_1d_contract(
+    rgba_f32_len: usize,
+    out_r_f32_len: usize,
+    out_g_f32_len: usize,
+    out_b_f32_len: usize,
+    n_pixels: u32,
+) -> Result<(), String> {
+    let needed_rgba = (n_pixels as usize)
+        .checked_mul(4)
+        .ok_or_else(|| format!("bright_pass_extract_1d length overflow for n={n_pixels}"))?;
+    let n = n_pixels as usize;
+    if rgba_f32_len < needed_rgba {
+        return Err(format!(
+            "bright_pass_extract_1d contract violated: rgba.len() ({rgba_f32_len}) < 4 * {n_pixels}"
+        ));
+    }
+    for (label, len) in [
+        ("out_r", out_r_f32_len),
+        ("out_g", out_g_f32_len),
+        ("out_b", out_b_f32_len),
+    ] {
+        if len < n {
+            return Err(format!(
+                "bright_pass_extract_1d contract violated: {label}.len() ({len}) < {n_pixels}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the Lean 4 `#[launch_contract]` preconditions for `composite_bloom_plane`:
+/// `dst_f32_len >= n_pixels` and `bloom_f32_len >= n_pixels`.
+#[inline]
+pub fn check_composite_bloom_plane_contract(
+    dst_f32_len: usize,
+    bloom_f32_len: usize,
+    n_pixels: u32,
+) -> Result<(), String> {
+    let n = n_pixels as usize;
+    if dst_f32_len < n {
+        return Err(format!(
+            "composite_bloom_plane contract violated: dst.len() ({dst_f32_len}) < {n_pixels}"
+        ));
+    }
+    if bloom_f32_len < n {
+        return Err(format!(
+            "composite_bloom_plane contract violated: bloom.len() ({bloom_f32_len}) < {n_pixels}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates the Lean 4 `#[launch_contract]` preconditions for `rgba8_to_luma_bt709`:
 /// `rgba_u8_len >= 4 * n_pixels` and `luma_u8_len >= n_pixels`.
 #[inline]
@@ -202,6 +257,16 @@ mod tests {
         assert!(check_freq_mul_plane_contract(64, 64, 32).is_ok());
         assert!(check_freq_mul_plane_contract(62, 64, 32).is_err());
         assert!(check_freq_mul_plane_contract(64, 62, 32).is_err());
+
+        assert!(check_bright_pass_extract_1d_contract(128, 32, 32, 32, 32).is_ok());
+        assert!(check_bright_pass_extract_1d_contract(127, 32, 32, 32, 32).is_err());
+        assert!(check_bright_pass_extract_1d_contract(128, 31, 32, 32, 32).is_err());
+        assert!(check_bright_pass_extract_1d_contract(128, 32, 31, 32, 32).is_err());
+        assert!(check_bright_pass_extract_1d_contract(128, 32, 32, 31, 32).is_err());
+
+        assert!(check_composite_bloom_plane_contract(32, 32, 32).is_ok());
+        assert!(check_composite_bloom_plane_contract(31, 32, 32).is_err());
+        assert!(check_composite_bloom_plane_contract(32, 31, 32).is_err());
 
         assert!(check_rgba8_to_luma_contract(128, 32, 32).is_ok());
         assert!(check_rgba8_to_luma_contract(127, 32, 32).is_err());

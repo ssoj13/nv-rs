@@ -1322,6 +1322,14 @@ pub fn split_image(
     if input.width == 0 || input.height == 0 {
         return Err(Error::Invalid("cannot split an empty image"));
     }
+    if output.width == 0 || output.height == 0 {
+        return Err(Error::Invalid("cannot split into an empty output image"));
+    }
+    if !output.width.is_multiple_of(input.width) || !output.height.is_multiple_of(input.height) {
+        return Err(Error::Invalid(
+            "output image dimensions must be an exact multiple of input dimensions",
+        ));
+    }
     let in_pixel = i64::from(pixel_stride(input)?);
     let out_pixel = i64::from(pixel_stride(output)?);
     let (in_w, in_h) = (i64::from(input.width), i64::from(input.height));
@@ -1394,4 +1402,60 @@ pub fn split_image(
         }
     }
     Ok(tiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_image(width: u32, height: u32) -> sys::OptixImage2D {
+        sys::OptixImage2D {
+            data: 0x1000,
+            width,
+            height,
+            rowStrideInBytes: width.saturating_mul(16),
+            pixelStrideInBytes: 16,
+            format: sys::OptixPixelFormat_OPTIX_PIXEL_FORMAT_FLOAT4,
+        }
+    }
+
+    #[test]
+    fn split_image_rejects_empty_or_non_multiple_output() {
+        let input = test_image(64, 64);
+        assert!(matches!(
+            split_image(&input, &test_image(0, 64), 8, 32, 32),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            split_image(&input, &test_image(64, 0), 8, 32, 32),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            split_image(&input, &test_image(32, 64), 8, 32, 32),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            split_image(&input, &test_image(100, 128), 8, 32, 32),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            split_image(&input, &test_image(128, 100), 8, 32, 32),
+            Err(Error::Invalid(_))
+        ));
+
+        let tiles_1x = split_image(&input, &test_image(64, 64), 8, 32, 32).expect("1x split");
+        assert!(!tiles_1x.is_empty());
+        assert!(
+            tiles_1x
+                .iter()
+                .all(|t| t.output.width > 0 && t.output.height > 0)
+        );
+
+        let tiles_2x = split_image(&input, &test_image(128, 128), 8, 32, 32).expect("2x split");
+        assert_eq!(tiles_2x.len(), tiles_1x.len());
+        for (a, b) in tiles_1x.iter().zip(&tiles_2x) {
+            assert_eq!(b.output.width, a.output.width * 2);
+            assert_eq!(b.output.height, a.output.height * 2);
+        }
+    }
 }

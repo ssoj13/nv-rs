@@ -375,7 +375,13 @@ unsafe extern "C" fn buffer_completed(
         }
         let mut dropped = 0usize;
         // SAFETY: `dropped` is a valid out-pointer; `ctx` may be null for global records.
-        let _ = unsafe { sys::cuptiActivityGetNumDroppedRecords(ctx, stream_id, &mut dropped) };
+        let rc = unsafe { sys::cuptiActivityGetNumDroppedRecords(ctx, stream_id, &mut dropped) };
+        teardown::check(
+            Library::Cupti,
+            "cuptiActivityGetNumDroppedRecords",
+            rc as i64,
+            sys::CUptiResult_CUPTI_SUCCESS as i64,
+        );
 
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         st.records.append(&mut parsed);

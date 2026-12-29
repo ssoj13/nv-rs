@@ -26,15 +26,14 @@ pub mod guid;
 pub use nv_enc_sys as sys;
 
 use cuda_core::{Context, DriverError, Stream};
-use nv_cuda_ext::media;
 use nv_cuda_ext::teardown::{self, Library};
+use nv_cuda_ext::{media, same_context};
 use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::zeroed;
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Raw `NVENCSTATUS` code wrapped as a `Copy` integer newtype so newer driver codes stay valid.
@@ -593,6 +592,39 @@ pub struct PacketInfo {
     pub size_bytes: usize,
 }
 
+/// FIFO release tracker for frames buffered by B-frame / lookahead reordering
+/// (`NV_ENC_ERR_NEED_MORE_INPUT`).
+///
+/// Invariant: `released_seq <= submitted_seq`. Every `NeedMoreInput` assigns the next sequence
+/// number (`submitted_seq`); each subsequent `Ready` unlocks at most one pending buffered frame
+/// in FIFO order, and `flush_eos` unlocks all remaining buffered frames.
+#[derive(Default, Debug)]
+struct ReorderQueue {
+    submitted_seq: u64,
+    released_seq: u64,
+}
+
+impl ReorderQueue {
+    fn on_need_more_input(&mut self) -> u64 {
+        self.submitted_seq = self.submitted_seq.saturating_add(1);
+        self.submitted_seq
+    }
+
+    fn on_ready(&mut self) {
+        if self.released_seq < self.submitted_seq {
+            self.released_seq += 1;
+        }
+    }
+
+    fn on_flush_eos(&mut self) {
+        self.released_seq = self.submitted_seq;
+    }
+
+    fn is_released(&self, seq: u64) -> bool {
+        self.released_seq >= seq
+    }
+}
+
 /// An open NVENC hardware encoder session bound to a `cuda_core::Context`.
 pub struct EncodeSession {
     raw: *mut c_void,
@@ -600,9 +632,8 @@ pub struct EncodeSession {
     list: &'static sys::NV_ENCODE_API_FUNCTION_LIST,
     initialized: bool,
     lock: Mutex<()>,
-    /// Incremented (under `lock`) by every `Ready` encode and every EOS flush; an output buffered at
-    /// epoch `e` by `NeedMoreInput` becomes lockable once the epoch exceeds `e`.
-    ready_epoch: AtomicU64,
+    /// FIFO reorder tracker for outputs buffered by `NeedMoreInput`.
+    reorder: Mutex<ReorderQueue>,
     /// Streams passed to `nvEncSetIOCudaStreams`; dropped after the encoder is destroyed.
     io_streams: Mutex<Option<IoStreams>>,
 }
@@ -611,8 +642,8 @@ pub struct EncodeSession {
 // session calls are serialized and the `Arc<Context>` / static function table are `Send + Sync`;
 // `IoStreams` only owns `Arc<Stream>`s and a heap cell that is never read on the Rust side.
 unsafe impl Send for EncodeSession {}
-// SAFETY: Every NVENC API call using `self.raw` is serialized by `self.lock`; `io_streams` is behind
-// its own `Mutex` and `ready_epoch` is atomic.
+// SAFETY: Every NVENC API call using `self.raw` is serialized by `self.lock`; `io_streams` and
+// `reorder` are behind their own `Mutex`es.
 unsafe impl Sync for EncodeSession {}
 
 /// CUDA streams handed to `nvEncSetIOCudaStreams`, kept alive until the session is destroyed or
@@ -671,7 +702,7 @@ impl EncodeSession {
             list,
             initialized: false,
             lock: Mutex::new(()),
-            ready_epoch: AtomicU64::new(0),
+            reorder: Mutex::new(ReorderQueue::default()),
             io_streams: Mutex::new(None),
         }))
     }
@@ -687,6 +718,7 @@ impl EncodeSession {
 
     /// Queries an integer capability (`NV_ENC_CAPS`) for `codec`.
     pub fn caps(&self, codec: Codec, cap: sys::NV_ENC_CAPS) -> Result<i32> {
+        self.cuda.bind_to_thread()?;
         let get_caps = entry!(self.list, nvEncGetEncodeCaps);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_CAPS_PARAM`.
         let mut param: sys::NV_ENC_CAPS_PARAM = unsafe { zeroed() };
@@ -707,6 +739,7 @@ impl EncodeSession {
         preset: Preset,
         tuning: Tuning,
     ) -> Result<EncodeConfig> {
+        self.cuda.bind_to_thread()?;
         let get_preset = entry!(self.list, nvEncGetEncodePresetConfigEx);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_PRESET_CONFIG`.
         let mut out: sys::NV_ENC_PRESET_CONFIG = unsafe { zeroed() };
@@ -792,6 +825,13 @@ impl EncodeSession {
     /// The session keeps both streams alive until it is destroyed or this is called again, so the
     /// driver never uses a destroyed (or pooled and reused) `CUstream` handle.
     pub fn set_io_streams(&self, input: &Arc<Stream>, output: &Arc<Stream>) -> Result<()> {
+        if !same_context(input.context(), &self.cuda) || !same_context(output.context(), &self.cuda)
+        {
+            return Err(Error::Invalid(
+                "I/O streams must belong to the encode session's CUDA context",
+            ));
+        }
+        self.cuda.bind_to_thread()?;
         let set_streams = entry!(self.list, nvEncSetIOCudaStreams);
         let streams = IoStreams {
             cells: NonNull::from(Box::leak(Box::new([
@@ -834,13 +874,13 @@ impl EncodeSession {
                 "output bitstream belongs to a different encode session",
             ));
         }
-        let (input_ptr, format, width, height, pitch, input_session) = match input {
+        let (input_ptr, format, width, height, pitch, require_pitch, input_session) = match input {
             EncodeInput::Buffer(b) => {
                 // The driver chose the allocation pitch; pass what `nvEncLockInputBuffer` reported.
                 let p = b.locked_pitch.ok_or(Error::Invalid(
                     "input buffer must be locked and filled before encoding",
                 ))?;
-                (b.raw, b.format, b.width, b.height, p, b.session.raw)
+                (b.raw, b.format, b.width, b.height, p, true, b.session.raw)
             }
             EncodeInput::Mapped(m) => (
                 m.mapped,
@@ -848,6 +888,7 @@ impl EncodeSession {
                 m.res.width,
                 m.res.height,
                 m.res.pitch,
+                !m.res.is_cuda_array,
                 m.res.session.raw,
             ),
         };
@@ -856,11 +897,12 @@ impl EncodeSession {
                 "input surface belongs to a different encode session",
             ));
         }
-        if width == 0 || height == 0 || pitch == 0 {
+        if width == 0 || height == 0 || (require_pitch && pitch == 0) {
             return Err(Error::Invalid(
                 "input dimensions and pitch must be non-zero",
             ));
         }
+        self.cuda.bind_to_thread()?;
         let encode_fn = entry!(self.list, nvEncEncodePicture);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_PIC_PARAMS`.
         let mut pic: sys::NV_ENC_PIC_PARAMS = unsafe { zeroed() };
@@ -882,11 +924,19 @@ impl EncodeSession {
         let outcome = encode_outcome(status, Some(self.raw), self.list)?;
         match outcome {
             EncodeOutcome::Ready => {
-                self.ready_epoch.fetch_add(1, Ordering::Relaxed);
-                output.buffered_at = None;
+                self.reorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_ready();
+                output.buffered_seq = None;
             }
             EncodeOutcome::NeedMoreInput => {
-                output.buffered_at = Some(self.ready_epoch.load(Ordering::Relaxed));
+                let seq = self
+                    .reorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_need_more_input();
+                output.buffered_seq = Some(seq);
             }
         }
         Ok(outcome)
@@ -897,6 +947,7 @@ impl EncodeSession {
         if !self.initialized {
             return Err(Error::Invalid("encode session is not initialized"));
         }
+        self.cuda.bind_to_thread()?;
         let encode_fn = entry!(self.list, nvEncEncodePicture);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_PIC_PARAMS`.
         let mut pic: sys::NV_ENC_PIC_PARAMS = unsafe { zeroed() };
@@ -907,7 +958,10 @@ impl EncodeSession {
         let status = unsafe { encode_fn(self.raw, &mut pic) };
         check("nvEncEncodePicture(EOS)", status, Some(self.raw), self.list)?;
         // EOS drains the reorder queue: every output still pending becomes lockable.
-        self.ready_epoch.fetch_add(1, Ordering::Relaxed);
+        self.reorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_flush_eos();
         Ok(())
     }
 }
@@ -959,6 +1013,7 @@ impl InputBuffer {
         if width == 0 || height == 0 {
             return Err(Error::Invalid("input buffer dimensions must be non-zero"));
         }
+        session.cuda.bind_to_thread()?;
         let create_fn = entry!(session.list, nvEncCreateInputBuffer);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_CREATE_INPUT_BUFFER`.
         let mut params: sys::NV_ENC_CREATE_INPUT_BUFFER = unsafe { zeroed() };
@@ -987,6 +1042,7 @@ impl InputBuffer {
 
     /// Locks the buffer for CPU write access; unlocked automatically on `Drop`.
     pub fn lock(&mut self) -> Result<InputLock<'_>> {
+        self.session.cuda.bind_to_thread()?;
         let lock_fn = entry!(self.session.list, nvEncLockInputBuffer);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_LOCK_INPUT_BUFFER`.
         let mut params: sys::NV_ENC_LOCK_INPUT_BUFFER = unsafe { zeroed() };
@@ -1034,6 +1090,9 @@ impl InputBuffer {
 
 impl Drop for InputBuffer {
     fn drop(&mut self) {
+        if !teardown::bind(&self.session.cuda) {
+            return;
+        }
         if let Some(destroy_fn) = self.session.list.nvEncDestroyInputBuffer {
             let _guard = self.session.lock_session();
             // SAFETY: `self.raw` was created by `nvEncCreateInputBuffer` on `self.session`.
@@ -1088,6 +1147,9 @@ impl InputLock<'_> {
 
 impl Drop for InputLock<'_> {
     fn drop(&mut self) {
+        if !teardown::bind(&self.buf.session.cuda) {
+            return;
+        }
         if let Some(unlock_fn) = self.buf.session.list.nvEncUnlockInputBuffer {
             let _guard = self.buf.session.lock_session();
             // SAFETY: `self.buf.raw` is currently locked by this guard.
@@ -1124,6 +1186,7 @@ pub struct RegisteredResource {
     height: u32,
     pitch: u32,
     format: BufferFormat,
+    is_cuda_array: bool,
 }
 
 impl RegisteredResource {
@@ -1149,6 +1212,7 @@ impl RegisteredResource {
             ));
         }
         check_row_pitch(format, width, pitch)?;
+        session.cuda.bind_to_thread()?;
         let reg_fn = entry!(session.list, nvEncRegisterResource);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_REGISTER_RESOURCE`.
         let mut params: sys::NV_ENC_REGISTER_RESOURCE = unsafe { zeroed() };
@@ -1177,10 +1241,13 @@ impl RegisteredResource {
             height,
             pitch,
             format,
+            is_cuda_array: false,
         })
     }
 
     /// Registers a 2D CUDA array (`CUarray`) created with `CUDA_ARRAY3D_SURFACE_LDST`.
+    ///
+    /// `pitch_bytes` may be `0`; `nvEncodeAPI.h` ignores `pitch` for CUDA array resources.
     ///
     /// # Safety
     /// `array` must be a valid 2D `CUarray` on `session.cuda()` and outlive this [`RegisteredResource`].
@@ -1192,11 +1259,12 @@ impl RegisteredResource {
         pitch_bytes: u32,
         format: BufferFormat,
     ) -> Result<Self> {
-        if array.is_null() || width == 0 || height == 0 || pitch_bytes == 0 {
+        if array.is_null() || width == 0 || height == 0 {
             return Err(Error::Invalid(
                 "CUDA array handle and dimensions must be non-zero",
             ));
         }
+        session.cuda.bind_to_thread()?;
         let reg_fn = entry!(session.list, nvEncRegisterResource);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_REGISTER_RESOURCE`.
         let mut params: sys::NV_ENC_REGISTER_RESOURCE = unsafe { zeroed() };
@@ -1224,11 +1292,13 @@ impl RegisteredResource {
             height,
             pitch: pitch_bytes,
             format,
+            is_cuda_array: true,
         })
     }
 
     /// Maps the registered resource for one encode submission; unmapped automatically on `Drop`.
     pub fn map(&mut self) -> Result<MappedResource<'_>> {
+        self.session.cuda.bind_to_thread()?;
         let map_fn = entry!(self.session.list, nvEncMapInputResource);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_MAP_INPUT_RESOURCE`.
         let mut params: sys::NV_ENC_MAP_INPUT_RESOURCE = unsafe { zeroed() };
@@ -1274,6 +1344,9 @@ impl RegisteredResource {
 
 impl Drop for RegisteredResource {
     fn drop(&mut self) {
+        if !teardown::bind(&self.session.cuda) {
+            return;
+        }
         if let Some(unreg_fn) = self.session.list.nvEncUnregisterResource {
             let _guard = self.session.lock_session();
             // SAFETY: `self.raw` was registered on `self.session` and all `MappedResource` guards have dropped.
@@ -1303,6 +1376,9 @@ impl MappedResource<'_> {
 
 impl Drop for MappedResource<'_> {
     fn drop(&mut self) {
+        if !teardown::bind(&self.res.session.cuda) {
+            return;
+        }
         if let Some(unmap_fn) = self.res.session.list.nvEncUnmapInputResource {
             let _guard = self.res.session.lock_session();
             // SAFETY: `self.mapped` was returned by `nvEncMapInputResource`.
@@ -1321,13 +1397,14 @@ impl Drop for MappedResource<'_> {
 pub struct OutputBitstream {
     raw: sys::NV_ENC_OUTPUT_PTR,
     session: Arc<EncodeSession>,
-    /// Session `ready_epoch` at which the last submission returned `NeedMoreInput`.
-    buffered_at: Option<u64>,
+    /// FIFO sequence number assigned when the last submission returned `NeedMoreInput`.
+    buffered_seq: Option<u64>,
 }
 
 impl OutputBitstream {
     /// Allocates an output bitstream buffer on `session`.
     pub fn new(session: &Arc<EncodeSession>) -> Result<Self> {
+        session.cuda.bind_to_thread()?;
         let create_fn = entry!(session.list, nvEncCreateBitstreamBuffer);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_CREATE_BITSTREAM_BUFFER`.
         let mut params: sys::NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { zeroed() };
@@ -1344,7 +1421,7 @@ impl OutputBitstream {
         Ok(Self {
             raw: params.bitstreamBuffer,
             session: session.clone(),
-            buffered_at: None,
+            buffered_seq: None,
         })
     }
 
@@ -1354,13 +1431,19 @@ impl OutputBitstream {
     /// [`EncodeOutcome::NeedMoreInput`] that no later `Ready` submission or EOS has released
     /// (`nvEncodeAPI.h`: the client "cannot call ::NvEncLockBitstream()" on such a buffer).
     pub fn lock(&mut self) -> Result<BitstreamLock<'_>> {
-        if let Some(at) = self.buffered_at
-            && self.session.ready_epoch.load(Ordering::Relaxed) <= at
+        if let Some(seq) = self.buffered_seq
+            && !self
+                .session
+                .reorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_released(seq)
         {
             return Err(Error::Invalid(
                 "output bitstream holds a frame buffered for B-frame reordering; submit more frames or flush_eos first",
             ));
         }
+        self.session.cuda.bind_to_thread()?;
         let lock_fn = entry!(self.session.list, nvEncLockBitstream);
         let unlock_fn = entry!(self.session.list, nvEncUnlockBitstream);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_LOCK_BITSTREAM`.
@@ -1397,7 +1480,7 @@ impl OutputBitstream {
             }
             (size_bytes, ptr)
         };
-        self.buffered_at = None;
+        self.buffered_seq = None;
         let info = PacketInfo {
             frame_idx: params.frameIdx,
             timestamp: params.outputTimeStamp,
@@ -1418,6 +1501,9 @@ impl OutputBitstream {
 
 impl Drop for OutputBitstream {
     fn drop(&mut self) {
+        if !teardown::bind(&self.session.cuda) {
+            return;
+        }
         if let Some(destroy_fn) = self.session.list.nvEncDestroyBitstreamBuffer {
             let _guard = self.session.lock_session();
             // SAFETY: `self.raw` was created by `nvEncCreateBitstreamBuffer` on `self.session`.
@@ -1460,6 +1546,9 @@ impl BitstreamLock<'_> {
 
 impl Drop for BitstreamLock<'_> {
     fn drop(&mut self) {
+        if !teardown::bind(&self.buf.session.cuda) {
+            return;
+        }
         if let Some(unlock_fn) = self.buf.session.list.nvEncUnlockBitstream {
             let _guard = self.buf.session.lock_session();
             // SAFETY: `self.buf.raw` is currently locked by this guard.
@@ -1642,5 +1731,44 @@ mod tests {
         let copy = code;
         assert_eq!(code, copy);
         assert!(code.to_string().contains("NVENC status"));
+    }
+
+    #[test]
+    fn reorder_queue_unlocks_multi_bframe_outputs_in_fifo_order() {
+        let mut q = ReorderQueue::default();
+
+        // Leading Ready (e.g. initial I-frame) must never pre-unlock later buffered B-frames.
+        q.on_ready();
+        let b1 = q.on_need_more_input();
+        let b2 = q.on_need_more_input();
+        let b3 = q.on_need_more_input();
+        assert!(!q.is_released(b1));
+        assert!(!q.is_released(b2));
+        assert!(!q.is_released(b3));
+
+        // First Ready unlocks only the oldest buffered frame (b1), not b2 or b3.
+        q.on_ready();
+        assert!(q.is_released(b1));
+        assert!(!q.is_released(b2));
+        assert!(!q.is_released(b3));
+
+        // Second Ready unlocks b2 while b3 remains pending.
+        q.on_ready();
+        assert!(q.is_released(b2));
+        assert!(!q.is_released(b3));
+
+        // flush_eos unlocks all remaining buffered outputs at once.
+        let b4 = q.on_need_more_input();
+        assert!(!q.is_released(b3));
+        assert!(!q.is_released(b4));
+        q.on_flush_eos();
+        assert!(q.is_released(b3));
+        assert!(q.is_released(b4));
+
+        // A later NeedMoreInput after flush_eos is still blocked until a new Ready or flush_eos.
+        let b5 = q.on_need_more_input();
+        assert!(!q.is_released(b5));
+        q.on_ready();
+        assert!(q.is_released(b5));
     }
 }

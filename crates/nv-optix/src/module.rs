@@ -931,6 +931,7 @@ impl ProgramGroup {
 
     /// Writes this group's 32-byte SBT record header.
     pub(crate) fn pack_header(&self, header: &mut [u8; crate::sbt::HEADER]) -> Result<()> {
+        self.ctx.cuda().bind_to_thread()?;
         // SAFETY: `header` is a writable 32-byte buffer, the size OptiX writes.
         check("optixSbtRecordPackHeader", unsafe {
             entry!(self.ctx.table(), optixSbtRecordPackHeader)(self.raw, header.as_mut_ptr().cast())

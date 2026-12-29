@@ -70,7 +70,17 @@ impl Drop for NvApiSession {
     fn drop(&mut self) {
         // SAFETY: `NvApiSession` is only created after `NvAPI_Initialize` succeeds; `NvAPI_Unload`
         // balances that initialization.
-        let _ = unsafe { sys::NvAPI_Unload() };
+        let code = unsafe { sys::NvAPI_Unload() };
+        if let Err(err) = check("NvAPI_Unload", code) {
+            nv_loader::diag::record_event(
+                nv_loader::diag::Level::Error,
+                "nvapi",
+                "NvAPI_Unload",
+                err.to_string(),
+                0,
+                false,
+            );
+        }
     }
 }
 
@@ -629,7 +639,17 @@ impl Drop for DrsSession {
     fn drop(&mut self) {
         // SAFETY: `self.handle` was created by `NvAPI_DRS_CreateSession` and has not been
         // destroyed yet.
-        let _ = unsafe { sys::NvAPI_DRS_DestroySession(self.handle) };
+        let code = unsafe { sys::NvAPI_DRS_DestroySession(self.handle) };
+        if let Err(err) = check("NvAPI_DRS_DestroySession", code) {
+            nv_loader::diag::record_event(
+                nv_loader::diag::Level::Error,
+                "nvapi",
+                "NvAPI_DRS_DestroySession",
+                err.to_string(),
+                0,
+                false,
+            );
+        }
     }
 }
 

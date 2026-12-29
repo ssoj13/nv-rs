@@ -339,9 +339,9 @@ extern "C" __global__ void composite_bloom(
 
     size_t dst_idx = (size_t)y * (size_t)w + (size_t)x;
     float4 dst = color[dst_idx];
-    dst.x += br * intensity;
-    dst.y += bg * intensity;
-    dst.z += bb * intensity;
+    dst.x = sanitize_radiance(sanitize_radiance(dst.x) + br * intensity);
+    dst.y = sanitize_radiance(sanitize_radiance(dst.y) + bg * intensity);
+    dst.z = sanitize_radiance(sanitize_radiance(dst.z) + bb * intensity);
     color[dst_idx] = dst;
 }
 
@@ -1025,7 +1025,7 @@ impl FftBloomPass {
 
 impl Drop for FftBloomPass {
     fn drop(&mut self) {
-        if self.state.is_some() {
+        if self.state.is_some() && nv_cuda_ext::teardown::bind(&self.cuda) {
             let s = self.scratch.stream();
             if let Err(err) = s.synchronize() {
                 s.context().record_err(Err::<(), _>(err));

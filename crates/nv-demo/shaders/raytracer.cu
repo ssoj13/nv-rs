@@ -844,6 +844,7 @@ extern "C" __global__ void __raygen__render() {
                     first_depth = 1e6f;
                     float2 prev_px;
                     if (has_prev_cam && project_prev_pinhole(dir, prev_fwd, prev_rgt, prev_up, prev_tan_fov, aspect, prev_px)) {
+                        // Ray passed through jittered (px, py); prev_px - px yields unjittered MV ((0, 0) when static).
                         first_motion = make_float2(prev_px.x - px, prev_px.y - py);
                     }
                 }
@@ -875,6 +876,7 @@ extern "C" __global__ void __raygen__render() {
                 if (has_prev_cam
                     && project_prev_pinhole(f3_sub(prev_world_pos, prev_pos), prev_fwd, prev_rgt, prev_up, prev_tan_fov, aspect, prev_px))
                 {
+                    // Ray passed through jittered (px, py); prev_px - px yields unjittered MV ((0, 0) when static).
                     first_motion = make_float2(prev_px.x - px, prev_px.y - py);
                 }
             }
@@ -1357,7 +1359,7 @@ extern "C" __global__ void __intersection__fractal() {
     float* o = &orig.x;
     float* d = &dir.x;
     for (int i = 0; i < 3; ++i) {
-        float invD = 1.0f / (fabsf(d[i]) > 1e-7f ? d[i] : 1e-7f);
+        float invD = 1.0f / (fabsf(d[i]) > 1e-7f ? d[i] : (d[i] < 0.0f ? -1e-7f : 1e-7f));
         float ta = (bmin - o[i]) * invD;
         float tb = (bmax - o[i]) * invD;
         if (invD < 0.0f) { float tmp = ta; ta = tb; tb = tmp; }
@@ -1445,7 +1447,7 @@ extern "C" __global__ void __intersection__fractal_shadow() {
     float* o = &orig.x;
     float* d = &dir.x;
     for (int i = 0; i < 3; ++i) {
-        float invD = 1.0f / (fabsf(d[i]) > 1e-7f ? d[i] : 1e-7f);
+        float invD = 1.0f / (fabsf(d[i]) > 1e-7f ? d[i] : (d[i] < 0.0f ? -1e-7f : 1e-7f));
         float ta = (bmin - o[i]) * invD;
         float tb = (bmax - o[i]) * invD;
         if (invD < 0.0f) { float tmp = ta; ta = tb; tb = tmp; }

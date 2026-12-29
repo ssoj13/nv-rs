@@ -2309,11 +2309,13 @@ impl Accel {
         // buffer belong to that context.
         let own = target.as_ref().is_some_and(|a| Arc::ptr_eq(&a.ctx, ctx));
 
-        // Fast path: in-place `OPTIX_BUILD_OPERATION_UPDATE` when count, topology, build flags and
-        // motion are unchanged.
+        // Fast path: in-place `OPTIX_BUILD_OPERATION_UPDATE` when count, topology, build flags,
+        // motion, and stream are unchanged. A stream change falls through to the full BUILD path
+        // below, where `existing.stream` is updated (if uniquely owned) or a new `Accel` is built.
         if !force_rebuild
             && own
             && let Some(existing) = target.as_ref()
+            && same_stream(&existing.stream, stream)
             && (existing.flags & sys::OptixBuildFlags_OPTIX_BUILD_FLAG_ALLOW_UPDATE as u32) != 0
             && existing.flags == flags
             && same_motion(&existing.motion, &motion)

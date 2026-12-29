@@ -24,7 +24,17 @@ impl Drop for NvmlSession {
     fn drop(&mut self) {
         // SAFETY: `NvmlSession` is only constructed after a successful `nvmlInit_v2` or
         // `nvmlInitWithFlags` call; `nvmlShutdown` balances that single initialization.
-        let _ = unsafe { sys::nvmlShutdown() };
+        let code = unsafe { sys::nvmlShutdown() };
+        if let Err(err) = check("nvmlShutdown", code) {
+            nv_loader::diag::record_event(
+                nv_loader::diag::Level::Error,
+                "nvml",
+                "nvmlShutdown",
+                err.to_string(),
+                0,
+                false,
+            );
+        }
     }
 }
 

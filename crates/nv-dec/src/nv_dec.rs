@@ -17,7 +17,7 @@
 pub use nv_cuvid_sys as sys;
 
 use cuda_core::{Context, DriverError, IntoResult, Stream};
-use nv_cuda_ext::media;
+use nv_cuda_ext::{media, same_context};
 use std::any::Any;
 use std::ffi::{c_int, c_ulong, c_void};
 use std::fmt;
@@ -366,14 +366,20 @@ impl VideoFormat {
 
     /// Display width derived from `display_area`, falling back to `coded_width`.
     pub fn display_width(&self) -> u32 {
-        let w = self.display_area.right - self.display_area.left;
-        if w > 0 { w as u32 } else { self.coded_width }
+        let w = i64::from(self.display_area.right) - i64::from(self.display_area.left);
+        u32::try_from(w)
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(self.coded_width)
     }
 
     /// Display height derived from `display_area`, falling back to `coded_height`.
     pub fn display_height(&self) -> u32 {
-        let h = self.display_area.bottom - self.display_area.top;
-        if h > 0 { h as u32 } else { self.coded_height }
+        let h = i64::from(self.display_area.bottom) - i64::from(self.display_area.top);
+        u32::try_from(h)
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(self.coded_height)
     }
 }
 
@@ -754,6 +760,12 @@ impl DecoderConfig {
                 .map_err(|_| Error::Invalid("coded height exceeds the i32 range"))?;
             (0, coded)
         };
+        let target_width = w
+            .checked_add(w & 1)
+            .ok_or(Error::Invalid("display width overflow when aligning to 2"))?;
+        let target_height = h
+            .checked_add(h & 1)
+            .ok_or(Error::Invalid("display height overflow when aligning to 2"))?;
         Ok(Self {
             width: fmt.coded_width,
             height: fmt.coded_height,
@@ -769,8 +781,8 @@ impl DecoderConfig {
                 right,
                 bottom,
             },
-            target_width: w + (w & 1),
-            target_height: h + (h & 1),
+            target_width,
+            target_height,
             num_output_surfaces: 2,
         })
     }
@@ -872,6 +884,13 @@ impl VideoDecoder {
         disp: &DisplayInfo,
         stream: Option<&'a Stream>,
     ) -> Result<MappedFrame<'a>> {
+        if let Some(s) = stream
+            && !same_context(s.context(), &self.cuda)
+        {
+            return Err(Error::Invalid(
+                "map stream must belong to the video decoder's CUDA context",
+            ));
+        }
         self.cuda.bind_to_thread()?;
         // SAFETY: all-zero bit pattern is valid for `CUVIDPROCPARAMS`.
         let mut proc_params: sys::CUVIDPROCPARAMS = unsafe { zeroed() };
@@ -1017,6 +1036,11 @@ impl MappedFrame<'_> {
         rows: usize,
         dst_host: *mut c_void,
     ) -> Result<()> {
+        if !same_context(stream.context(), &self.decoder.cuda) {
+            return Err(Error::Invalid(
+                "copy stream must belong to the video decoder's CUDA context",
+            ));
+        }
         self.decoder.cuda.bind_to_thread()?;
         // `cuvidMapVideoFrame64` post-processes on the map stream; a copy on any other stream
         // (cuda-core streams are non-blocking, so not even the legacy NULL stream orders them)
@@ -1219,5 +1243,32 @@ mod tests {
             }
         );
         assert_eq!((cfg.target_width, cfg.target_height), (256, 144));
+    }
+
+    #[test]
+    fn display_area_and_alignment_handle_extreme_values_without_overflow() {
+        let huge_positive = DisplayArea {
+            left: i32::MIN,
+            top: i32::MIN,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        };
+        let fmt_huge = format((1920, 1080), huge_positive);
+        assert_eq!(fmt_huge.display_width(), u32::MAX);
+        assert_eq!(fmt_huge.display_height(), u32::MAX);
+        assert!(matches!(
+            DecoderConfig::from_video_format(&fmt_huge, SurfaceFormat::Nv12),
+            Err(Error::Invalid(_))
+        ));
+
+        let huge_negative = DisplayArea {
+            left: i32::MAX,
+            top: i32::MAX,
+            right: i32::MIN,
+            bottom: i32::MIN,
+        };
+        let fmt_neg = format((1280, 720), huge_negative);
+        assert_eq!(fmt_neg.display_width(), 1280);
+        assert_eq!(fmt_neg.display_height(), 720);
     }
 }

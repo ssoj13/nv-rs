@@ -41,40 +41,83 @@ pub const EMPTY_MP4_ERROR: &str = "MP4 recording has no video samples; no file w
 /// Per-process sequence number that keeps concurrent partial file names unique.
 static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Owner of the in-progress partial file: removes it on drop unless [`Self::commit`] renamed it.
+/// Owner of an in-progress temp file: removes it on drop unless [`Self::commit`] renamed it.
 ///
-/// Declared after the writer in [`Mp4Muxer`] so the file handle is closed before removal.
-struct PartialFile {
+/// Declared after any open file handle/writer so the handle closes before removal.
+pub(crate) struct PartialFile {
     tmp: PathBuf,
     dst: PathBuf,
     armed: bool,
 }
 
 impl PartialFile {
-    /// Builds a unique hidden sibling path of `dst` (same directory, so the rename is atomic).
-    fn sibling_of(dst: &Path) -> Result<PathBuf, String> {
+    /// Builds a unique hidden sibling path of `dst` with extension `ext` (same directory, so the
+    /// rename is atomic).
+    pub(crate) fn sibling_with_ext(dst: &Path, ext: &str) -> Result<PathBuf, String> {
         let raw = dst.as_os_str().to_string_lossy();
         if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
             return Err(format!(
-                "MP4 output path '{}' ends with a directory separator",
+                "output path '{}' ends with a directory separator",
                 dst.display()
             ));
         }
+        if ext.is_empty() {
+            return Err("atomic write temporary extension must be non-empty".to_string());
+        }
         let name = dst
             .file_name()
-            .ok_or_else(|| format!("MP4 output path '{}' has no file name", dst.display()))?;
+            .ok_or_else(|| format!("output path '{}' has no file name", dst.display()))?;
         let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = OsString::from(".");
         tmp_name.push(name);
-        tmp_name.push(format!(".{}-{seq}.partial", std::process::id()));
+        tmp_name.push(format!(".{}-{seq}.{ext}", std::process::id()));
         Ok(dst.with_file_name(tmp_name))
     }
 
+    /// Builds a unique hidden `.partial` sibling path of `dst`.
+    #[cfg(test)]
+    fn sibling_of(dst: &Path) -> Result<PathBuf, String> {
+        Self::sibling_with_ext(dst, "partial")
+    }
+
+    /// Creates parent directories if needed and opens a brand-new sibling temp file for `dst`.
+    pub(crate) fn create(dst: &Path, ext: &str) -> Result<(File, Self), String> {
+        let tmp = Self::sibling_with_ext(dst, ext)?;
+        if let Some(parent) = tmp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create output directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create temp file '{}': {e}", tmp.display()))?;
+        Ok((
+            file,
+            Self {
+                tmp,
+                dst: dst.to_path_buf(),
+                armed: true,
+            },
+        ))
+    }
+
+    /// Path of the temporary sibling file.
+    pub(crate) fn tmp_path(&self) -> &Path {
+        &self.tmp
+    }
+
     /// Atomically moves the finished partial file onto the final path.
-    fn commit(&mut self) -> Result<(), String> {
+    pub(crate) fn commit(&mut self) -> Result<(), String> {
         std::fs::rename(&self.tmp, &self.dst).map_err(|e| {
             format!(
-                "failed to rename MP4 '{}' -> '{}': {e}",
+                "failed to rename '{}' -> '{}': {e}",
                 self.tmp.display(),
                 self.dst.display()
             )
@@ -94,7 +137,7 @@ impl Drop for PartialFile {
         {
             // Drop cannot return the error; report it like the other export-worker failures.
             eprintln!(
-                "nv-kit: failed to remove partial MP4 '{}': {e}",
+                "nv-kit: failed to remove partial file '{}': {e}",
                 self.tmp.display()
             );
         }
@@ -117,13 +160,22 @@ fn annexb_nals(data: &[u8]) -> AnnexbNals<'_> {
     }
 }
 
-/// Finds the first `00 00 01` or `00 00 00 01` start code at or after `from`.
+/// Finds the next Annex-B start code (`00 00 01` preceded by any number of zero bytes)
+/// at or after `from`, returning `(code_start, payload_start)`.
+///
+/// Consumes extra leading `0x00` bytes in runs such as `00 00 00 00 01` so they never leak as
+/// stray trailing zero bytes into the preceding NAL unit.
 fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while let Some(rest) = data.get(i..) {
         match rest {
-            [0, 0, 1, ..] => return Some((i, i + 3)),
-            [0, 0, 0, 1, ..] => return Some((i, i + 4)),
+            [0, 0, 1, ..] => {
+                let mut code_start = i;
+                while code_start > from && data.get(code_start - 1) == Some(&0) {
+                    code_start -= 1;
+                }
+                return Some((code_start, i + 3));
+            }
             [_, _, _, ..] => i += 1,
             _ => return None,
         }
@@ -200,22 +252,7 @@ impl Mp4Muxer {
             return Err("MP4 dimensions must be non-zero".to_string());
         }
 
-        let tmp = PartialFile::sibling_of(path)?;
-        if let Some(parent) = tmp.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create MP4 output directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| format!("failed to create MP4 file '{}': {e}", tmp.display()))?;
+        let (file, partial) = PartialFile::create(path, "partial")?;
 
         let ftyp = build_ftyp(profile);
         let mdat_header_offset = ftyp.len() as u64;
@@ -223,11 +260,7 @@ impl Mp4Muxer {
         // Build `Self` before writing so any later error drops the writer, then the partial file.
         let mut mux = Self {
             writer: BufWriter::new(file),
-            partial: PartialFile {
-                tmp,
-                dst: path.to_path_buf(),
-                armed: true,
-            },
+            partial,
             profile,
             width: w,
             height: h,
@@ -1171,6 +1204,19 @@ mod tests {
         assert_eq!(nals, expected);
         assert_eq!(annexb_nals(&[]).count(), 0);
         assert_eq!(annexb_nals(&[0, 0, 1]).count(), 0);
+    }
+
+    #[test]
+    fn annexb_nals_consumes_four_or_more_leading_zero_bytes() {
+        let stream = [
+            0, 0, 0, 0, 1, 0x67, 0x64, // 5-byte start code (00 00 00 00 01)
+            0, 0, 0, 0, 1, 0x68, 0xEE, // must not leave trailing 0x00 on SPS
+            0, 0, 0, 0, 0, 1, 0x65, 0xAA, // 6-byte start code
+            0, 0, 1, 0, 0, 0, 0, 1, 0x41, 0x9A, // empty NAL between 3- and 5-byte codes
+        ];
+        let nals: Vec<&[u8]> = annexb_nals(&stream).collect();
+        let expected: [&[u8]; 4] = [&[0x67, 0x64], &[0x68, 0xEE], &[0x65, 0xAA], &[0x41, 0x9A]];
+        assert_eq!(nals, expected);
     }
 
     #[test]

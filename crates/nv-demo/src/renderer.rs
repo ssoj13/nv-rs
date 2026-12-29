@@ -757,13 +757,6 @@ pub enum WorkerCmd {
         /// Acknowledgement channel signaled once `ptrs` is active on the worker.
         ack_tx: mpsc::SyncSender<()>,
     },
-    /// Returns buffer slot `0` or `1` after Vulkan has finished copying from it.
-    ReturnBuffer {
-        /// Buffer slot index (`0` or `1`).
-        idx: usize,
-        /// Target generation identifier matching the returned slot.
-        gen_id: u64,
-    },
     /// Hot-reloads `shaders/raytracer.cu` from disk via NVRTC.
     ReloadShader,
     /// Resets progressive accumulation and temporal denoiser history immediately.
@@ -1234,15 +1227,22 @@ impl OmmVeil {
                 )
             })
             .collect();
-        let omm_array = OpacityMicromapArray::build(
+        let omm_res = OpacityMicromapArray::build(
             optix_ctx,
             stream,
             scratch,
             &omm_data,
             &descs,
             MicromapOptions::default(),
-        )
-        .map_err(|e| format!("OpacityMicromapArray build failed: {e}"))?;
+        );
+        let omm_sync = stream.synchronize();
+        drop(omm_data);
+        if omm_res.is_err() {
+            stream.context().record_err(omm_sync);
+        } else {
+            omm_sync.map_err(|e| format!("OpacityMicromapArray build sync failed: {e}"))?;
+        }
+        let omm_array = omm_res.map_err(|e| format!("OpacityMicromapArray build failed: {e}"))?;
 
         let mut indices_pinned = PinnedHostBuffer::<i16>::zeroed(cuda, tri_count as usize)
             .map_err(|e| format!("OMM index pinned staging alloc failed: {e}"))?;
@@ -1425,7 +1425,7 @@ fn build_sphere_mesh_gas(
     let tris = build_uv_sphere(v_segs.max(4), u_segs.max(4));
     let verts = DeviceBuffer::from_host(stream, &tris)
         .map_err(|e| format!("glass sphere vertex upload failed: {e}"))?;
-    Accel::triangles(
+    let gas_res = Accel::triangles(
         optix_ctx,
         stream,
         scratch,
@@ -1439,8 +1439,15 @@ fn build_sphere_mesh_gas(
             random_vertex_access: true,
             ..Default::default()
         },
-    )
-    .map_err(|e| format!("glass sphere GAS build failed: {e}"))
+    );
+    let gas_sync = stream.synchronize();
+    drop(verts);
+    if gas_res.is_err() {
+        stream.context().record_err(gas_sync);
+    } else {
+        gas_sync.map_err(|e| format!("glass sphere GAS build sync failed: {e}"))?;
+    }
+    gas_res.map_err(|e| format!("glass sphere GAS build failed: {e}"))
 }
 
 struct ClassicGases {
@@ -1589,6 +1596,11 @@ fn find_cuda_include() -> Option<String> {
         .then(|| linux_inc.to_string_lossy().into_owned())
 }
 
+fn strict_f32_enabled() -> bool {
+    static STRICT_F32: OnceLock<bool> = OnceLock::new();
+    *STRICT_F32.get_or_init(|| std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1"))
+}
+
 fn compile_pipeline_from_source(
     rt_src: &str,
     optix_ctx: &Arc<DeviceContext>,
@@ -1600,7 +1612,7 @@ fn compile_pipeline_from_source(
         incs.push(cu_inc);
     }
     let blobs: [&[u8]; 1] = [&hdr.digest];
-    let math_mode = if std::env::var("NV_DEMO_STRICT_F32").is_ok_and(|v| v == "1") {
+    let math_mode = if strict_f32_enabled() {
         nv_rtc::MathMode::StrictF32
     } else {
         nv_rtc::MathMode::Fast
@@ -1823,6 +1835,9 @@ pub(crate) fn settings_need_temporal_cut(prev: &DemoSettings, cur: &DemoSettings
         || prev.sky_mode != cur.sky_mode
         || prev.omm_mode != cur.omm_mode
         || prev.sat_on != cur.sat_on
+        || prev.sat_count != cur.sat_count
+        || prev.sat_u_segs != cur.sat_u_segs
+        || prev.sat_v_segs != cur.sat_v_segs
         || prev.neon_on != cur.neon_on
         || prev.glass_analytic != cur.glass_analytic
         || prev.ai_mode != cur.ai_mode
@@ -1941,11 +1956,16 @@ struct TonemapKernel {
 
 impl Drop for TonemapKernel {
     fn drop(&mut self) {
-        if !self.module.is_null() && self.cuda.bind_to_thread().is_ok() {
+        if !self.module.is_null() {
+            if let Err(e) = self.cuda.bind_to_thread() {
+                self.cuda.record_err(Err::<(), _>(e));
+                return;
+            }
             // SAFETY: `self.module` was loaded via `cuModuleLoadData` on `self.cuda`.
             let rc = unsafe { cu::cuModuleUnload(self.module) };
             if rc != cu::cudaError_enum_CUDA_SUCCESS {
-                eprintln!("nv-demo: TonemapKernel cuModuleUnload failed ({rc:?})");
+                self.cuda
+                    .record_err(Err::<(), _>(cuda_core::DriverError(rc)));
             }
             self.module = std::ptr::null_mut();
         }
@@ -2652,10 +2672,6 @@ impl OptixRig {
             env_params: settings.env.pack(settings.sky_mode),
         };
 
-        self.prev_camera = Some(*camera);
-        self.prev_classic_xforms = cur_xforms;
-        self.frame_index = self.frame_index.wrapping_add(1);
-
         self.launch_upload.upload(
             &self.stream,
             &lp,
@@ -2682,6 +2698,9 @@ impl OptixRig {
             }
             .map_err(|e| format!("OptiX launch failed: {e}"))?;
         }
+        self.prev_camera = Some(*camera);
+        self.prev_classic_xforms = cur_xforms;
+        self.frame_index = self.frame_index.wrapping_add(1);
         if let (Some(prof), Some(slot)) = (self.gpu_profiler.as_ref(), prof_slot) {
             prof.mark_rt_end(slot, &self.stream);
         }
@@ -3181,16 +3200,17 @@ impl RenderHandle {
         }
     }
 
-    /// Enqueues a discrete command (`SetTargets`, `ReturnBuffer`, `ReloadShader`, `ResetAccum`, `Shutdown`).
-    pub fn send(&self, cmd: WorkerCmd) {
-        if let WorkerCmd::ReturnBuffer { idx, gen_id } = cmd {
-            let (lock, cv) = &*self.shared;
-            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.return_buffer(idx, gen_id) {
-                cv.notify_one();
-            }
-            return;
+    /// Returns buffer slot `0` or `1` after Vulkan has finished copying from it.
+    pub fn return_buffer(&self, idx: usize, gen_id: u64) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.return_buffer(idx, gen_id) {
+            cv.notify_one();
         }
+    }
+
+    /// Enqueues a discrete command (`SetTargets`, `ReloadShader`, `ResetAccum`, `Shutdown`).
+    pub fn send(&self, cmd: WorkerCmd) {
         let is_shutdown = matches!(cmd, WorkerCmd::Shutdown);
         let sent = self.cmd_tx.send(cmd).is_ok();
         let (lock, cv) = &*self.shared;
@@ -3282,11 +3302,6 @@ fn worker_loop(
                         guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
                     }
                     let _ = ack_tx.send(());
-                }
-                WorkerCmd::ReturnBuffer { idx, gen_id } => {
-                    let mut guard = shared.0.lock().unwrap_or_else(|p| p.into_inner());
-                    guard.return_buffer(idx, gen_id);
-                    guard.pending_cmds = guard.pending_cmds.saturating_sub(1);
                 }
                 WorkerCmd::ReloadShader => {
                     {
@@ -3508,6 +3523,18 @@ mod tests {
         assert_eq!(base.omm_mode, 0, "OMM halo must default to Off");
         omm_cut.omm_mode = 2;
         assert!(settings_need_temporal_cut(&base, &omm_cut));
+
+        let mut sat_count_cut = base;
+        sat_count_cut.sat_count = base.sat_count + 1;
+        assert!(settings_need_temporal_cut(&base, &sat_count_cut));
+
+        let mut sat_u_cut = base;
+        sat_u_cut.sat_u_segs = base.sat_u_segs + 4;
+        assert!(settings_need_temporal_cut(&base, &sat_u_cut));
+
+        let mut sat_v_cut = base;
+        sat_v_cut.sat_v_segs = base.sat_v_segs + 4;
+        assert!(settings_need_temporal_cut(&base, &sat_v_cut));
     }
 
     #[test]

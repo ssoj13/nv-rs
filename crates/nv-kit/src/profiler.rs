@@ -222,9 +222,25 @@ impl GpuPassProfiler {
     }
 
     /// Records the frame-start event on `stream` in the active ring slot and returns its slot index.
+    ///
+    /// Polls completed slots first when the ring slot is still marked pending; if it remains
+    /// in-flight, preserves its active CUDA events and returns `GPU_PROFILER_SLOTS` (making all
+    /// `mark_*` calls for this frame safe no-ops).
     #[inline]
     pub fn begin_frame(&mut self, stream: &Stream) -> usize {
         let slot = self.write_idx;
+        if self.slots[slot].pending {
+            let _ = self.poll_completed();
+            if self.slots[slot].pending {
+                if !self.error_reported {
+                    self.error_reported = true;
+                    eprintln!(
+                        "nv-kit: GpuPassProfiler slot {slot} still pending in begin_frame; skipping frame profiling to avoid overwriting active events"
+                    );
+                }
+                return GPU_PROFILER_SLOTS;
+            }
+        }
         let s = &mut self.slots[slot];
         s.pending = false;
         s.recorded_mask.set(0);
@@ -236,7 +252,9 @@ impl GpuPassProfiler {
     /// Marks completion of IAS build/update and launch-parameter upload on `stream`.
     #[inline]
     pub fn mark_accel_end(&self, slot: usize, stream: &Stream) {
-        if let Some(s) = self.slots.get(slot) {
+        if let Some(s) = self.slots.get(slot)
+            && !s.pending
+        {
             s.record_stage(&self.ctx, STAGE_ACCEL_END, s.accel_end, stream);
         }
     }
@@ -244,7 +262,9 @@ impl GpuPassProfiler {
     /// Marks completion of the OptiX ray-tracing launch (**RT Cores**) on `stream`.
     #[inline]
     pub fn mark_rt_end(&self, slot: usize, stream: &Stream) {
-        if let Some(s) = self.slots.get(slot) {
+        if let Some(s) = self.slots.get(slot)
+            && !s.pending
+        {
             s.record_stage(&self.ctx, STAGE_RT_END, s.rt_end, stream);
         }
     }
@@ -252,7 +272,9 @@ impl GpuPassProfiler {
     /// Marks completion of the OptiX AI denoiser (**Tensor Cores**) on `stream`.
     #[inline]
     pub fn mark_denoise_end(&self, slot: usize, stream: &Stream) {
-        if let Some(s) = self.slots.get(slot) {
+        if let Some(s) = self.slots.get(slot)
+            && !s.pending
+        {
             s.record_stage(&self.ctx, STAGE_DENOISE_END, s.denoise_end, stream);
         }
     }
@@ -260,7 +282,9 @@ impl GpuPassProfiler {
     /// Marks completion of the cuFFT 2D diffraction bloom pass (**CUDA Compute**) on `stream`.
     #[inline]
     pub fn mark_bloom_end(&self, slot: usize, stream: &Stream) {
-        if let Some(s) = self.slots.get(slot) {
+        if let Some(s) = self.slots.get(slot)
+            && !s.pending
+        {
             s.record_stage(&self.ctx, STAGE_BLOOM_END, s.bloom_end, stream);
         }
     }
@@ -269,11 +293,13 @@ impl GpuPassProfiler {
     /// the ring index for the next frame.
     #[inline]
     pub fn mark_frame_end(&mut self, slot: usize, stream: &Stream) {
-        if let Some(s) = self.slots.get_mut(slot) {
+        if let Some(s) = self.slots.get_mut(slot)
+            && !s.pending
+        {
             s.record_stage(&self.ctx, STAGE_FRAME_END, s.frame_end, stream);
             s.pending = true;
+            self.write_idx = (slot + 1) % GPU_PROFILER_SLOTS;
         }
-        self.write_idx = (slot + 1) % GPU_PROFILER_SLOTS;
     }
 
     /// Polls all completed pending slots using non-blocking `cuEventQuery` (never blocks or calls
@@ -625,8 +651,11 @@ pub struct Profiler {
     cupti_profiler: Option<ActivityProfiler>,
     cupti_records: Vec<ActivityRecord>,
     cupti_status: String,
+    cupti_active_status: String,
     ngx_status: String,
     last_kernel_us: f32,
+    /// Per-metric NVML error mask so each failing query logs once until it recovers.
+    nvml_error_mask: u8,
 }
 
 impl Profiler {
@@ -639,14 +668,21 @@ impl Profiler {
             Some(ctx) => probe_cupti(ctx),
             None => (None, "Unavailable: no CUDA context".to_string()),
         };
+        let cupti_active_status = if cupti_profiler.is_some() {
+            cupti_status.clone()
+        } else {
+            String::new()
+        };
 
         Self {
             timings: FrameTimings::new(),
             cupti_profiler,
             cupti_records: Vec::with_capacity(256),
             cupti_status,
+            cupti_active_status,
             ngx_status,
             last_kernel_us: 0.0,
+            nvml_error_mask: 0,
         }
     }
 
@@ -696,6 +732,9 @@ impl Profiler {
             self.last_kernel_us = 0.0;
             return 0.0;
         }
+        if self.cupti_status != self.cupti_active_status {
+            self.cupti_status.clone_from(&self.cupti_active_status);
+        }
         let mut total_ns = 0u64;
         let mut saw_kernel = false;
         for rec in &self.cupti_records {
@@ -725,7 +764,9 @@ impl Profiler {
             ..GpuTelemetry::default()
         };
         if let Some(d) = dev {
-            populate_nvml_telemetry(d, &mut out);
+            populate_nvml_telemetry(d, &mut out, &mut self.nvml_error_mask);
+        } else {
+            self.nvml_error_mask = 0;
         }
         out
     }
@@ -740,8 +781,9 @@ impl Profiler {
             out.ngx_status.clone_from(&self.ngx_status);
         }
         if let Some(d) = dev {
-            populate_nvml_telemetry(d, out);
+            populate_nvml_telemetry(d, out, &mut self.nvml_error_mask);
         } else {
+            self.nvml_error_mask = 0;
             out.gpu_name.clear();
             out.gpu_name.push_str("NVML unavailable");
             out.temp_c = 0;
@@ -755,19 +797,62 @@ impl Profiler {
     }
 }
 
-fn populate_nvml_telemetry(d: &NvmlDevice, out: &mut GpuTelemetry) {
-    out.gpu_name = d.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
-    out.temp_c = d.temperature_gpu().unwrap_or(0);
-    out.util_gpu = d.utilization_rates().map(|u| u.gpu).unwrap_or(0);
-    let (vram_used_mib, vram_total_mib) = d
-        .memory_info()
-        .map(|m| (m.used / (1024 * 1024), m.total / (1024 * 1024)))
-        .unwrap_or((0, 0));
+fn report_nvml_err<T>(
+    error_mask: &mut u8,
+    bit: u8,
+    metric: &str,
+    res: nv_ml::Result<T>,
+) -> Option<T> {
+    match res {
+        Ok(v) => {
+            *error_mask &= !bit;
+            Some(v)
+        }
+        Err(err) => {
+            if (*error_mask & bit) == 0 {
+                *error_mask |= bit;
+                eprintln!("nv-kit: NVML {metric} query failed: {err}");
+            }
+            None
+        }
+    }
+}
+
+fn populate_nvml_telemetry(d: &NvmlDevice, out: &mut GpuTelemetry, error_mask: &mut u8) {
+    out.gpu_name = report_nvml_err(error_mask, 1 << 0, "name", d.name())
+        .unwrap_or_else(|| "NVIDIA GPU".to_string());
+    out.temp_c =
+        report_nvml_err(error_mask, 1 << 1, "temperature_gpu", d.temperature_gpu()).unwrap_or(0);
+    out.util_gpu = report_nvml_err(
+        error_mask,
+        1 << 2,
+        "utilization_rates",
+        d.utilization_rates(),
+    )
+    .map_or(0, |u| u.gpu);
+    let (vram_used_mib, vram_total_mib) =
+        report_nvml_err(error_mask, 1 << 3, "memory_info", d.memory_info()).map_or((0, 0), |m| {
+            (m.used / (1024 * 1024), m.total / (1024 * 1024))
+        });
     out.vram_used_mib = vram_used_mib;
     out.vram_total_mib = vram_total_mib;
-    out.power_w = d.power_usage_mw().unwrap_or(0) as f32 / 1000.0;
-    out.gpu_clock_mhz = d.clock_mhz(ClockDomain::Graphics).unwrap_or(0);
-    out.mem_clock_mhz = d.clock_mhz(ClockDomain::Memory).unwrap_or(0);
+    out.power_w = report_nvml_err(error_mask, 1 << 4, "power_usage_mw", d.power_usage_mw())
+        .unwrap_or(0) as f32
+        / 1000.0;
+    out.gpu_clock_mhz = report_nvml_err(
+        error_mask,
+        1 << 5,
+        "clock_mhz(Graphics)",
+        d.clock_mhz(ClockDomain::Graphics),
+    )
+    .unwrap_or(0);
+    out.mem_clock_mhz = report_nvml_err(
+        error_mask,
+        1 << 6,
+        "clock_mhz(Memory)",
+        d.clock_mhz(ClockDomain::Memory),
+    )
+    .unwrap_or(0);
 }
 
 /// Enables CUPTI kernel activity records (the only CUPTI data the UI shows).

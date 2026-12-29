@@ -1,10 +1,15 @@
 // CUDA tonemapping, HDR10 scRGB grading, and DLSS-RR FP16 AOV packing kernels for `nv-demo`.
 
+static __forceinline__ __device__ float sanitize_range(float v, float lo, float hi) {
+    if (!(v == v)) return 0.0f;
+    return fmaxf(lo, fminf(hi, v));
+}
+
 static __forceinline__ __device__ uchar4 eval_tonemap_pixel(float4 c, float exposure, unsigned int mode) {
     if (mode == 2u) {
         // Normal AOV: map [-1, 1] -> [0, 255]
         auto to_u8 = [](float v) -> unsigned char {
-            float s = fmaxf(0.0f, fminf(1.0f, v * 0.5f + 0.5f));
+            float s = sanitize_range(v * 0.5f + 0.5f, 0.0f, 1.0f);
             return (unsigned char)(s * 255.0f + 0.5f);
         };
         return make_uchar4(to_u8(c.x), to_u8(c.y), to_u8(c.z), 255);
@@ -12,7 +17,7 @@ static __forceinline__ __device__ uchar4 eval_tonemap_pixel(float4 c, float expo
     if (mode == 1u) {
         // Albedo AOV: linear -> sRGB
         auto to_srgb = [](float v) -> unsigned char {
-            float s = powf(fmaxf(0.0f, fminf(1.0f, v)), 1.0f / 2.2f);
+            float s = powf(sanitize_range(v, 0.0f, 1.0f), 1.0f / 2.2f);
             return (unsigned char)(s * 255.0f + 0.5f);
         };
         return make_uchar4(to_srgb(c.x), to_srgb(c.y), to_srgb(c.z), 255);
@@ -20,16 +25,17 @@ static __forceinline__ __device__ uchar4 eval_tonemap_pixel(float4 c, float expo
     if (mode >= 3u) {
         // Depth / Motion AOV: normalized [0, 1]
         auto to_u8 = [](float v) -> unsigned char {
-            float s = fmaxf(0.0f, fminf(1.0f, v));
+            float s = sanitize_range(v, 0.0f, 1.0f);
             return (unsigned char)(s * 255.0f + 0.5f);
         };
         return make_uchar4(to_u8(c.x), to_u8(c.y), to_u8(c.z), 255);
     }
     float3 x3 = make_float3(c.x * exposure, c.y * exposure, c.z * exposure);
     auto aces = [](float v) -> float {
-        float num = v * (2.51f * v + 0.03f);
-        float den = v * (2.43f * v + 0.59f) + 0.14f;
-        float r = fmaxf(0.0f, fminf(1.0f, num / den));
+        float x = sanitize_range(v, 0.0f, 1e6f);
+        float num = x * (2.51f * x + 0.03f);
+        float den = x * (2.43f * x + 0.59f) + 0.14f;
+        float r = sanitize_range(num / den, 0.0f, 1.0f);
         return powf(r, 1.0f / 2.2f);
     };
     return make_uchar4(
@@ -75,11 +81,6 @@ static __forceinline__ __device__ unsigned short f32_to_f16(float v) {
     unsigned short h;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(v));
     return h;
-}
-
-static __forceinline__ __device__ float sanitize_range(float v, float lo, float hi) {
-    if (!(v == v)) return 0.0f;
-    return fmaxf(lo, fminf(hi, v));
 }
 
 static __forceinline__ __device__ ushort4 pack_f16_4(float x, float y, float z, float w) {

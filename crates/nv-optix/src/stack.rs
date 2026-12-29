@@ -196,6 +196,7 @@ impl ProgramGroup {
         {
             return Err(Error::Invalid("pipeline from another device context"));
         }
+        self.context().cuda().bind_to_thread()?;
         let mut s = sys::OptixStackSizes::default();
         // SAFETY: owned group handle; `pipeline` is null or a live pipeline of the same context;
         // `s` is writable.

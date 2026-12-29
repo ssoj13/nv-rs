@@ -157,6 +157,7 @@ impl Pipeline {
         continuation: u32,
         max_graph_depth: u32,
     ) -> Result<()> {
+        self.ctx.cuda().bind_to_thread()?;
         // SAFETY: owned pipeline handle.
         check("optixPipelineSetStackSize", unsafe {
             entry!(self.ctx.table(), optixPipelineSetStackSize)(
@@ -172,6 +173,7 @@ impl Pipeline {
     /// Recomputes the stack sizes from new call depths, as at link time
     /// (`optixPipelineSetStackSizeFromCallDepths`).
     pub fn set_stack_from_depths(&self, depths: LinkOptions) -> Result<()> {
+        self.ctx.cuda().bind_to_thread()?;
         // SAFETY: owned pipeline handle; plain value arguments.
         check("optixPipelineSetStackSizeFromCallDepths", unsafe {
             entry!(self.ctx.table(), optixPipelineSetStackSizeFromCallDepths)(

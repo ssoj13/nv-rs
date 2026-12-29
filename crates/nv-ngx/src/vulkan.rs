@@ -147,12 +147,69 @@ fn validate_render_extent(
 /// [`FeatureHandle::evaluate`].
 #[cfg(has_ngx_sdk)]
 fn clear_pointer_keys(params: &mut Parameters, names: &[&str]) -> Result<()> {
+    let mut first_err: Option<Error> = None;
     for name in names {
         // SAFETY: null is the value the evaluators already pass for absent optional inputs
         // (`GBuffer.Roughness`, matrices); nothing dereferences it.
-        unsafe { params.set_void_ptr(name, std::ptr::null_mut())? };
+        if let Err(err) = unsafe { params.set_void_ptr(name, std::ptr::null_mut()) }
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
     }
-    Ok(())
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// RAII drop guard that clears stack-local pointer keys from a caller-owned [`Parameters`] bag on
+/// every exit path (normal return, early `?` error, or unwind), preventing dangling stack pointers
+/// in reused parameter bags.
+#[cfg(has_ngx_sdk)]
+struct ClearPointerKeysOnDrop<'a> {
+    params: &'a mut Parameters,
+    names: &'static [&'static str],
+    cleared: bool,
+}
+
+#[cfg(has_ngx_sdk)]
+impl<'a> ClearPointerKeysOnDrop<'a> {
+    fn new(params: &'a mut Parameters, names: &'static [&'static str]) -> Self {
+        Self {
+            params,
+            names,
+            cleared: false,
+        }
+    }
+
+    fn clear_now(mut self) -> Result<()> {
+        self.cleared = true;
+        clear_pointer_keys(self.params, self.names)
+    }
+}
+
+#[cfg(has_ngx_sdk)]
+impl Drop for ClearPointerKeysOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.cleared {
+            for name in self.names {
+                // SAFETY: null is the value the evaluators already pass for absent optional inputs
+                // (`GBuffer.Roughness`, matrices); nothing dereferences it.
+                if let Err(err) = unsafe { self.params.set_void_ptr(name, std::ptr::null_mut()) } {
+                    let code = match err {
+                        Error::Ngx { code, .. } => i64::from(code.raw()),
+                        _ => -1,
+                    };
+                    nv_cuda_ext::teardown::record(
+                        nv_cuda_ext::teardown::Library::Ngx,
+                        "NVSDK_NGX_Parameter_SetVoidPointer(clear)",
+                        code,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Maps a capability `Get` that failed with an NGX status (key not published by this runtime) to
@@ -1070,37 +1127,52 @@ impl FeatureHandle {
             let mut motion_res = motion.into_ngx_resource(1);
             let mut output_res = output.into_ngx_resource(1);
 
-            // SAFETY: Each stack resource outlives `self.evaluate(cmd_buffer, params)`, and
-            // `clear_pointer_keys` nulls the keys before they go out of scope.
-            unsafe {
-                params.set_void_ptr(keys::COLOR, (&raw mut color_res).cast())?;
-                params.set_void_ptr(keys::OUTPUT, (&raw mut output_res).cast())?;
-                params.set_void_ptr(keys::DEPTH, (&raw mut depth_res).cast())?;
-                params.set_void_ptr(keys::MOTION_VECTORS, (&raw mut motion_res).cast())?;
-            }
-            params.set_f32(keys::JITTER_OFFSET_X, jitter_x)?;
-            params.set_f32(keys::JITTER_OFFSET_Y, jitter_y)?;
-            params.set_f32(keys::SHARPNESS, sharpness)?;
-            params.set_i32(keys::RESET, i32::from(reset))?;
-            params.set_f32(
-                keys::MV_SCALE_X,
-                if mv_scale_x == 0.0 { 1.0 } else { mv_scale_x },
-            )?;
-            params.set_f32(
-                keys::MV_SCALE_Y,
-                if mv_scale_y == 0.0 { 1.0 } else { mv_scale_y },
-            )?;
-            params.set_u32(keys::DLSS_RENDER_SUBRECT_WIDTH, render_width)?;
-            params.set_u32(keys::DLSS_RENDER_SUBRECT_HEIGHT, render_height)?;
-            params.set_f32(keys::DLSS_PRE_EXPOSURE, 1.0)?;
-            params.set_f32(keys::DLSS_EXPOSURE_SCALE, 1.0)?;
-
-            // SAFETY: Caller guarantees `cmd_buffer` and referenced GPU resources are valid.
-            let eval_res = unsafe { self.evaluate(cmd_buffer, params) };
-            let clear_res = clear_pointer_keys(
+            let guard = ClearPointerKeysOnDrop::new(
                 params,
                 &[keys::COLOR, keys::OUTPUT, keys::DEPTH, keys::MOTION_VECTORS],
             );
+
+            // SAFETY: Each stack resource outlives `self.evaluate(cmd_buffer, guard.params)`, and
+            // `ClearPointerKeysOnDrop` nulls the keys on every exit path before they go out of
+            // scope.
+            unsafe {
+                guard
+                    .params
+                    .set_void_ptr(keys::COLOR, (&raw mut color_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::OUTPUT, (&raw mut output_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::DEPTH, (&raw mut depth_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::MOTION_VECTORS, (&raw mut motion_res).cast())?;
+            }
+            guard.params.set_f32(keys::JITTER_OFFSET_X, jitter_x)?;
+            guard.params.set_f32(keys::JITTER_OFFSET_Y, jitter_y)?;
+            guard.params.set_f32(keys::SHARPNESS, sharpness)?;
+            guard.params.set_i32(keys::RESET, i32::from(reset))?;
+            guard.params.set_f32(
+                keys::MV_SCALE_X,
+                if mv_scale_x == 0.0 { 1.0 } else { mv_scale_x },
+            )?;
+            guard.params.set_f32(
+                keys::MV_SCALE_Y,
+                if mv_scale_y == 0.0 { 1.0 } else { mv_scale_y },
+            )?;
+            guard
+                .params
+                .set_u32(keys::DLSS_RENDER_SUBRECT_WIDTH, render_width)?;
+            guard
+                .params
+                .set_u32(keys::DLSS_RENDER_SUBRECT_HEIGHT, render_height)?;
+            guard.params.set_f32(keys::DLSS_PRE_EXPOSURE, 1.0)?;
+            guard.params.set_f32(keys::DLSS_EXPOSURE_SCALE, 1.0)?;
+
+            // SAFETY: Caller guarantees `cmd_buffer` and referenced GPU resources are valid.
+            let eval_res = unsafe { self.evaluate(cmd_buffer, guard.params) };
+            let clear_res = guard.clear_now();
             eval_res.and(clear_res)
         }
         #[cfg(not(has_ngx_sdk))]
@@ -1259,68 +1331,7 @@ impl FeatureHandle {
                 .as_mut()
                 .map_or(std::ptr::null_mut(), |m| m.as_mut_ptr().cast());
 
-            // SAFETY: Every stack resource and optional matrix outlives
-            // `self.evaluate(cmd_buffer, params)`, and `clear_pointer_keys` nulls the keys before
-            // they go out of scope.
-            unsafe {
-                params.set_void_ptr(keys::COLOR, (&raw mut color_res).cast())?;
-                params.set_void_ptr(keys::OUTPUT, (&raw mut output_res).cast())?;
-                params.set_void_ptr(keys::DEPTH, (&raw mut depth_res).cast())?;
-                params.set_void_ptr(keys::MOTION_VECTORS, (&raw mut motion_res).cast())?;
-                params.set_void_ptr(
-                    keys::DLSS_INPUT_DIFFUSE_ALBEDO,
-                    (&raw mut diffuse_res).cast(),
-                )?;
-                params.set_void_ptr(
-                    keys::DLSS_INPUT_SPECULAR_ALBEDO,
-                    (&raw mut specular_res).cast(),
-                )?;
-                params.set_void_ptr(keys::GBUFFER_NORMALS, (&raw mut normals_res).cast())?;
-                params.set_void_ptr(keys::GBUFFER_ROUGHNESS, roughness_ptr)?;
-                params.set_void_ptr(keys::WORLD_TO_VIEW_MATRIX, w2v_ptr)?;
-                params.set_void_ptr(keys::VIEW_TO_CLIP_MATRIX, v2c_ptr)?;
-            }
-            params.set_f32(keys::JITTER_OFFSET_X, eval.jitter_x)?;
-            params.set_f32(keys::JITTER_OFFSET_Y, eval.jitter_y)?;
-            params.set_i32(keys::RESET, i32::from(eval.reset))?;
-            params.set_f32(
-                keys::MV_SCALE_X,
-                if eval.mv_scale_x == 0.0 {
-                    1.0
-                } else {
-                    eval.mv_scale_x
-                },
-            )?;
-            params.set_f32(
-                keys::MV_SCALE_Y,
-                if eval.mv_scale_y == 0.0 {
-                    1.0
-                } else {
-                    eval.mv_scale_y
-                },
-            )?;
-            params.set_u32(keys::DLSS_RENDER_SUBRECT_WIDTH, eval.render_width)?;
-            params.set_u32(keys::DLSS_RENDER_SUBRECT_HEIGHT, eval.render_height)?;
-            params.set_f32(
-                keys::DLSS_PRE_EXPOSURE,
-                if eval.pre_exposure == 0.0 {
-                    1.0
-                } else {
-                    eval.pre_exposure
-                },
-            )?;
-            params.set_f32(
-                keys::DLSS_EXPOSURE_SCALE,
-                if eval.exposure_scale == 0.0 {
-                    1.0
-                } else {
-                    eval.exposure_scale
-                },
-            )?;
-
-            // SAFETY: Caller guarantees `cmd_buffer` and referenced GPU resources are valid.
-            let eval_res = unsafe { self.evaluate(cmd_buffer, params) };
-            let clear_res = clear_pointer_keys(
+            let guard = ClearPointerKeysOnDrop::new(
                 params,
                 &[
                     keys::COLOR,
@@ -1335,6 +1346,89 @@ impl FeatureHandle {
                     keys::VIEW_TO_CLIP_MATRIX,
                 ],
             );
+
+            // SAFETY: Every stack resource and optional matrix outlives
+            // `self.evaluate(cmd_buffer, guard.params)`, and `ClearPointerKeysOnDrop` nulls the
+            // keys on every exit path before they go out of scope.
+            unsafe {
+                guard
+                    .params
+                    .set_void_ptr(keys::COLOR, (&raw mut color_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::OUTPUT, (&raw mut output_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::DEPTH, (&raw mut depth_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::MOTION_VECTORS, (&raw mut motion_res).cast())?;
+                guard.params.set_void_ptr(
+                    keys::DLSS_INPUT_DIFFUSE_ALBEDO,
+                    (&raw mut diffuse_res).cast(),
+                )?;
+                guard.params.set_void_ptr(
+                    keys::DLSS_INPUT_SPECULAR_ALBEDO,
+                    (&raw mut specular_res).cast(),
+                )?;
+                guard
+                    .params
+                    .set_void_ptr(keys::GBUFFER_NORMALS, (&raw mut normals_res).cast())?;
+                guard
+                    .params
+                    .set_void_ptr(keys::GBUFFER_ROUGHNESS, roughness_ptr)?;
+                guard
+                    .params
+                    .set_void_ptr(keys::WORLD_TO_VIEW_MATRIX, w2v_ptr)?;
+                guard
+                    .params
+                    .set_void_ptr(keys::VIEW_TO_CLIP_MATRIX, v2c_ptr)?;
+            }
+            guard.params.set_f32(keys::JITTER_OFFSET_X, eval.jitter_x)?;
+            guard.params.set_f32(keys::JITTER_OFFSET_Y, eval.jitter_y)?;
+            guard.params.set_i32(keys::RESET, i32::from(eval.reset))?;
+            guard.params.set_f32(
+                keys::MV_SCALE_X,
+                if eval.mv_scale_x == 0.0 {
+                    1.0
+                } else {
+                    eval.mv_scale_x
+                },
+            )?;
+            guard.params.set_f32(
+                keys::MV_SCALE_Y,
+                if eval.mv_scale_y == 0.0 {
+                    1.0
+                } else {
+                    eval.mv_scale_y
+                },
+            )?;
+            guard
+                .params
+                .set_u32(keys::DLSS_RENDER_SUBRECT_WIDTH, eval.render_width)?;
+            guard
+                .params
+                .set_u32(keys::DLSS_RENDER_SUBRECT_HEIGHT, eval.render_height)?;
+            guard.params.set_f32(
+                keys::DLSS_PRE_EXPOSURE,
+                if eval.pre_exposure == 0.0 {
+                    1.0
+                } else {
+                    eval.pre_exposure
+                },
+            )?;
+            guard.params.set_f32(
+                keys::DLSS_EXPOSURE_SCALE,
+                if eval.exposure_scale == 0.0 {
+                    1.0
+                } else {
+                    eval.exposure_scale
+                },
+            )?;
+
+            // SAFETY: Caller guarantees `cmd_buffer` and referenced GPU resources are valid.
+            let eval_res = unsafe { self.evaluate(cmd_buffer, guard.params) };
+            let clear_res = guard.clear_now();
             eval_res.and(clear_res)
         }
         #[cfg(not(has_ngx_sdk))]

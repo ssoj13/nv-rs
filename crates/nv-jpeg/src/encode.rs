@@ -24,6 +24,7 @@ unsafe impl Send for EncoderParams {}
 impl EncoderParams {
     /// Creates encoder parameters (`nvjpegEncoderParamsCreate`).
     pub fn new(handle: &Arc<Handle>, stream: &Stream) -> Result<Self> {
+        handle.check_stream(stream)?;
         handle.cuda().bind_to_thread()?;
         let mut raw: sys::nvjpegEncoderParams_t = std::ptr::null_mut();
         // SAFETY: `handle` and `stream` are valid on the bound context.
@@ -41,6 +42,7 @@ impl EncoderParams {
         if !(1..=100).contains(&quality) {
             return Err(Error::InvalidInput("JPEG quality must be in 1..=100"));
         }
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` are live.
         check("nvjpegEncoderParamsSetQuality", unsafe {
@@ -55,6 +57,7 @@ impl EncoderParams {
         stream: &Stream,
     ) -> Result<()> {
         let css = subsampling.to_sys()?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` are live.
         check("nvjpegEncoderParamsSetSamplingFactors", unsafe {
@@ -65,6 +68,7 @@ impl EncoderParams {
     /// Sets JPEG encoding mode (`nvjpegEncoderParamsSetEncoding`).
     pub fn set_encoding(&mut self, encoding: JpegEncoding, stream: &Stream) -> Result<()> {
         let enc = encoding.to_sys()?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` are live.
         check("nvjpegEncoderParamsSetEncoding", unsafe {
@@ -74,6 +78,7 @@ impl EncoderParams {
 
     /// Enables or disables optimized Huffman tables (`nvjpegEncoderParamsSetOptimizedHuffman`).
     pub fn set_optimized_huffman(&mut self, optimized: bool, stream: &Stream) -> Result<()> {
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` are live.
         check("nvjpegEncoderParamsSetOptimizedHuffman", unsafe {
@@ -87,6 +92,7 @@ impl EncoderParams {
 
     /// Sets restart interval (`nvjpegEncoderParamsSetRestartInterval`).
     pub fn set_restart_interval(&mut self, interval: u32, stream: &Stream) -> Result<()> {
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         // SAFETY: `self.raw` and `stream` are live.
         check("nvjpegEncoderParamsSetRestartInterval", unsafe {
@@ -145,6 +151,7 @@ unsafe impl Send for EncoderState {}
 impl EncoderState {
     /// Creates an encoder state (`nvjpegEncoderStateCreate`).
     pub fn new(handle: &Arc<Handle>, stream: &Stream) -> Result<Self> {
+        handle.check_stream(stream)?;
         handle.cuda().bind_to_thread()?;
         let mut raw: sys::nvjpegEncoderState_t = std::ptr::null_mut();
         // SAFETY: `handle` and `stream` are valid on the bound context.
@@ -177,6 +184,7 @@ impl EncoderState {
             .filter(|&v| v > 0)
             .ok_or(Error::InvalidInput("height must be 1..=i32::MAX"))?;
         format.validate_layout(src.layout(), width, height)?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         self.bitstream_ready = false;
         // SAFETY: `src` has validated device plane pointers matching `format`, and `params`/`stream` are live.
@@ -216,6 +224,7 @@ impl EncoderState {
             .filter(|&v| v > 0)
             .ok_or(Error::InvalidInput("height must be 1..=i32::MAX"))?;
         validate_yuv_source(src.layout(), subsampling, width, height)?;
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         self.bitstream_ready = false;
         // SAFETY: `src` planes cover the Y and chroma extents nvJPEG reads for `subsampling`
@@ -246,6 +255,7 @@ impl EncoderState {
                 "no encoded bitstream to retrieve: already retrieved, or no encode succeeded",
             ));
         }
+        self.handle.check_stream(stream)?;
         self.handle.cuda().bind_to_thread()?;
         let mut len = 0usize;
         // SAFETY: null `data` queries the exact encoded bitstream length.

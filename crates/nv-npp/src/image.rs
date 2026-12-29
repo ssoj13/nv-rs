@@ -13,7 +13,9 @@
 //! allocations.
 
 use crate::{Error, NppContext, Result, check, sys};
-use cuda_core::{DeviceBuffer, DeviceCopy};
+use cuda_core::{DeviceBuffer, DeviceCopy, RawDeviceBuffer};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
+use nv_cuda_ext::same_context;
 use std::marker::PhantomData;
 
 /// 2D image dimensions in pixels.
@@ -246,6 +248,7 @@ pub struct ImageView<'a, T: DeviceCopy> {
     size: Size,
     channels: u32,
     pad: BorderPad,
+    storage: &'a RawDeviceBuffer,
     _borrow: PhantomData<&'a DeviceBuffer<T>>,
 }
 
@@ -273,6 +276,7 @@ impl<'a, T: DeviceCopy> ImageView<'a, T> {
             size,
             channels,
             pad: BorderPad::default(),
+            storage: buf.storage(),
             _borrow: PhantomData,
         })
     }
@@ -299,6 +303,7 @@ impl<'a, T: DeviceCopy> ImageView<'a, T> {
             },
             channels: self.channels,
             pad,
+            storage: self.storage,
             _borrow: PhantomData,
         })
     }
@@ -334,6 +339,7 @@ pub struct ImageViewMut<'a, T: DeviceCopy> {
     step: i32,
     size: Size,
     channels: u32,
+    storage: &'a RawDeviceBuffer,
     _borrow: PhantomData<&'a mut DeviceBuffer<T>>,
 }
 
@@ -360,6 +366,7 @@ impl<'a, T: DeviceCopy> ImageViewMut<'a, T> {
             step: step_i32,
             size,
             channels,
+            storage: buf.storage(),
             _borrow: PhantomData,
         })
     }
@@ -377,6 +384,7 @@ impl<'a, T: DeviceCopy> ImageViewMut<'a, T> {
                 height: rect.height,
             },
             channels: self.channels,
+            storage: self.storage,
             _borrow: PhantomData,
         })
     }
@@ -399,6 +407,22 @@ impl<'a, T: DeviceCopy> ImageViewMut<'a, T> {
     fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr as *mut T
     }
+}
+
+fn check_view_contexts<S: DeviceCopy, D: DeviceCopy>(
+    ctx: &NppContext,
+    src: &ImageView<'_, S>,
+    dst: &ImageViewMut<'_, D>,
+) -> Result<()> {
+    let stream_ctx = ctx.stream().context();
+    if !same_context(src.storage.context(), stream_ctx)
+        || !same_context(dst.storage.context(), stream_ctx)
+    {
+        return Err(Error::InvalidInput(
+            "image buffer belongs to a different CUDA context than NppContext",
+        ));
+    }
+    Ok(())
 }
 
 fn check_pair_roi<S: DeviceCopy, D: DeviceCopy>(
@@ -425,19 +449,28 @@ pub fn rgb_to_gray_8u(
     dst: &mut ImageViewMut<'_, u8>,
 ) -> Result<()> {
     sys::nppicc::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = check_pair_roi(src, dst, 3, 1)?;
-    ctx.bind()?;
-    // SAFETY: `src` and `dst` are validated device image views with matching ROI and channel counts.
-    check("nppiRGBToGray_8u_C3C1R_Ctx", unsafe {
-        sys::nppiRGBToGray_8u_C3C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: `src` and `dst` are validated device image views on `ctx`'s CUDA context,
+            // leased on `ctx.stream()` until completion, with matching ROI and channel counts.
+            check("nppiRGBToGray_8u_C3C1R_Ctx", unsafe {
+                sys::nppiRGBToGray_8u_C3C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Converts packed 8-bit RGB (`C3`) to YCbCr (`C3`) using `nppiRGBToYCbCr_8u_C3R_Ctx`.
@@ -447,19 +480,21 @@ pub fn rgb_to_ycbcr_8u(
     dst: &mut ImageViewMut<'_, u8>,
 ) -> Result<()> {
     sys::nppicc::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = check_pair_roi(src, dst, 3, 3)?;
-    ctx.bind()?;
-    // SAFETY: `src` and `dst` are validated 3-channel device image views with matching ROI.
-    check("nppiRGBToYCbCr_8u_C3R_Ctx", unsafe {
-        sys::nppiRGBToYCbCr_8u_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: `src` and `dst` are validated 3-channel device image views on `ctx`'s CUDA
+            // context, leased on `ctx.stream()` until completion, with matching ROI.
+            check("nppiRGBToYCbCr_8u_C3R_Ctx", unsafe {
+                sys::nppiRGBToYCbCr_8u_C3R_Ctx(src_ptr, src_step, dst_ptr, dst_step, roi, ctx.raw())
+            })
+        },
+    )
 }
 
 /// Converts packed 8-bit YCbCr (`C3`) to RGB (`C3`) using `nppiYCbCrToRGB_8u_C3R_Ctx`.
@@ -469,19 +504,21 @@ pub fn ycbcr_to_rgb_8u(
     dst: &mut ImageViewMut<'_, u8>,
 ) -> Result<()> {
     sys::nppicc::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = check_pair_roi(src, dst, 3, 3)?;
-    ctx.bind()?;
-    // SAFETY: `src` and `dst` are validated 3-channel device image views with matching ROI.
-    check("nppiYCbCrToRGB_8u_C3R_Ctx", unsafe {
-        sys::nppiYCbCrToRGB_8u_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: `src` and `dst` are validated 3-channel device image views on `ctx`'s CUDA
+            // context, leased on `ctx.stream()` until completion, with matching ROI.
+            check("nppiYCbCrToRGB_8u_C3R_Ctx", unsafe {
+                sys::nppiYCbCrToRGB_8u_C3R_Ctx(src_ptr, src_step, dst_ptr, dst_step, roi, ctx.raw())
+            })
+        },
+    )
 }
 
 fn validate_resize_args<T: DeviceCopy>(
@@ -511,23 +548,32 @@ pub fn resize_8u_c1(
     interp: Interpolation,
 ) -> Result<()> {
     sys::nppig::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (src_sz, s_roi, dst_sz, d_roi) = validate_resize_args(src, src_roi, dst, dst_roi, 1)?;
-    ctx.bind()?;
-    // SAFETY: source/destination pointers, strides, sizes, and ROIs are validated above.
-    check("nppiResize_8u_C1R_Ctx", unsafe {
-        sys::nppiResize_8u_C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            src_sz,
-            s_roi,
-            dst.as_mut_ptr(),
-            dst.step(),
-            dst_sz,
-            d_roi,
-            interp.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: source/destination pointers, strides, sizes, ROIs, and contexts are
+            // validated above, and backing buffers are leased until `ctx.stream()` completes.
+            check("nppiResize_8u_C1R_Ctx", unsafe {
+                sys::nppiResize_8u_C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    src_sz,
+                    s_roi,
+                    dst_ptr,
+                    dst_step,
+                    dst_sz,
+                    d_roi,
+                    interp.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Resizes a 3-channel 8-bit image (`nppiResize_8u_C3R_Ctx`).
@@ -540,23 +586,32 @@ pub fn resize_8u_c3(
     interp: Interpolation,
 ) -> Result<()> {
     sys::nppig::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (src_sz, s_roi, dst_sz, d_roi) = validate_resize_args(src, src_roi, dst, dst_roi, 3)?;
-    ctx.bind()?;
-    // SAFETY: source/destination pointers, strides, sizes, and ROIs are validated above.
-    check("nppiResize_8u_C3R_Ctx", unsafe {
-        sys::nppiResize_8u_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            src_sz,
-            s_roi,
-            dst.as_mut_ptr(),
-            dst.step(),
-            dst_sz,
-            d_roi,
-            interp.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: source/destination pointers, strides, sizes, ROIs, and contexts are
+            // validated above, and backing buffers are leased until `ctx.stream()` completes.
+            check("nppiResize_8u_C3R_Ctx", unsafe {
+                sys::nppiResize_8u_C3R_Ctx(
+                    src_ptr,
+                    src_step,
+                    src_sz,
+                    s_roi,
+                    dst_ptr,
+                    dst_step,
+                    dst_sz,
+                    d_roi,
+                    interp.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Resizes a 4-channel 8-bit image (`nppiResize_8u_C4R_Ctx`).
@@ -569,23 +624,32 @@ pub fn resize_8u_c4(
     interp: Interpolation,
 ) -> Result<()> {
     sys::nppig::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (src_sz, s_roi, dst_sz, d_roi) = validate_resize_args(src, src_roi, dst, dst_roi, 4)?;
-    ctx.bind()?;
-    // SAFETY: source/destination pointers, strides, sizes, and ROIs are validated above.
-    check("nppiResize_8u_C4R_Ctx", unsafe {
-        sys::nppiResize_8u_C4R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            src_sz,
-            s_roi,
-            dst.as_mut_ptr(),
-            dst.step(),
-            dst_sz,
-            d_roi,
-            interp.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: source/destination pointers, strides, sizes, ROIs, and contexts are
+            // validated above, and backing buffers are leased until `ctx.stream()` completes.
+            check("nppiResize_8u_C4R_Ctx", unsafe {
+                sys::nppiResize_8u_C4R_Ctx(
+                    src_ptr,
+                    src_step,
+                    src_sz,
+                    s_roi,
+                    dst_ptr,
+                    dst_step,
+                    dst_sz,
+                    d_roi,
+                    interp.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Resizes a 3-channel 32-bit float image (`nppiResize_32f_C3R_Ctx`).
@@ -598,23 +662,32 @@ pub fn resize_32f_c3(
     interp: Interpolation,
 ) -> Result<()> {
     sys::nppig::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (src_sz, s_roi, dst_sz, d_roi) = validate_resize_args(src, src_roi, dst, dst_roi, 3)?;
-    ctx.bind()?;
-    // SAFETY: source/destination pointers, strides, sizes, and ROIs are validated above.
-    check("nppiResize_32f_C3R_Ctx", unsafe {
-        sys::nppiResize_32f_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            src_sz,
-            s_roi,
-            dst.as_mut_ptr(),
-            dst.step(),
-            dst_sz,
-            d_roi,
-            interp.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: source/destination pointers, strides, sizes, ROIs, and contexts are
+            // validated above, and backing buffers are leased until `ctx.stream()` completes.
+            check("nppiResize_32f_C3R_Ctx", unsafe {
+                sys::nppiResize_32f_C3R_Ctx(
+                    src_ptr,
+                    src_step,
+                    src_sz,
+                    s_roi,
+                    dst_ptr,
+                    dst_step,
+                    dst_sz,
+                    d_roi,
+                    interp.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 fn validate_box_args<T: DeviceCopy>(
@@ -672,21 +745,30 @@ pub fn filter_box_8u_c1(
     anchor: (i32, i32),
 ) -> Result<()> {
     sys::nppif::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (roi, mask_sz, pt) = validate_box_args(src, dst, 1, mask, anchor)?;
-    ctx.bind()?;
-    // SAFETY: validated device views, border padding, mask size, and anchor within mask.
-    check("nppiFilterBox_8u_C1R_Ctx", unsafe {
-        sys::nppiFilterBox_8u_C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            mask_sz,
-            pt,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated device views, contexts, border padding, mask size, and anchor
+            // within mask; buffers are leased until `ctx.stream()` completes.
+            check("nppiFilterBox_8u_C1R_Ctx", unsafe {
+                sys::nppiFilterBox_8u_C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    mask_sz,
+                    pt,
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Applies a box filter to an interior ROI of a 3-channel 8-bit image (`nppiFilterBox_8u_C3R_Ctx`).
@@ -698,21 +780,30 @@ pub fn filter_box_8u_c3(
     anchor: (i32, i32),
 ) -> Result<()> {
     sys::nppif::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let (roi, mask_sz, pt) = validate_box_args(src, dst, 3, mask, anchor)?;
-    ctx.bind()?;
-    // SAFETY: validated 3-channel device views, border padding, mask size, and anchor within mask.
-    check("nppiFilterBox_8u_C3R_Ctx", unsafe {
-        sys::nppiFilterBox_8u_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            mask_sz,
-            pt,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated 3-channel device views, contexts, border padding, mask size, and
+            // anchor within mask; buffers are leased until `ctx.stream()` completes.
+            check("nppiFilterBox_8u_C3R_Ctx", unsafe {
+                sys::nppiFilterBox_8u_C3R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    mask_sz,
+                    pt,
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Applies a Gaussian filter to an interior ROI of a 1-channel 8-bit image (`nppiFilterGauss_8u_C1R_Ctx`).
@@ -723,20 +814,29 @@ pub fn filter_gauss_8u_c1(
     mask: MaskSize,
 ) -> Result<()> {
     sys::nppif::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = validate_gauss_args(src, dst, 1, mask)?;
-    ctx.bind()?;
-    // SAFETY: validated 1-channel device views, border padding, and fixed enum mask size.
-    check("nppiFilterGauss_8u_C1R_Ctx", unsafe {
-        sys::nppiFilterGauss_8u_C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            mask.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated 1-channel device views, contexts, border padding, and fixed enum
+            // mask size; buffers are leased until `ctx.stream()` completes.
+            check("nppiFilterGauss_8u_C1R_Ctx", unsafe {
+                sys::nppiFilterGauss_8u_C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    mask.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Applies a Gaussian filter to an interior ROI of a 3-channel 8-bit image (`nppiFilterGauss_8u_C3R_Ctx`).
@@ -747,20 +847,29 @@ pub fn filter_gauss_8u_c3(
     mask: MaskSize,
 ) -> Result<()> {
     sys::nppif::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = validate_gauss_args(src, dst, 3, mask)?;
-    ctx.bind()?;
-    // SAFETY: validated 3-channel device views, border padding, and fixed enum mask size.
-    check("nppiFilterGauss_8u_C3R_Ctx", unsafe {
-        sys::nppiFilterGauss_8u_C3R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            mask.to_sys(),
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated 3-channel device views, contexts, border padding, and fixed enum
+            // mask size; buffers are leased until `ctx.stream()` completes.
+            check("nppiFilterGauss_8u_C3R_Ctx", unsafe {
+                sys::nppiFilterGauss_8u_C3R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    mask.to_sys(),
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 fn validate_threshold_op(op: CmpOp) -> Result<sys::NppCmpOp> {
@@ -785,23 +894,32 @@ pub fn threshold_val_8u_c1(
     op: CmpOp,
 ) -> Result<()> {
     sys::nppitc::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = check_pair_roi(src, dst, 1, 1)?;
     let cmp = validate_threshold_op(op)?;
-    ctx.bind()?;
-    // SAFETY: validated 1-channel `u8` device views and supported comparison operator.
-    check("nppiThreshold_Val_8u_C1R_Ctx", unsafe {
-        sys::nppiThreshold_Val_8u_C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            threshold,
-            value,
-            cmp,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated 1-channel `u8` device views, contexts, and supported comparison
+            // operator; buffers are leased until `ctx.stream()` completes.
+            check("nppiThreshold_Val_8u_C1R_Ctx", unsafe {
+                sys::nppiThreshold_Val_8u_C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    threshold,
+                    value,
+                    cmp,
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 /// Thresholds a 1-channel 32-bit float image (`nppiThreshold_Val_32f_C1R_Ctx`).
@@ -816,23 +934,32 @@ pub fn threshold_val_32f_c1(
     op: CmpOp,
 ) -> Result<()> {
     sys::nppitc::load().map_err(|e| Error::Unavailable(e.to_string()))?;
+    check_view_contexts(ctx, src, dst)?;
     let roi = check_pair_roi(src, dst, 1, 1)?;
     let cmp = validate_threshold_op(op)?;
-    ctx.bind()?;
-    // SAFETY: validated 1-channel `f32` device views and supported comparison operator.
-    check("nppiThreshold_Val_32f_C1R_Ctx", unsafe {
-        sys::nppiThreshold_Val_32f_C1R_Ctx(
-            src.as_ptr(),
-            src.step(),
-            dst.as_mut_ptr(),
-            dst.step(),
-            roi,
-            threshold,
-            value,
-            cmp,
-            ctx.raw(),
-        )
-    })
+    let (src_ptr, src_step) = (src.as_ptr(), src.step());
+    let (dst_ptr, dst_step) = (dst.as_mut_ptr(), dst.step());
+    enqueue_leased(
+        ctx.stream(),
+        [(src.storage, Access::Read), (dst.storage, Access::Write)],
+        || {
+            // SAFETY: validated 1-channel `f32` device views, contexts, and supported comparison
+            // operator; buffers are leased until `ctx.stream()` completes.
+            check("nppiThreshold_Val_32f_C1R_Ctx", unsafe {
+                sys::nppiThreshold_Val_32f_C1R_Ctx(
+                    src_ptr,
+                    src_step,
+                    dst_ptr,
+                    dst_step,
+                    roi,
+                    threshold,
+                    value,
+                    cmp,
+                    ctx.raw(),
+                )
+            })
+        },
+    )
 }
 
 #[cfg(test)]

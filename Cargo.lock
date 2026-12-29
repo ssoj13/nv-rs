@@ -2209,6 +2209,7 @@ version = "0.1.0"
 dependencies = [
  "cuda-bindings",
  "cuda-core",
+ "nv-cuda-ext",
  "nv-npp-sys",
  "thiserror 2.0.21",
 ]

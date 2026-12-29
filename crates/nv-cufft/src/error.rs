@@ -128,26 +128,7 @@ pub(crate) fn check(call: &'static str, code: sys::cufftResult_t) -> Result<()> 
     }
 }
 
-impl From<nv_cuda_ext::ScratchError> for Error {
-    fn from(e: nv_cuda_ext::ScratchError) -> Self {
-        match e {
-            nv_cuda_ext::ScratchError::WrongStream => {
-                Error::Invalid("scratch used on a different stream than it was created for")
-            }
-            nv_cuda_ext::ScratchError::Budget {
-                requested,
-                available,
-            } => Error::Budget {
-                requested,
-                available,
-            },
-            nv_cuda_ext::ScratchError::Misaligned { .. } => {
-                Error::Invalid("scratch workspace below the required alignment")
-            }
-            nv_cuda_ext::ScratchError::Driver(e) => Error::Driver(e),
-        }
-    }
-}
+nv_cuda_ext::impl_from_scratch_error!(Error);
 
 /// Keeps a failed `Drop` teardown call `op` in the process-wide `nv_cuda_ext::teardown` sink,
 /// with its real cuFFT status.

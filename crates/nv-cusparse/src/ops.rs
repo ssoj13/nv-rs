@@ -256,10 +256,16 @@ fn owned_workspace<'a>(slot: &'a mut Option<Scratch>, stream: &Arc<Stream>) -> &
     slot.get_or_insert_with(|| Scratch::new(stream))
 }
 
-/// Requires that an earlier phase left its workspace in `ws` on `stream`.
-fn ensure_phase_on(ws: Option<&Scratch>, stream: &Stream, msg: &'static str) -> Result<()> {
+/// Requires that an earlier phase completed successfully and left its workspace in `ws` on
+/// `stream`.
+fn ensure_phase_on(
+    ready: bool,
+    ws: Option<&Scratch>,
+    stream: &Stream,
+    msg: &'static str,
+) -> Result<()> {
     match ws {
-        Some(ws) if same_stream(ws.stream(), stream) => Ok(()),
+        Some(ws) if ready && same_stream(ws.stream(), stream) => Ok(()),
         _ => Err(Error::InvalidInput(msg)),
     }
 }
@@ -490,6 +496,8 @@ pub struct SpGemm {
     cuda: Arc<Context>,
     ws1: Option<Scratch>,
     ws2: Option<Scratch>,
+    work_est_ready: bool,
+    compute_ready: bool,
 }
 
 // SAFETY: `cusparseSpGEMMDescr_t` is externally synchronized by callers.
@@ -510,6 +518,8 @@ impl SpGemm {
             cuda: cuda.clone(),
             ws1: None,
             ws2: None,
+            work_est_ready: false,
+            compute_ready: false,
         })
     }
 
@@ -541,8 +551,22 @@ impl SpGemm {
         )?;
         mat_a.ensure_bound()?;
         mat_b.ensure_bound()?;
+        validate_spmm_dims(
+            op_a,
+            op_b,
+            mat_a.rows(),
+            mat_a.cols(),
+            mat_b.rows(),
+            mat_b.cols(),
+            mat_c.rows(),
+            mat_c.cols(),
+        )?;
         handle.ensure_host_pointer_mode()?;
         handle.set_stream(stream)?;
+        // Invalidate prior phase state before mutating native descriptor / workspace so a failed
+        // size query, budget check, or native call can never leave a poisoned ready phase.
+        self.work_est_ready = false;
+        self.compute_ready = false;
         if !self
             .ws1
             .as_ref()
@@ -592,6 +616,7 @@ impl SpGemm {
                 ws1,
             )
         })?;
+        self.work_est_ready = true;
         Ok(size1)
     }
 
@@ -622,13 +647,25 @@ impl SpGemm {
         )?;
         mat_a.ensure_bound()?;
         mat_b.ensure_bound()?;
+        validate_spmm_dims(
+            op_a,
+            op_b,
+            mat_a.rows(),
+            mat_a.cols(),
+            mat_b.rows(),
+            mat_b.cols(),
+            mat_c.rows(),
+            mat_c.cols(),
+        )?;
         ensure_phase_on(
+            self.work_est_ready,
             self.ws1.as_ref(),
             stream,
             "SpGEMM compute requires work_estimation on the same stream",
         )?;
         handle.ensure_host_pointer_mode()?;
         handle.set_stream(stream)?;
+        self.compute_ready = false;
         let mut size2 = 0usize;
         // SAFETY: size query with null externalBuffer2.
         check("cusparseSpGEMM_compute", unsafe {
@@ -670,6 +707,7 @@ impl SpGemm {
                 ws2,
             )
         })?;
+        self.compute_ready = true;
         Ok(size2)
     }
 
@@ -701,6 +739,16 @@ impl SpGemm {
         mat_a.ensure_bound()?;
         mat_b.ensure_bound()?;
         mat_c.ensure_bound()?;
+        validate_spmm_dims(
+            op_a,
+            op_b,
+            mat_a.rows(),
+            mat_a.cols(),
+            mat_b.rows(),
+            mat_b.cols(),
+            mat_c.rows(),
+            mat_c.cols(),
+        )?;
         let (_, _, native_nnz) = mat_c.query_size()?;
         if native_nnz != mat_c.nnz() {
             return Err(Error::InvalidInput(
@@ -708,6 +756,7 @@ impl SpGemm {
             ));
         }
         ensure_phase_on(
+            self.compute_ready,
             self.ws2.as_ref(),
             stream,
             "SpGEMM copy requires compute on the same stream",
@@ -755,6 +804,7 @@ pub struct SpSv {
     raw: sys::cusparseSpSVDescr_t,
     cuda: Arc<Context>,
     ws: Option<Scratch>,
+    ready: bool,
 }
 
 // SAFETY: `cusparseSpSVDescr_t` is externally synchronized by callers.
@@ -774,6 +824,7 @@ impl SpSv {
             raw,
             cuda: cuda.clone(),
             ws: None,
+            ready: false,
         })
     }
 
@@ -809,6 +860,9 @@ impl SpSv {
         mat_a.ensure_bound()?;
         handle.ensure_host_pointer_mode()?;
         handle.set_stream(stream)?;
+        // Reset readiness before touching native state or workspace so any failure leaves `self`
+        // unready rather than passing `ensure_phase_on` with a stale/poisoned `Scratch`.
+        self.ready = false;
         let mut size = 0usize;
         // SAFETY: descriptors and host scalar are valid.
         check("cusparseSpSV_bufferSize", unsafe {
@@ -843,6 +897,7 @@ impl SpSv {
                 ws,
             )
         })?;
+        self.ready = true;
         Ok(size)
     }
 
@@ -862,6 +917,14 @@ impl SpSv {
         compute_type: DataType,
         alg: SpSvAlg,
     ) -> Result<()> {
+        if mat_a.rows() != mat_a.cols()
+            || mat_a.rows() != vec_x.len()
+            || mat_a.rows() != vec_y.len()
+        {
+            return Err(Error::InvalidInput(
+                "SpSV requires square A matching x and y lengths",
+            ));
+        }
         validate_scalar_type::<S>(compute_type)?;
         ensure_handle_context(
             handle,
@@ -869,6 +932,7 @@ impl SpSv {
         )?;
         mat_a.ensure_bound()?;
         ensure_phase_on(
+            self.ready,
             self.ws.as_ref(),
             stream,
             "SpSV solve requires prepare on the same stream",
@@ -913,6 +977,7 @@ pub struct SpSm {
     raw: sys::cusparseSpSMDescr_t,
     cuda: Arc<Context>,
     ws: Option<Scratch>,
+    ready: bool,
 }
 
 // SAFETY: `cusparseSpSMDescr_t` is externally synchronized by callers.
@@ -932,6 +997,7 @@ impl SpSm {
             raw,
             cuda: cuda.clone(),
             ws: None,
+            ready: false,
         })
     }
 
@@ -973,6 +1039,9 @@ impl SpSm {
         )?;
         handle.ensure_host_pointer_mode()?;
         handle.set_stream(stream)?;
+        // Reset readiness before touching native state or workspace so any failure leaves `self`
+        // unready rather than passing `ensure_phase_on` with a stale/poisoned `Scratch`.
+        self.ready = false;
         let mut size = 0usize;
         // SAFETY: descriptors and host scalar are valid.
         check("cusparseSpSM_bufferSize", unsafe {
@@ -1009,6 +1078,7 @@ impl SpSm {
                 ws,
             )
         })?;
+        self.ready = true;
         Ok(size)
     }
 
@@ -1029,13 +1099,27 @@ impl SpSm {
         compute_type: DataType,
         alg: SpSmAlg,
     ) -> Result<()> {
+        if mat_a.rows() != mat_a.cols() {
+            return Err(Error::InvalidInput("SpSM requires square sparse matrix A"));
+        }
         validate_scalar_type::<S>(compute_type)?;
         ensure_handle_context(
             handle,
             &[&self.cuda, mat_a.cuda(), mat_b.cuda(), mat_c.cuda()],
         )?;
         mat_a.ensure_bound()?;
+        validate_spmm_dims(
+            op_a,
+            op_b,
+            mat_a.rows(),
+            mat_a.cols(),
+            mat_b.rows(),
+            mat_b.cols(),
+            mat_c.rows(),
+            mat_c.cols(),
+        )?;
         ensure_phase_on(
+            self.ready,
             self.ws.as_ref(),
             stream,
             "SpSM solve requires prepare on the same stream",

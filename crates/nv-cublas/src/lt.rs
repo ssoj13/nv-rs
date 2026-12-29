@@ -109,9 +109,22 @@ pub fn set_heuristics_cache_capacity(capacity: usize) -> Result<()> {
 }
 
 /// Registers (or clears with `None`) the cuBLASLt logger callback (`cublasLtLoggerSetCallback`).
-pub fn logger_set_callback(callback: Option<LoggerCallback>) -> Result<()> {
+///
+/// # Safety
+///
+/// If `callback` is `Some(f)`:
+/// - `f` must accept whatever `log_level`, `function_name`, and `message` arguments cuBLASLt
+///   passes (including null or non-UTF-8 C strings if emitted) and only dereference those
+///   pointers for the duration of the callback invocation.
+/// - `f` must be thread-safe and reentrant, as cuBLASLt may invoke the process-wide logger
+///   concurrently from any thread making cuBLASLt calls.
+/// - `f` must not unwind across the C FFI boundary.
+/// - Any external state accessed by `f` must remain valid for as long as `f` stays registered
+///   (until replaced or cleared with `None` and all concurrent cuBLASLt calls have finished).
+pub unsafe fn logger_set_callback(callback: Option<LoggerCallback>) -> Result<()> {
     lt_sys::load().map_err(|e| Error::Unavailable(e.to_string()))?;
-    // SAFETY: `callback` is either `None` or a valid `extern "C"` function pointer.
+    // SAFETY: caller upholds the `# Safety` contract for `callback` (pointer validity,
+    // thread safety, no-unwind, and state lifetime while registered).
     check_lt("cublasLtLoggerSetCallback", unsafe {
         lt_sys::cublasLtLoggerSetCallback(callback)
     })
@@ -2038,12 +2051,26 @@ impl MatrixLayout {
                 "batch_count must be positive and strided_offset non-negative",
             ));
         }
+        let prev_batch_count = self.batch_count;
         self.set_attr(MatrixLayoutAttr::BatchCount, &batch_count.to_ne_bytes())?;
-        self.set_attr(
+        self.batch_count = batch_count;
+        if let Err(err) = self.set_attr(
             MatrixLayoutAttr::StridedBatchOffset,
             &strided_offset.to_ne_bytes(),
-        )?;
-        self.batch_count = batch_count;
+        ) {
+            // Best-effort rollback so a partial failure leaves the layout unchanged when
+            // possible, while keeping cached `self.batch_count` equal to native state either way.
+            if self
+                .set_attr(
+                    MatrixLayoutAttr::BatchCount,
+                    &prev_batch_count.to_ne_bytes(),
+                )
+                .is_ok()
+            {
+                self.batch_count = prev_batch_count;
+            }
+            return Err(err);
+        }
         self.strided_offset = strided_offset;
         Ok(())
     }

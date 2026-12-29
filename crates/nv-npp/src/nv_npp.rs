@@ -11,7 +11,7 @@
 //!   `filter_gauss_8u_c1`, `filter_gauss_8u_c3`), and thresholding (`threshold_val_8u_c1`,
 //!   `threshold_val_32f_c1`).
 //! - [`signal`] — 1D signal operations (`set_32f`, `add_32f`, `mul_32f`, two-phase
-//!   `sum_32f_scratch_bytes` + `sum_32f`).
+//!   `sum_32f_scratch_bytes` + `sum_32f` / `sum_32f_with_scratch`).
 //! - [`lib_version`] — queries `nppGetLibVersion`.
 //!
 //! **Used by** `npp` GPU tests and image/signal processing pipelines.
@@ -22,6 +22,9 @@ pub mod signal;
 
 pub use context::{LibVersion, NppContext, lib_version};
 pub use image::{CmpOp, ImageView, ImageViewMut, Interpolation, MaskSize, Rect, Size};
+/// Shared stream-ordered reusable scratch buffer (`nv_cuda_ext::Scratch`);
+/// [`ScratchError`] converts into [`Error`](enum@Error).
+pub use nv_cuda_ext::{Scratch, ScratchError};
 
 pub use nv_npp_sys as sys;
 
@@ -93,6 +96,27 @@ pub enum Error {
 
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<ScratchError> for Error {
+    fn from(err: ScratchError) -> Self {
+        match err {
+            ScratchError::WrongStream => {
+                Self::InvalidInput("scratch buffer was created on a different stream or context")
+            }
+            ScratchError::Budget {
+                requested,
+                available,
+            } => Self::Budget {
+                requested,
+                available,
+            },
+            ScratchError::Misaligned { .. } => {
+                Self::InvalidInput("scratch buffer allocation does not meet alignment requirement")
+            }
+            ScratchError::Driver(e) => Self::Driver(e),
+        }
+    }
+}
 
 /// Maps a raw `NppStatus` to [`Error::Status`] when negative or when it reports that no operation
 /// was performed; other warnings (`> 0`, e.g. the misaligned-ROI performance hint) succeed.

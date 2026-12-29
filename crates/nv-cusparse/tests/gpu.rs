@@ -190,7 +190,8 @@ fn spgemm_csr_f32_matches_reference_and_enforces_budget() {
             "note: SpGEMM work estimation reported 0 bytes; SpGEMM budget denial not exercised"
         );
     } else {
-        let denied = spgemm.work_estimation(
+        let mut spgemm_budget = SpGemm::new(&cuda).expect("spgemm_budget descr");
+        let denied = spgemm_budget.work_estimation(
             &handle,
             &stream,
             Op::NonTranspose,
@@ -207,6 +208,25 @@ fn spgemm_csr_f32_matches_reference_and_enforces_budget() {
         assert!(
             matches!(denied, Err(Error::Budget { .. })),
             "expected Budget error, got {denied:?}"
+        );
+        // A failed work_estimation must leave phase 1 unready so compute is rejected.
+        let unready = spgemm_budget.compute(
+            &handle,
+            &stream,
+            Op::NonTranspose,
+            Op::NonTranspose,
+            &1.0f32,
+            &mat_a,
+            &mat_b,
+            &0.0f32,
+            &mut mat_c,
+            DataType::F32,
+            SpGemmAlg::Default,
+            budget,
+        );
+        assert!(
+            matches!(unready, Err(Error::InvalidInput(_))),
+            "expected InvalidInput after failed work_estimation, got {unready:?}"
         );
     }
 

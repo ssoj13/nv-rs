@@ -9,7 +9,8 @@
 //! - [`SpFloat`] — sealed trait for `f32` and `f64` dispatching `S*` / `D*` sparse solvers.
 
 use crate::{Error, Result, check, ensure_loaded, sys, teardown_cusolver};
-use cuda_core::{Context, DeviceBuffer, Stream};
+use cuda_core::{Context, DeviceBuffer, RawDeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
 use nv_cuda_ext::{same_context, teardown};
 use std::sync::Arc;
 
@@ -426,6 +427,23 @@ impl SpHandle {
         })
     }
 
+    fn check_operands(&self, descr: &MatDescr, buffers: &[&RawDeviceBuffer]) -> Result<()> {
+        if !same_context(&descr.cuda, &self.cuda) {
+            return Err(Error::InvalidInput(
+                "MatDescr belongs to a different CUDA context than SpHandle",
+            ));
+        }
+        if buffers
+            .iter()
+            .any(|b| !same_context(b.context(), &self.cuda))
+        {
+            return Err(Error::InvalidInput(
+                "device buffer belongs to a different CUDA context than SpHandle",
+            ));
+        }
+        Ok(())
+    }
+
     /// Solves sparse linear system `A * x = b` using QR factorization on `stream`.
     ///
     /// Returns `-1` if `A` is nonsingular within `tol`, or the zero-based index of the first
@@ -457,25 +475,48 @@ impl SpHandle {
             b.len(),
             x.len(),
         )?;
+        self.check_operands(
+            descr,
+            &[
+                csr_val.storage(),
+                csr_row_ptr.storage(),
+                csr_col_ind.storage(),
+                b.storage(),
+                x.storage(),
+            ],
+        )?;
         self.set_stream(stream)?;
         let mut singularity = -1i32;
-        // SAFETY: buffer lengths were validated above; `singularity` is a valid host out-pointer.
-        unsafe {
-            T::csrlsvqr(
-                self.raw,
-                m,
-                nnz,
-                descr.as_cusolver_raw(),
-                csr_val.cu_deviceptr() as *const T,
-                csr_row_ptr.cu_deviceptr() as *const i32,
-                csr_col_ind.cu_deviceptr() as *const i32,
-                b.cu_deviceptr() as *const T,
-                tol,
-                reorder,
-                x.cu_deviceptr() as *mut T,
-                &mut singularity,
-            )?;
-        }
+        enqueue_leased(
+            stream,
+            [
+                (csr_val.storage(), Access::Read),
+                (csr_row_ptr.storage(), Access::Read),
+                (csr_col_ind.storage(), Access::Read),
+                (b.storage(), Access::Read),
+                (x.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer lengths and contexts were validated above; operands are leased on
+                // `stream`; `singularity` is a valid host out-pointer.
+                unsafe {
+                    T::csrlsvqr(
+                        self.raw,
+                        m,
+                        nnz,
+                        descr.as_cusolver_raw(),
+                        csr_val.cu_deviceptr() as *const T,
+                        csr_row_ptr.cu_deviceptr() as *const i32,
+                        csr_col_ind.cu_deviceptr() as *const i32,
+                        b.cu_deviceptr() as *const T,
+                        tol,
+                        reorder,
+                        x.cu_deviceptr() as *mut T,
+                        &mut singularity,
+                    )
+                }
+            },
+        )?;
         Ok(singularity)
     }
 
@@ -512,26 +553,50 @@ impl SpHandle {
             x0.len(),
             x.len(),
         )?;
+        self.check_operands(
+            descr,
+            &[
+                csr_val.storage(),
+                csr_row_ptr.storage(),
+                csr_col_ind.storage(),
+                x0.storage(),
+                x.storage(),
+            ],
+        )?;
         self.set_stream(stream)?;
         let d_mu = T::alloc_scalar(stream, mu0)?;
-        // SAFETY: buffer lengths were validated above; `d_mu` is a 1-element device buffer on `stream`.
-        unsafe {
-            T::csreigvsi(
-                self.raw,
-                m,
-                nnz,
-                descr.as_cusolver_raw(),
-                csr_val.cu_deviceptr() as *const T,
-                csr_row_ptr.cu_deviceptr() as *const i32,
-                csr_col_ind.cu_deviceptr() as *const i32,
-                mu0,
-                x0.cu_deviceptr() as *const T,
-                maxite,
-                eps,
-                d_mu.cu_deviceptr() as *mut T,
-                x.cu_deviceptr() as *mut T,
-            )?;
-        }
+        enqueue_leased(
+            stream,
+            [
+                (csr_val.storage(), Access::Read),
+                (csr_row_ptr.storage(), Access::Read),
+                (csr_col_ind.storage(), Access::Read),
+                (x0.storage(), Access::Read),
+                (d_mu.storage(), Access::Write),
+                (x.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer lengths and contexts were validated above; `d_mu` is a 1-element
+                // device buffer on `stream`; all operands are leased on `stream`.
+                unsafe {
+                    T::csreigvsi(
+                        self.raw,
+                        m,
+                        nnz,
+                        descr.as_cusolver_raw(),
+                        csr_val.cu_deviceptr() as *const T,
+                        csr_row_ptr.cu_deviceptr() as *const i32,
+                        csr_col_ind.cu_deviceptr() as *const i32,
+                        mu0,
+                        x0.cu_deviceptr() as *const T,
+                        maxite,
+                        eps,
+                        d_mu.cu_deviceptr() as *mut T,
+                        x.cu_deviceptr() as *mut T,
+                    )
+                }
+            },
+        )?;
         T::read_scalar(&d_mu, stream)
     }
 }

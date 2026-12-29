@@ -25,7 +25,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use cuda_core::{Context, Stream};
-use nv_cuda_ext::ScratchError;
 use nv_cuda_ext::teardown::{self, Library};
 use nv_cudnn_sys as sys;
 use thiserror::Error;
@@ -148,26 +147,7 @@ pub fn check(call: &'static str, raw: sys::cudnnStatus_t) -> Result<()> {
     }
 }
 
-impl From<ScratchError> for Error {
-    fn from(e: ScratchError) -> Self {
-        match e {
-            ScratchError::WrongStream => {
-                Error::Invalid("scratch used on a different stream than it was created for")
-            }
-            ScratchError::Budget {
-                requested,
-                available,
-            } => Error::Budget {
-                requested,
-                available,
-            },
-            ScratchError::Misaligned { .. } => {
-                Error::Invalid("scratch workspace below the required alignment")
-            }
-            ScratchError::Driver(e) => Error::Driver(e),
-        }
-    }
-}
+nv_cuda_ext::impl_from_scratch_error!(Error);
 
 /// Verifies `stream` belongs to `ctx`, comparing contexts by value
 /// ([`nv_cuda_ext::same_context`]): a DLPack import or a second `Context::new` on the same
@@ -335,6 +315,7 @@ pub fn cudart_version() -> Result<usize> {
 mod tests {
     use super::*;
     use cuda_core::{DeviceBuffer, DeviceBufferView};
+    use nv_cuda_ext::ScratchError;
 
     #[test]
     fn t0_status_and_datatype_mapping() {

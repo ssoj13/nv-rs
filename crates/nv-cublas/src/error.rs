@@ -167,26 +167,7 @@ pub(crate) fn check_lt(call: &'static str, code: lt_sys::cublasStatus_t) -> Resu
     check(call, code as sys::cublasStatus_t)
 }
 
-impl From<nv_cuda_ext::ScratchError> for Error {
-    fn from(e: nv_cuda_ext::ScratchError) -> Self {
-        match e {
-            nv_cuda_ext::ScratchError::WrongStream => {
-                Error::Invalid("scratch used on a different stream than it was created for")
-            }
-            nv_cuda_ext::ScratchError::Budget {
-                requested,
-                available,
-            } => Error::Budget {
-                requested,
-                available,
-            },
-            nv_cuda_ext::ScratchError::Misaligned { .. } => {
-                Error::Invalid("scratch workspace below the required alignment")
-            }
-            nv_cuda_ext::ScratchError::Driver(e) => Error::Driver(e),
-        }
-    }
-}
+nv_cuda_ext::impl_from_scratch_error!(Error);
 
 /// Keeps a failed cuBLAS `Drop` teardown call `op` in the process-wide `nv_cuda_ext::teardown`
 /// sink, with its real status (drop paths cannot return errors).

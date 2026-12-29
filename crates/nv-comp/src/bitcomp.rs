@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use cuda_core::{Context, DeviceBuffer, Stream};
 use nv_comp_sys as sys;
-use nv_cuda_ext::same_context;
 use nv_cuda_ext::teardown::{self, Library};
+use nv_cuda_ext::{Access, enqueue_leased, same_context};
 
 use crate::{BitcompMode, Error, Result, check_bitcomp, same_ctx, within};
 
@@ -215,15 +215,25 @@ impl BitcompPlan {
             ));
         }
         self.ensure_stream(stream)?;
-        // SAFETY: context and stream are bound, input/output extents and 64-bit alignment checked.
-        let status = unsafe {
-            sys::bitcompCompressLossless(
-                self.raw,
-                input.cu_deviceptr() as *const c_void,
-                output.cu_deviceptr() as *mut c_void,
-            )
-        };
-        check_bitcomp("bitcompCompressLossless", status)
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: context and stream are bound, input/output extents and 64-bit alignment
+                // checked, and both buffers are leased on `stream` until completion.
+                let status = unsafe {
+                    sys::bitcompCompressLossless(
+                        self.raw,
+                        input.cu_deviceptr() as *const c_void,
+                        output.cu_deviceptr() as *mut c_void,
+                    )
+                };
+                check_bitcomp("bitcompCompressLossless", status)
+            },
+        )
     }
 
     /// Decompresses `input` into `output` on `stream`.
@@ -266,17 +276,27 @@ impl BitcompPlan {
             ));
         }
         self.ensure_stream(stream)?;
-        self.check_stream_header(stream, input)?;
-        // SAFETY: context and stream are bound, buffer extents/alignment were verified, and the
-        // stream header declares a compressed size within `input` and the plan's uncompressed size.
-        let status = unsafe {
-            sys::bitcompUncompress(
-                self.raw,
-                input.cu_deviceptr() as *const c_void,
-                output.cu_deviceptr() as *mut c_void,
-            )
-        };
-        check_bitcomp("bitcompUncompress", status)
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                self.check_stream_header(stream, input)?;
+                // SAFETY: context and stream are bound, buffer extents/alignment were verified,
+                // the stream header declares a compressed size within `input` and the plan's
+                // uncompressed size, and both buffers are leased on `stream` until completion.
+                let status = unsafe {
+                    sys::bitcompUncompress(
+                        self.raw,
+                        input.cu_deviceptr() as *const c_void,
+                        output.cu_deviceptr() as *mut c_void,
+                    )
+                };
+                check_bitcomp("bitcompUncompress", status)
+            },
+        )
     }
 
     /// Reads the stream header of `input` on `stream` (blocking) and checks that its declared

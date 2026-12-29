@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use cuda_core::{DeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased_slice};
 use nv_cuda_ext::same_context;
 use nv_cudnn_sys as sys;
 
@@ -248,26 +249,43 @@ where
     let scale = ScalePair::new(y_desc.data_type(), alpha, beta);
     let (alpha_ptr, beta_ptr) = scale.ptrs();
 
-    // SAFETY: context is bound, stream is set on `handle`, all descriptor/device buffer byte spans
-    // were validated, and `ws_ptr` spans at least `needed` workspace bytes (or null when 0).
-    let status = unsafe {
-        sys::cudnnConvolutionForward(
-            handle.as_raw(),
-            alpha_ptr,
-            x_desc.as_raw(),
-            x.cu_deviceptr() as *const c_void,
-            w_desc.as_raw(),
-            w.cu_deviceptr() as *const c_void,
-            conv_desc.as_raw(),
-            algo.to_sys(),
-            ws_ptr as *mut c_void,
-            ws_bytes,
-            beta_ptr,
-            y_desc.as_raw(),
-            y.cu_deviceptr() as *mut c_void,
-        )
-    };
-    check("cudnnConvolutionForward", status)
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let w_ptr = w.cu_deviceptr() as *const c_void;
+    let y_ptr = y.cu_deviceptr() as *mut c_void;
+    let mut leased = [(y.storage(), Access::Write); 3];
+    let mut n = 1;
+    if let Some(raw) = x.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+    if let Some(raw) = w.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: context is bound, stream is set on `handle`, all descriptor/device buffer byte
+        // spans were validated, buffers are leased until `stream` completes, and `ws_ptr` spans at
+        // least `needed` workspace bytes (or null when 0).
+        let status = unsafe {
+            sys::cudnnConvolutionForward(
+                handle.as_raw(),
+                alpha_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                w_desc.as_raw(),
+                w_ptr,
+                conv_desc.as_raw(),
+                algo.to_sys(),
+                ws_ptr as *mut c_void,
+                ws_bytes,
+                beta_ptr,
+                y_desc.as_raw(),
+                y_ptr,
+            )
+        };
+        check("cudnnConvolutionForward", status)
+    })
 }
 
 /// Executes forward convolution `y = alpha * conv(x, w) + beta * y` on `stream` using raw CUDA
@@ -417,6 +435,12 @@ where
     DX: Sized,
 {
     let ctx = handle.context().clone();
+    same_ctx(stream, &ctx)?;
+    if !same_context(conv_desc.context(), &ctx) {
+        return Err(Error::Invalid(
+            "convolution descriptor belongs to another context",
+        ));
+    }
     check_filter_buf(&ctx, w_desc, w)?;
     check_tensor_buf(
         &ctx,
@@ -425,29 +449,52 @@ where
         "dy buffer smaller than descriptor size_in_bytes",
     )?;
     check_mut_tensor_buf(&ctx, dx_desc, dx)?;
-    // SAFETY: `w`, `dy`, and `dx` are validated `DeviceSpan`/`DeviceBuffer` allocations on `ctx`,
-    // and `&mut DeviceBuffer<DX>` guarantees exclusivity against `w` and `dy`.
-    unsafe {
-        conv_backward_data_raw(
-            handle,
-            stream,
-            scratch,
-            budget,
-            alpha,
-            w_desc,
-            w.cu_deviceptr(),
-            w.num_bytes(),
-            dy_desc,
-            dy.cu_deviceptr(),
-            dy.num_bytes(),
-            conv_desc,
-            algo,
-            beta,
-            dx_desc,
-            dx.cu_deviceptr(),
-            dx.num_bytes(),
-        )
+
+    let needed =
+        conv_backward_data_workspace_size(handle, w_desc, dy_desc, conv_desc, dx_desc, algo)?;
+    let (ws_ptr, ws_bytes) = scratch.reserve(stream, needed, budget)?;
+    handle.ensure_stream(stream)?;
+
+    let scale = ScalePair::new(dx_desc.data_type(), alpha, beta);
+    let (alpha_ptr, beta_ptr) = scale.ptrs();
+
+    let w_ptr = w.cu_deviceptr() as *const c_void;
+    let dy_ptr = dy.cu_deviceptr() as *const c_void;
+    let dx_ptr = dx.cu_deviceptr() as *mut c_void;
+    let mut leased = [(dx.storage(), Access::Write); 3];
+    let mut n = 1;
+    if let Some(raw) = w.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
     }
+    if let Some(raw) = dy.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: `w`, `dy`, and `dx` are validated allocations on `ctx`, leased until `stream`
+        // completes, `&mut DeviceBuffer<DX>` guarantees exclusivity against `w` and `dy`, and
+        // `ws_ptr` spans at least `needed` bytes.
+        let status = unsafe {
+            sys::cudnnConvolutionBackwardData(
+                handle.as_raw(),
+                alpha_ptr,
+                w_desc.as_raw(),
+                w_ptr,
+                dy_desc.as_raw(),
+                dy_ptr,
+                conv_desc.as_raw(),
+                algo.to_sys(),
+                ws_ptr as *mut c_void,
+                ws_bytes,
+                beta_ptr,
+                dx_desc.as_raw(),
+                dx_ptr,
+            )
+        };
+        check("cudnnConvolutionBackwardData", status)
+    })
 }
 
 /// Executes backward-data convolution `dx = alpha * conv_bwd_data(w, dy) + beta * dx` on `stream`
@@ -598,6 +645,12 @@ where
     DW: Sized,
 {
     let ctx = handle.context().clone();
+    same_ctx(stream, &ctx)?;
+    if !same_context(conv_desc.context(), &ctx) {
+        return Err(Error::Invalid(
+            "convolution descriptor belongs to another context",
+        ));
+    }
     check_tensor_buf(
         &ctx,
         x_desc,
@@ -611,29 +664,52 @@ where
         "dy buffer smaller than descriptor size_in_bytes",
     )?;
     check_filter_buf(&ctx, dw_desc, dw)?;
-    // SAFETY: `x`, `dy`, and `dw` are validated `DeviceSpan`/`DeviceBuffer` allocations on `ctx`,
-    // and `&mut DeviceBuffer<DW>` guarantees exclusivity against `x` and `dy`.
-    unsafe {
-        conv_backward_filter_raw(
-            handle,
-            stream,
-            scratch,
-            budget,
-            alpha,
-            x_desc,
-            x.cu_deviceptr(),
-            x.num_bytes(),
-            dy_desc,
-            dy.cu_deviceptr(),
-            dy.num_bytes(),
-            conv_desc,
-            algo,
-            beta,
-            dw_desc,
-            dw.cu_deviceptr(),
-            dw.num_bytes(),
-        )
+
+    let needed =
+        conv_backward_filter_workspace_size(handle, x_desc, dy_desc, conv_desc, dw_desc, algo)?;
+    let (ws_ptr, ws_bytes) = scratch.reserve(stream, needed, budget)?;
+    handle.ensure_stream(stream)?;
+
+    let scale = ScalePair::new(dw_desc.data_type(), alpha, beta);
+    let (alpha_ptr, beta_ptr) = scale.ptrs();
+
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let dy_ptr = dy.cu_deviceptr() as *const c_void;
+    let dw_ptr = dw.cu_deviceptr() as *mut c_void;
+    let mut leased = [(dw.storage(), Access::Write); 3];
+    let mut n = 1;
+    if let Some(raw) = x.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
     }
+    if let Some(raw) = dy.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: `x`, `dy`, and `dw` are validated allocations on `ctx`, leased until `stream`
+        // completes, `&mut DeviceBuffer<DW>` guarantees exclusivity against `x` and `dy`, and
+        // `ws_ptr` spans at least `needed` bytes.
+        let status = unsafe {
+            sys::cudnnConvolutionBackwardFilter(
+                handle.as_raw(),
+                alpha_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                dy_desc.as_raw(),
+                dy_ptr,
+                conv_desc.as_raw(),
+                algo.to_sys(),
+                ws_ptr as *mut c_void,
+                ws_bytes,
+                beta_ptr,
+                dw_desc.as_raw(),
+                dw_ptr,
+            )
+        };
+        check("cudnnConvolutionBackwardFilter", status)
+    })
 }
 
 /// Executes backward-filter convolution `dw = alpha * conv_bwd_filter(x, dy) + beta * dw` on `stream`
@@ -1119,20 +1195,32 @@ where
     let scale = ScalePair::new(y_desc.data_type(), alpha, beta);
     let (alpha_ptr, beta_ptr) = scale.ptrs();
 
-    // SAFETY: context is bound, stream is set, and tensor spans were verified.
-    let status = unsafe {
-        sys::cudnnActivationForward(
-            handle.as_raw(),
-            act_desc.as_raw(),
-            alpha_ptr,
-            x_desc.as_raw(),
-            x.cu_deviceptr() as *const c_void,
-            beta_ptr,
-            y_desc.as_raw(),
-            y.cu_deviceptr() as *mut c_void,
-        )
-    };
-    check("cudnnActivationForward", status)
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let y_ptr = y.cu_deviceptr() as *mut c_void;
+    let mut leased = [(y.storage(), Access::Write); 2];
+    let mut n = 1;
+    if let Some(raw) = x.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: context is bound, stream is set, tensor spans were verified, and buffers are
+        // leased until `stream` completes.
+        let status = unsafe {
+            sys::cudnnActivationForward(
+                handle.as_raw(),
+                act_desc.as_raw(),
+                alpha_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                beta_ptr,
+                y_desc.as_raw(),
+                y_ptr,
+            )
+        };
+        check("cudnnActivationForward", status)
+    })
 }
 
 /// Executes spatial pooling `y = alpha * pool(x) + beta * y` on `stream`.
@@ -1174,20 +1262,32 @@ where
     let scale = ScalePair::new(y_desc.data_type(), alpha, beta);
     let (alpha_ptr, beta_ptr) = scale.ptrs();
 
-    // SAFETY: context is bound, stream is set, and tensor spans were verified.
-    let status = unsafe {
-        sys::cudnnPoolingForward(
-            handle.as_raw(),
-            pool_desc.as_raw(),
-            alpha_ptr,
-            x_desc.as_raw(),
-            x.cu_deviceptr() as *const c_void,
-            beta_ptr,
-            y_desc.as_raw(),
-            y.cu_deviceptr() as *mut c_void,
-        )
-    };
-    check("cudnnPoolingForward", status)
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let y_ptr = y.cu_deviceptr() as *mut c_void;
+    let mut leased = [(y.storage(), Access::Write); 2];
+    let mut n = 1;
+    if let Some(raw) = x.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: context is bound, stream is set, tensor spans were verified, and buffers are
+        // leased until `stream` completes.
+        let status = unsafe {
+            sys::cudnnPoolingForward(
+                handle.as_raw(),
+                pool_desc.as_raw(),
+                alpha_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                beta_ptr,
+                y_desc.as_raw(),
+                y_ptr,
+            )
+        };
+        check("cudnnPoolingForward", status)
+    })
 }
 
 /// Executes forward softmax `y = alpha * softmax(x) + beta * y` on `stream`.
@@ -1225,21 +1325,33 @@ where
     let scale = ScalePair::new(y_desc.data_type(), alpha, beta);
     let (alpha_ptr, beta_ptr) = scale.ptrs();
 
-    // SAFETY: context is bound, stream is set, and tensor spans were verified.
-    let status = unsafe {
-        sys::cudnnSoftmaxForward(
-            handle.as_raw(),
-            algo.to_sys(),
-            mode.to_sys(),
-            alpha_ptr,
-            x_desc.as_raw(),
-            x.cu_deviceptr() as *const c_void,
-            beta_ptr,
-            y_desc.as_raw(),
-            y.cu_deviceptr() as *mut c_void,
-        )
-    };
-    check("cudnnSoftmaxForward", status)
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let y_ptr = y.cu_deviceptr() as *mut c_void;
+    let mut leased = [(y.storage(), Access::Write); 2];
+    let mut n = 1;
+    if let Some(raw) = x.raw_storage() {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: context is bound, stream is set, tensor spans were verified, and buffers are
+        // leased until `stream` completes.
+        let status = unsafe {
+            sys::cudnnSoftmaxForward(
+                handle.as_raw(),
+                algo.to_sys(),
+                mode.to_sys(),
+                alpha_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                beta_ptr,
+                y_desc.as_raw(),
+                y_ptr,
+            )
+        };
+        check("cudnnSoftmaxForward", status)
+    })
 }
 
 /// Derives the shared scale/bias/mean/variance tensor descriptor for batch normalization from `x_desc`.
@@ -1337,27 +1449,51 @@ where
     let scale_pair = ScalePair::new(y_desc.data_type(), alpha, beta);
     let (alpha_ptr, beta_ptr) = scale_pair.ptrs();
 
-    // SAFETY: context is bound, stream is set, and all input/output/parameter spans match
-    // their descriptors and `ctx`.
-    let status = unsafe {
-        sys::cudnnBatchNormalizationForwardInference(
-            handle.as_raw(),
-            mode.to_sys(),
-            alpha_ptr,
-            beta_ptr,
-            x_desc.as_raw(),
-            x.cu_deviceptr() as *const c_void,
-            y_desc.as_raw(),
-            y.cu_deviceptr() as *mut c_void,
-            bn_param_desc.as_raw(),
-            scale.cu_deviceptr() as *const c_void,
-            bias.cu_deviceptr() as *const c_void,
-            estimated_mean.cu_deviceptr() as *const c_void,
-            estimated_variance.cu_deviceptr() as *const c_void,
-            epsilon,
-        )
-    };
-    check("cudnnBatchNormalizationForwardInference", status)
+    let x_ptr = x.cu_deviceptr() as *const c_void;
+    let y_ptr = y.cu_deviceptr() as *mut c_void;
+    let scale_ptr = scale.cu_deviceptr() as *const c_void;
+    let bias_ptr = bias.cu_deviceptr() as *const c_void;
+    let mean_ptr = estimated_mean.cu_deviceptr() as *const c_void;
+    let var_ptr = estimated_variance.cu_deviceptr() as *const c_void;
+    let mut leased = [(y.storage(), Access::Write); 6];
+    let mut n = 1;
+    for raw in [
+        x.raw_storage(),
+        scale.raw_storage(),
+        bias.raw_storage(),
+        estimated_mean.raw_storage(),
+        estimated_variance.raw_storage(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        leased[n] = (raw, Access::Read);
+        n += 1;
+    }
+
+    enqueue_leased_slice(stream, &leased[..n], || {
+        // SAFETY: context is bound, stream is set, all input/output/parameter spans match their
+        // descriptors and `ctx`, and buffers are leased until `stream` completes.
+        let status = unsafe {
+            sys::cudnnBatchNormalizationForwardInference(
+                handle.as_raw(),
+                mode.to_sys(),
+                alpha_ptr,
+                beta_ptr,
+                x_desc.as_raw(),
+                x_ptr,
+                y_desc.as_raw(),
+                y_ptr,
+                bn_param_desc.as_raw(),
+                scale_ptr,
+                bias_ptr,
+                mean_ptr,
+                var_ptr,
+                epsilon,
+            )
+        };
+        check("cudnnBatchNormalizationForwardInference", status)
+    })
 }
 
 /// Zero-overhead spatial/per-activation batch normalization training forward on the CUDA stream

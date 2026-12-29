@@ -99,16 +99,114 @@ pub struct GraphConvSpec {
 }
 
 impl GraphConvSpec {
+    /// Computes canonical NCHW strides `[C*H*W, H*W, W, 1]` for `[N, C, H, W]`, returning an error
+    /// if any dimension is non-positive or any stride product overflows `i64`.
+    pub fn checked_nchw_strides(dims: [i64; 4]) -> Result<[i64; 4]> {
+        if dims.iter().any(|&d| d <= 0) {
+            return Err(Error::Invalid("tensor dimensions must be positive"));
+        }
+        let hw = dims[2]
+            .checked_mul(dims[3])
+            .ok_or(Error::Invalid("NCHW stride product overflows i64"))?;
+        let chw = dims[1]
+            .checked_mul(hw)
+            .ok_or(Error::Invalid("NCHW stride product overflows i64"))?;
+        let _ = dims[0]
+            .checked_mul(chw)
+            .ok_or(Error::Invalid("NCHW tensor element count overflows i64"))?;
+        Ok([chw, hw, dims[3], 1])
+    }
+
+    /// Computes canonical NHWC strides `[H*W*C, 1, W*C, C]` for logical `[N, C, H, W]`, returning
+    /// an error if any dimension is non-positive or any stride product overflows `i64`.
+    pub fn checked_nhwc_strides(dims: [i64; 4]) -> Result<[i64; 4]> {
+        if dims.iter().any(|&d| d <= 0) {
+            return Err(Error::Invalid("tensor dimensions must be positive"));
+        }
+        let wc = dims[3]
+            .checked_mul(dims[1])
+            .ok_or(Error::Invalid("NHWC stride product overflows i64"))?;
+        let hwc = dims[2]
+            .checked_mul(wc)
+            .ok_or(Error::Invalid("NHWC stride product overflows i64"))?;
+        let _ = dims[0]
+            .checked_mul(hwc)
+            .ok_or(Error::Invalid("NHWC tensor element count overflows i64"))?;
+        Ok([hwc, 1, wc, dims[1]])
+    }
+
     /// Computes canonical NCHW strides `[C*H*W, H*W, W, 1]` for `[N, C, H, W]`.
+    ///
+    /// # Panics
+    /// Panics if any stride product overflows `i64`. Prefer [`Self::checked_nchw_strides`] for
+    /// untrusted dimensions.
     #[must_use]
     pub const fn nchw_strides(dims: [i64; 4]) -> [i64; 4] {
-        [dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1]
+        let hw = dims[2]
+            .checked_mul(dims[3])
+            .expect("NCHW stride product overflows i64");
+        let chw = dims[1]
+            .checked_mul(hw)
+            .expect("NCHW stride product overflows i64");
+        [chw, hw, dims[3], 1]
     }
 
     /// Computes canonical NHWC strides `[H*W*C, 1, W*C, C]` for logical `[N, C, H, W]`.
+    ///
+    /// # Panics
+    /// Panics if any stride product overflows `i64`. Prefer [`Self::checked_nhwc_strides`] for
+    /// untrusted dimensions.
     #[must_use]
     pub const fn nhwc_strides(dims: [i64; 4]) -> [i64; 4] {
-        [dims[2] * dims[3] * dims[1], 1, dims[3] * dims[1], dims[1]]
+        let wc = dims[3]
+            .checked_mul(dims[1])
+            .expect("NHWC stride product overflows i64");
+        let hwc = dims[2]
+            .checked_mul(wc)
+            .expect("NHWC stride product overflows i64");
+        [hwc, 1, wc, dims[1]]
+    }
+
+    /// Validates tensor dimensions, strides (including `i64` span overflow), alignment, and
+    /// convolution spatial parameters before creating cuDNN backend descriptors.
+    pub fn validate(&self) -> Result<()> {
+        for (dims, strides) in [
+            (&self.x_dims, &self.x_strides),
+            (&self.w_dims, &self.w_strides),
+            (&self.y_dims, &self.y_strides),
+        ] {
+            let mut max_offset: i64 = 0;
+            for (&d, &s) in dims.iter().zip(strides.iter()) {
+                if d <= 0 {
+                    return Err(Error::Invalid("tensor dimensions must be positive"));
+                }
+                if s <= 0 {
+                    return Err(Error::Invalid("tensor strides must be positive"));
+                }
+                let term = (d - 1)
+                    .checked_mul(s)
+                    .ok_or(Error::Invalid("tensor stride span overflows i64"))?;
+                max_offset = max_offset
+                    .checked_add(term)
+                    .ok_or(Error::Invalid("tensor stride span overflows i64"))?;
+            }
+            let _ = max_offset
+                .checked_add(1)
+                .ok_or(Error::Invalid("tensor element span overflows i64"))?;
+        }
+        if self.stride.iter().any(|&s| s <= 0) {
+            return Err(Error::Invalid("convolution stride must be positive"));
+        }
+        if self.dilation.iter().any(|&d| d <= 0) {
+            return Err(Error::Invalid("convolution dilation must be positive"));
+        }
+        if self.pad.iter().any(|&p| p < 0) {
+            return Err(Error::Invalid("convolution padding must be non-negative"));
+        }
+        if self.alignment_bytes <= 0 {
+            return Err(Error::Invalid("tensor byte alignment must be positive"));
+        }
+        Ok(())
     }
 }
 
@@ -676,7 +774,12 @@ fn select_plan(
                     continue;
                 }
             };
-            let ws = ws_i64.max(0) as usize;
+            let Ok(ws) = usize::try_from(ws_i64) else {
+                last_err = Some(Error::Invalid(
+                    "cuDNN returned negative execution plan workspace size",
+                ));
+                continue;
+            };
             if ws <= max_workspace_bytes {
                 return Ok((plan, cfg, ws));
             }
@@ -714,6 +817,7 @@ impl GraphConvPlan {
         spec: &GraphConvSpec,
         max_workspace_bytes: usize,
     ) -> Result<Self> {
+        spec.validate()?;
         let ctx = handle.context();
         // Heuristics and plan finalization run on the context current on this thread.
         ctx.bind_to_thread()?;
@@ -780,6 +884,7 @@ impl GraphConvPlan {
         spec: &GraphConvSpec,
         max_workspace_bytes: usize,
     ) -> Result<Self> {
+        spec.validate()?;
         let ctx = handle.context();
         // Heuristics and plan finalization run on the context current on this thread.
         ctx.bind_to_thread()?;
@@ -1106,5 +1211,44 @@ mod tests {
         let same_ctx_other_arc = Context::new(0).unwrap();
         let other_handle = Handle::new(&same_ctx_other_arc).unwrap();
         plan.bind(&other_handle).unwrap();
+    }
+
+    #[test]
+    fn t0_graph_conv_spec_checked_strides_and_validate() {
+        assert_eq!(
+            GraphConvSpec::checked_nchw_strides([2, 3, 4, 5]).unwrap(),
+            [60, 20, 5, 1]
+        );
+        assert_eq!(
+            GraphConvSpec::checked_nhwc_strides([2, 3, 4, 5]).unwrap(),
+            [60, 1, 15, 3]
+        );
+        assert!(GraphConvSpec::checked_nchw_strides([1, 0, 4, 5]).is_err());
+        assert!(GraphConvSpec::checked_nhwc_strides([1, -1, 4, 5]).is_err());
+        assert!(GraphConvSpec::checked_nchw_strides([1, i64::MAX, 2, 1]).is_err());
+        assert!(GraphConvSpec::checked_nhwc_strides([1, 2, i64::MAX, 1]).is_err());
+
+        let mut spec = GraphConvSpec {
+            direction: GraphConvDirection::Forward,
+            x_dtype: DataType::F32,
+            w_dtype: DataType::F32,
+            y_dtype: DataType::F32,
+            compute_dtype: DataType::F32,
+            x_dims: [1, 1, 3, 3],
+            x_strides: GraphConvSpec::checked_nchw_strides([1, 1, 3, 3]).unwrap(),
+            w_dims: [1, 1, 2, 2],
+            w_strides: GraphConvSpec::checked_nchw_strides([1, 1, 2, 2]).unwrap(),
+            y_dims: [1, 1, 2, 2],
+            y_strides: GraphConvSpec::checked_nchw_strides([1, 1, 2, 2]).unwrap(),
+            stride: [1, 1],
+            pad: [0, 0],
+            dilation: [1, 1],
+            alignment_bytes: 16,
+        };
+        assert!(spec.validate().is_ok());
+
+        spec.x_strides = [i64::MAX, 1, 1, 1];
+        spec.x_dims = [2, 1, 3, 3];
+        assert!(matches!(spec.validate(), Err(Error::Invalid(_))));
     }
 }

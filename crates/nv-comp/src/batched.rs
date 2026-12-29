@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use cuda_core::{DeviceBuffer, Stream};
 use nv_comp_sys as sys;
-use nv_cuda_ext::same_context;
+use nv_cuda_ext::{Access, enqueue_leased, same_context};
 
 use crate::format::{DecompressBackend, Format};
 use crate::scratch::{BatchStaging, StagingTables};
@@ -55,6 +55,7 @@ impl BatchedCompressReceipt {
             out_sizes.clear();
             return Ok(());
         }
+        stream.context().bind_to_thread()?;
         let (tables, _) = staging.tables_mut()?;
         BatchStaging::download_prefix(
             &mut tables.host_out_bytes,
@@ -109,6 +110,7 @@ impl BatchedDecompressReceipt {
             out_sizes.clear();
             return Ok(());
         }
+        stream.context().bind_to_thread()?;
         let (tables, _) = staging.tables_mut()?;
         BatchStaging::download_prefix(
             &mut tables.host_out_bytes,
@@ -276,7 +278,14 @@ pub fn compress_batched_async(
         }
     }
 
-    upload_compress_tables_and_launch(stream, staging, format, num_chunks, max_chunk)?;
+    enqueue_leased(
+        stream,
+        [
+            (input.storage(), Access::Read),
+            (output.storage(), Access::Write),
+        ],
+        || upload_compress_tables_and_launch(stream, staging, format, num_chunks, max_chunk),
+    )?;
 
     Ok(BatchedCompressReceipt {
         format,
@@ -375,20 +384,24 @@ pub fn query_decompress_sizes_async(
             host_in_ptrs[i] = base + r.start as u64;
             host_in_bytes[i] = r.end - r.start;
         }
-        let StagingTables {
-            host_in_ptrs,
-            host_in_bytes,
-            dev_in_ptrs,
-            dev_in_bytes,
-            ..
-        } = tables;
-        BatchStaging::upload_prefix(host_in_ptrs, dev_in_ptrs, num_chunks, stream)?;
-        BatchStaging::upload_prefix(host_in_bytes, dev_in_bytes, num_chunks, stream)?;
     }
-    staging.arm_dma_fence(stream)?;
-    {
+    enqueue_leased(stream, [(compressed.storage(), Access::Read)], || {
+        {
+            let (tables, _) = staging.tables_mut()?;
+            let StagingTables {
+                host_in_ptrs,
+                host_in_bytes,
+                dev_in_ptrs,
+                dev_in_bytes,
+                ..
+            } = tables;
+            BatchStaging::upload_prefix(host_in_ptrs, dev_in_ptrs, num_chunks, stream)?;
+            BatchStaging::upload_prefix(host_in_bytes, dev_in_bytes, num_chunks, stream)?;
+        }
+        staging.arm_dma_fence(stream)?;
         let (tables, _) = staging.tables_mut()?;
-        // SAFETY: `dev_in_ptrs`, `dev_in_bytes`, and `dev_out_bytes` hold `>= num_chunks` slots.
+        // SAFETY: `dev_in_ptrs`, `dev_in_bytes`, and `dev_out_bytes` hold `>= num_chunks` slots,
+        // the context is bound, and `compressed` is leased on `stream` until completion.
         unsafe {
             format.launch_get_decompress_size_async(
                 tables.dev_in_ptrs.cu_deviceptr() as *const *const c_void,
@@ -403,8 +416,8 @@ pub fn query_decompress_sizes_async(
             &tables.dev_out_bytes,
             num_chunks,
             stream,
-        )?;
-    }
+        )
+    })?;
     stream.synchronize()?;
     let (tables, _) = staging.tables_mut()?;
     Ok(tables.host_out_bytes.as_slice()[..num_chunks].to_vec())
@@ -503,47 +516,59 @@ pub fn decompress_batched_async(
             host_out_ptrs[i] = out_base + or.start as u64;
             host_buf_bytes[i] = or.end - or.start;
         }
-        let StagingTables {
-            host_in_ptrs,
-            host_in_bytes,
-            host_out_ptrs,
-            host_buf_bytes,
-            dev_in_ptrs,
-            dev_in_bytes,
-            dev_out_ptrs,
-            dev_buf_bytes,
-            ..
-        } = tables;
-        BatchStaging::upload_prefix(host_in_ptrs, dev_in_ptrs, num_chunks, stream)?;
-        BatchStaging::upload_prefix(host_in_bytes, dev_in_bytes, num_chunks, stream)?;
-        BatchStaging::upload_prefix(host_out_ptrs, dev_out_ptrs, num_chunks, stream)?;
-        BatchStaging::upload_prefix(host_buf_bytes, dev_buf_bytes, num_chunks, stream)?;
     }
-    // Only the uploads read the pinned host tables. Device tables and scratch are reused and
-    // freed in stream order on `stream` (the staging's own stream), so the kernel needs no fence.
-    staging.arm_dma_fence(stream)?;
+    enqueue_leased(
+        stream,
+        [
+            (compressed.storage(), Access::Read),
+            (output.storage(), Access::Write),
+        ],
+        || {
+            {
+                let (tables, _) = staging.tables_mut()?;
+                let StagingTables {
+                    host_in_ptrs,
+                    host_in_bytes,
+                    host_out_ptrs,
+                    host_buf_bytes,
+                    dev_in_ptrs,
+                    dev_in_bytes,
+                    dev_out_ptrs,
+                    dev_buf_bytes,
+                    ..
+                } = tables;
+                BatchStaging::upload_prefix(host_in_ptrs, dev_in_ptrs, num_chunks, stream)?;
+                BatchStaging::upload_prefix(host_in_bytes, dev_in_bytes, num_chunks, stream)?;
+                BatchStaging::upload_prefix(host_out_ptrs, dev_out_ptrs, num_chunks, stream)?;
+                BatchStaging::upload_prefix(host_buf_bytes, dev_buf_bytes, num_chunks, stream)?;
+            }
+            // Only the uploads read the pinned host tables. Device tables and scratch are reused
+            // and freed in stream order on `stream` (the staging's own stream), so the kernel
+            // needs no fence.
+            staging.arm_dma_fence(stream)?;
 
-    {
-        let (tables, scratch) = staging.tables_mut()?;
-        let (temp_ptr, cap_bytes) = scratch.as_raw_parts();
-        // SAFETY: all tables hold `>= num_chunks` items, output chunks satisfy alignment and
-        // capacity bounds, and scratch satisfies temp bytes + alignment.
-        unsafe {
-            format.launch_decompress_async(
-                tables.dev_in_ptrs.cu_deviceptr() as *const *const c_void,
-                tables.dev_in_bytes.cu_deviceptr() as *const usize,
-                tables.dev_buf_bytes.cu_deviceptr() as *const usize,
-                tables.dev_out_bytes.cu_deviceptr() as *mut usize,
-                num_chunks,
-                temp_ptr as *mut c_void,
-                cap_bytes,
-                tables.dev_out_ptrs.cu_deviceptr() as *const *mut c_void,
-                backend,
-                tables.dev_statuses.cu_deviceptr() as *mut sys::nvcompStatus_t,
-                stream.cu_stream(),
-            )
-        }?;
-    }
+            let (tables, scratch) = staging.tables_mut()?;
+            let (temp_ptr, cap_bytes) = scratch.as_raw_parts();
+            // SAFETY: all tables hold `>= num_chunks` items, output chunks satisfy alignment and
+            // capacity bounds, scratch satisfies temp bytes + alignment, and `compressed`/`output`
+            // are leased on `stream` until completion.
+            unsafe {
+                format.launch_decompress_async(
+                    tables.dev_in_ptrs.cu_deviceptr() as *const *const c_void,
+                    tables.dev_in_bytes.cu_deviceptr() as *const usize,
+                    tables.dev_buf_bytes.cu_deviceptr() as *const usize,
+                    tables.dev_out_bytes.cu_deviceptr() as *mut usize,
+                    num_chunks,
+                    temp_ptr as *mut c_void,
+                    cap_bytes,
+                    tables.dev_out_ptrs.cu_deviceptr() as *const *mut c_void,
+                    backend,
+                    tables.dev_statuses.cu_deviceptr() as *mut sys::nvcompStatus_t,
+                    stream.cu_stream(),
+                )
+            }
+        },
+    )?;
 
     Ok(BatchedDecompressReceipt {
         format,

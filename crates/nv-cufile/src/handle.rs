@@ -20,7 +20,7 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use cuda_core::{Context, Event, PinnedHostBuffer, Stream};
+use cuda_core::{AllocationLease, Context, Event, PinnedHostBuffer, Stream};
 use nv_cuda_ext::same_context;
 use nv_cuda_ext::teardown::{self, Library};
 
@@ -344,6 +344,10 @@ unsafe impl<B: DeviceSpan> DeviceSpan for RegisteredBuffer<B> {
     fn num_bytes(&self) -> usize {
         self.len
     }
+
+    fn raw_storage(&self) -> Option<&cuda_core::RawDeviceBuffer> {
+        self.inner.as_ref().and_then(|b| b.raw_storage())
+    }
 }
 
 // SAFETY: `RegisteredBuffer<B>` owns `B` exclusively, preserving [`DeviceSpanMut`] exclusivity.
@@ -456,8 +460,17 @@ impl AsyncParams {
 
 struct InFlightPins {
     fh: Arc<FileHandle>,
+    _lease: Option<AllocationLease>,
     _buf: Arc<dyn DeviceSpan + Send + Sync>,
     _stream: Arc<Stream>,
+}
+
+fn retain_lease_on_error(ctx: &Context, stream: &Stream, lease: Option<AllocationLease>) {
+    if let Some(lease) = lease
+        && let Err(ret_err) = lease.retain_until_complete(stream)
+    {
+        ctx.record_err::<()>(Err(ret_err));
+    }
 }
 
 struct PendingPosixWrite {
@@ -961,9 +974,10 @@ impl FileHandle {
     /// `Arc` pins on `self`, `dst`, and `stream` inside `slot` until [`AsyncIoSlot::wait`] or
     /// [`AsyncIoSlot::try_complete`] finishes.
     ///
-    /// The pin keeps `dst` alive but does not make it exclusive: the DMA write is not registered
-    /// with cuda-core's access tracker, so the caller must not read or write `dst` through other
-    /// clones of the `Arc` until the slot has been harvested.
+    /// When `dst` exposes `cuda-core` storage ([`DeviceSpan::raw_storage`]), this acquires a CUDA
+    /// write lease on `stream` and holds it inside `slot` until the completion fence finishes,
+    /// rejecting concurrent cross-stream accesses (`CUDA_ERROR_NOT_READY`) through other clones of
+    /// the `Arc`.
     pub fn read_async<D: DeviceSpanMut + Send + Sync + 'static>(
         self: &Arc<Self>,
         stream: &Arc<Stream>,
@@ -998,13 +1012,17 @@ impl FileHandle {
                     let raw = self
                         .raw
                         .ok_or(Error::Invalid("cuFile handle already deregistered"))?;
+                    let lease = dst
+                        .raw_storage()
+                        .map(|buf| buf.acquire(stream, true, false))
+                        .transpose()?;
                     slot.params.size = len;
                     slot.params.file_offset = file_off;
                     slot.params.buf_offset = buf_off;
                     slot.params.bytes_transferred = 0;
                     let p = &mut *slot.params;
                     // SAFETY: `p` lives inside `slot.params` (`Box<AsyncParams>`), and `slot.in_flight`
-                    // + `slot.fence` keep `self`, `dst`, `stream`, and `p` valid until completion.
+                    // + `slot.fence` keep `self`, `dst`, `lease`, `stream`, and `p` valid until completion.
                     let status = unsafe {
                         nv_cufile_sys::cuFileReadAsync(
                             raw,
@@ -1016,10 +1034,14 @@ impl FileHandle {
                             stream.cu_stream(),
                         )
                     };
-                    check_status("cuFileReadAsync", status)?;
+                    if let Err(err) = check_status("cuFileReadAsync", status) {
+                        retain_lease_on_error(&self.ctx, stream, lease);
+                        return Err(err);
+                    }
                     slot.pending_call = Some("cuFileReadAsync");
                     slot.in_flight = Some(InFlightPins {
                         fh: self.clone(),
+                        _lease: lease,
                         _buf: dst.clone(),
                         _stream: stream.clone(),
                     });
@@ -1036,6 +1058,10 @@ impl FileHandle {
                     .cu_deviceptr()
                     .checked_add(buf_offset as u64)
                     .ok_or(Error::Invalid("device pointer offset overflow"))?;
+                let lease = dst
+                    .raw_storage()
+                    .map(|buf| buf.acquire(stream, true, false))
+                    .transpose()?;
                 let staging = slot.ensure_staging(len)?;
                 let n = posix_read_at(&self.file, file_offset, &mut staging.as_mut_slice()[..len])?;
                 if n == 0 {
@@ -1043,18 +1069,22 @@ impl FileHandle {
                     return Ok(());
                 }
                 // SAFETY: `dst_ptr..dst_ptr+n` is valid and `slot.fence` + `slot.in_flight`
-                // keep `dst`, `stream`, and `staging` alive until async HtoD DMA completes.
-                unsafe {
+                // keep `dst`, `lease`, `stream`, and `staging` alive until async HtoD DMA completes.
+                if let Err(err) = unsafe {
                     cuda_core::memory::memcpy_htod_async(
                         dst_ptr,
                         staging.as_ptr(),
                         n,
                         stream.cu_stream(),
-                    )?;
+                    )
+                } {
+                    retain_lease_on_error(&self.ctx, stream, lease);
+                    return Err(Error::Driver(err));
                 }
                 slot.posix_bytes = Some(n);
                 slot.in_flight = Some(InFlightPins {
                     fh: self.clone(),
+                    _lease: lease,
                     _buf: dst.clone(),
                     _stream: stream.clone(),
                 });
@@ -1066,6 +1096,10 @@ impl FileHandle {
     /// Enqueues a non-blocking, stream-ordered asynchronous write from `src`, retaining strong
     /// `Arc` pins on `self`, `src`, and `stream` inside `slot` until [`AsyncIoSlot::wait`] or
     /// [`AsyncIoSlot::try_complete`] finishes.
+    ///
+    /// When `src` exposes `cuda-core` storage ([`DeviceSpan::raw_storage`]), this acquires a CUDA
+    /// read lease on `stream` and holds it inside `slot` until the completion fence finishes,
+    /// preventing concurrent cross-stream writes (`CUDA_ERROR_NOT_READY`) while DMA reads `src`.
     ///
     /// Under explicit [`IoMode::PosixFallback`], GPU-to-pinned DtoH DMA runs asynchronously on
     /// `stream`, and the final `posix_write_at` executes non-blockingly when [`AsyncIoSlot::wait`]
@@ -1104,13 +1138,17 @@ impl FileHandle {
                     let raw = self
                         .raw
                         .ok_or(Error::Invalid("cuFile handle already deregistered"))?;
+                    let lease = src
+                        .raw_storage()
+                        .map(|buf| buf.acquire(stream, false, false))
+                        .transpose()?;
                     slot.params.size = len;
                     slot.params.file_offset = file_off;
                     slot.params.buf_offset = buf_off;
                     slot.params.bytes_transferred = 0;
                     let p = &mut *slot.params;
                     // SAFETY: `p` lives inside `slot.params` (`Box<AsyncParams>`), and `slot.in_flight`
-                    // + `slot.fence` keep `self`, `src`, `stream`, and `p` valid until completion.
+                    // + `slot.fence` keep `self`, `src`, `lease`, `stream`, and `p` valid until completion.
                     let status = unsafe {
                         nv_cufile_sys::cuFileWriteAsync(
                             raw,
@@ -1122,10 +1160,14 @@ impl FileHandle {
                             stream.cu_stream(),
                         )
                     };
-                    check_status("cuFileWriteAsync", status)?;
+                    if let Err(err) = check_status("cuFileWriteAsync", status) {
+                        retain_lease_on_error(&self.ctx, stream, lease);
+                        return Err(err);
+                    }
                     slot.pending_call = Some("cuFileWriteAsync");
                     slot.in_flight = Some(InFlightPins {
                         fh: self.clone(),
+                        _lease: lease,
                         _buf: src.clone(),
                         _stream: stream.clone(),
                     });
@@ -1142,20 +1184,28 @@ impl FileHandle {
                     .cu_deviceptr()
                     .checked_add(buf_offset as u64)
                     .ok_or(Error::Invalid("device pointer offset overflow"))?;
+                let lease = src
+                    .raw_storage()
+                    .map(|buf| buf.acquire(stream, false, false))
+                    .transpose()?;
                 let staging = slot.ensure_staging(len)?;
                 // SAFETY: `src_ptr..src_ptr+len` is valid device memory; `slot.fence` and
-                // `slot.in_flight` keep `src`, `stream`, and `staging` live until DtoH DMA finishes.
-                unsafe {
+                // `slot.in_flight` keep `src`, `lease`, `stream`, and `staging` live until DtoH DMA finishes.
+                if let Err(err) = unsafe {
                     cuda_core::memory::memcpy_dtoh_async(
                         staging.as_mut_ptr(),
                         src_ptr,
                         len,
                         stream.cu_stream(),
-                    )?;
+                    )
+                } {
+                    retain_lease_on_error(&self.ctx, stream, lease);
+                    return Err(Error::Driver(err));
                 }
                 slot.pending_posix_write = Some(PendingPosixWrite { file_offset, len });
                 slot.in_flight = Some(InFlightPins {
                     fh: self.clone(),
+                    _lease: lease,
                     _buf: src.clone(),
                     _stream: stream.clone(),
                 });
@@ -1368,6 +1418,7 @@ mod tests {
         });
         slot.in_flight = Some(InFlightPins {
             fh: fx.fh.clone(),
+            _lease: None,
             _buf: fx.src.clone(),
             _stream: fx.stream.clone(),
         });
@@ -1399,6 +1450,7 @@ mod tests {
         });
         slot.in_flight = Some(InFlightPins {
             fh: fx.fh.clone(),
+            _lease: None,
             _buf: fx.src.clone(),
             _stream: fx.stream.clone(),
         });

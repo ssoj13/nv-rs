@@ -17,7 +17,8 @@ use crate::{
     EigMode, Error, FillMode, Op, Result, Scratch, check, ensure_loaded, reserve_elements, sys,
     teardown_cusolver,
 };
-use cuda_core::{Context, DeviceBuffer, Stream};
+use cuda_core::{Context, DeviceBuffer, RawDeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
 use nv_cuda_ext::same_context;
 use std::sync::Arc;
 
@@ -804,6 +805,18 @@ impl DnHandle {
         })
     }
 
+    fn check_buffers(&self, buffers: &[&RawDeviceBuffer]) -> Result<()> {
+        if buffers
+            .iter()
+            .any(|b| !same_context(b.context(), &self.cuda))
+        {
+            return Err(Error::InvalidInput(
+                "device buffer belongs to a different CUDA context than DnHandle",
+            ));
+        }
+        Ok(())
+    }
+
     /// Computes LU factorization `P * A = L * U` in-place on `stream`.
     #[expect(clippy::too_many_arguments, reason = "matches NVIDIA C API signature")]
     pub fn getrf<T: DnFloat>(
@@ -819,24 +832,36 @@ impl DnHandle {
         budget: usize,
     ) -> Result<()> {
         validate_getrf(m, n, lda, a.len(), ipiv.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), ipiv.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
         let a_ptr = a.cu_deviceptr() as *mut T;
         // SAFETY: dimensions and buffers were validated above.
         let lwork = unsafe { T::getrf_buffer_size(self.raw, m, n, a_ptr, lda) }?;
         let (ws, _) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`.
-        unsafe {
-            T::getrf(
-                self.raw,
-                m,
-                n,
-                a_ptr,
-                lda,
-                ws,
-                ipiv.cu_deviceptr() as *mut i32,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Write),
+                (ipiv.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`; operands are
+                // validated and leased on `stream`.
+                unsafe {
+                    T::getrf(
+                        self.raw,
+                        m,
+                        n,
+                        a_ptr,
+                        lda,
+                        ws,
+                        ipiv.cu_deviceptr() as *mut i32,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Solves `op(A) * X = B` using the LU factors from [`DnHandle::getrf`].
@@ -864,22 +889,35 @@ impl DnHandle {
             b.len(),
             dev_info.len(),
         )?;
+        self.check_buffers(&[a.storage(), ipiv.storage(), b.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
-        // SAFETY: dimensions and buffers were validated above.
-        unsafe {
-            T::getrs(
-                self.raw,
-                trans.to_sys(),
-                n,
-                nrhs,
-                a.cu_deviceptr() as *const T,
-                lda,
-                ipiv.cu_deviceptr() as *const i32,
-                b.cu_deviceptr() as *mut T,
-                ldb,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (ipiv.storage(), Access::Read),
+                (b.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: dimensions, contexts, and buffers were validated above; operands are
+                // leased on `stream`.
+                unsafe {
+                    T::getrs(
+                        self.raw,
+                        trans.to_sys(),
+                        n,
+                        nrhs,
+                        a.cu_deviceptr() as *const T,
+                        lda,
+                        ipiv.cu_deviceptr() as *const i32,
+                        b.cu_deviceptr() as *mut T,
+                        ldb,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Computes Cholesky factorization `A = L * L^T` or `U^T * U` in-place on `stream`.
@@ -896,24 +934,35 @@ impl DnHandle {
         budget: usize,
     ) -> Result<()> {
         validate_potrf(n, lda, a.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
         let a_ptr = a.cu_deviceptr() as *mut T;
         // SAFETY: dimensions and buffers were validated above.
         let lwork = unsafe { T::potrf_buffer_size(self.raw, uplo.to_sys(), n, a_ptr, lda) }?;
         let (ws, lwork) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`.
-        unsafe {
-            T::potrf(
-                self.raw,
-                uplo.to_sys(),
-                n,
-                a_ptr,
-                lda,
-                ws,
-                lwork,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`; operands are
+                // validated and leased on `stream`.
+                unsafe {
+                    T::potrf(
+                        self.raw,
+                        uplo.to_sys(),
+                        n,
+                        a_ptr,
+                        lda,
+                        ws,
+                        lwork,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Solves `A * X = B` using the Cholesky factor from [`DnHandle::potrf`].
@@ -931,21 +980,33 @@ impl DnHandle {
         dev_info: &mut DeviceBuffer<i32>,
     ) -> Result<()> {
         validate_potrs(n, nrhs, lda, ldb, a.len(), b.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), b.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
-        // SAFETY: dimensions and buffers were validated above.
-        unsafe {
-            T::potrs(
-                self.raw,
-                uplo.to_sys(),
-                n,
-                nrhs,
-                a.cu_deviceptr() as *const T,
-                lda,
-                b.cu_deviceptr() as *mut T,
-                ldb,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Read),
+                (b.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: dimensions, contexts, and buffers were validated above; operands are
+                // leased on `stream`.
+                unsafe {
+                    T::potrs(
+                        self.raw,
+                        uplo.to_sys(),
+                        n,
+                        nrhs,
+                        a.cu_deviceptr() as *const T,
+                        lda,
+                        b.cu_deviceptr() as *mut T,
+                        ldb,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Computes QR factorization `A = Q * R` in-place on `stream`.
@@ -963,25 +1024,37 @@ impl DnHandle {
         budget: usize,
     ) -> Result<()> {
         validate_geqrf(m, n, lda, a.len(), tau.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), tau.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
         let a_ptr = a.cu_deviceptr() as *mut T;
         // SAFETY: dimensions and buffers were validated above.
         let lwork = unsafe { T::geqrf_buffer_size(self.raw, m, n, a_ptr, lda) }?;
         let (ws, lwork) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`.
-        unsafe {
-            T::geqrf(
-                self.raw,
-                m,
-                n,
-                a_ptr,
-                lda,
-                tau.cu_deviceptr() as *mut T,
-                ws,
-                lwork,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Write),
+                (tau.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`; operands are
+                // validated and leased on `stream`.
+                unsafe {
+                    T::geqrf(
+                        self.raw,
+                        m,
+                        n,
+                        a_ptr,
+                        lda,
+                        tau.cu_deviceptr() as *mut T,
+                        ws,
+                        lwork,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Generates the orthogonal matrix `Q` from Householder reflectors produced by [`DnHandle::geqrf`].
@@ -1000,27 +1073,39 @@ impl DnHandle {
         budget: usize,
     ) -> Result<()> {
         validate_orgqr(m, n, k, lda, a.len(), tau.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), tau.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
         let a_ptr = a.cu_deviceptr() as *mut T;
         let tau_ptr = tau.cu_deviceptr() as *const T;
         // SAFETY: dimensions and buffers were validated above.
         let lwork = unsafe { T::orgqr_buffer_size(self.raw, m, n, k, a_ptr, lda, tau_ptr) }?;
         let (ws, lwork) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`.
-        unsafe {
-            T::orgqr(
-                self.raw,
-                m,
-                n,
-                k,
-                a_ptr,
-                lda,
-                tau_ptr,
-                ws,
-                lwork,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Write),
+                (tau.storage(), Access::Read),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`; operands are
+                // validated and leased on `stream`.
+                unsafe {
+                    T::orgqr(
+                        self.raw,
+                        m,
+                        n,
+                        k,
+                        a_ptr,
+                        lda,
+                        tau_ptr,
+                        ws,
+                        lwork,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 
     /// Computes singular value decomposition `A = U * diag(S) * V^T` on `stream` (`m >= n`).
@@ -1041,13 +1126,23 @@ impl DnHandle {
         scratch: &mut Scratch,
         budget: usize,
     ) -> Result<()> {
-        let (u_ptr, ldu, u_len) = match u {
-            Some((buf, ld)) => (buf.cu_deviceptr() as *mut T, ld, buf.len()),
-            None => (std::ptr::null_mut(), 1, 0),
+        let (u_ptr, ldu, u_len, u_storage) = match &u {
+            Some((buf, ld)) => (
+                buf.cu_deviceptr() as *mut T,
+                *ld,
+                buf.len(),
+                Some(buf.storage()),
+            ),
+            None => (std::ptr::null_mut(), 1, 0, None),
         };
-        let (vt_ptr, ldvt, vt_len) = match vt {
-            Some((buf, ld)) => (buf.cu_deviceptr() as *mut T, ld, buf.len()),
-            None => (std::ptr::null_mut(), 1, 0),
+        let (vt_ptr, ldvt, vt_len, vt_storage) = match &vt {
+            Some((buf, ld)) => (
+                buf.cu_deviceptr() as *mut T,
+                *ld,
+                buf.len(),
+                Some(buf.storage()),
+            ),
+            None => (std::ptr::null_mut(), 1, 0, None),
         };
         validate_gesvd(
             jobu,
@@ -1063,30 +1158,82 @@ impl DnHandle {
             vt_len,
             dev_info.len(),
         )?;
+        self.check_buffers(&[a.storage(), s.storage(), dev_info.storage()])?;
+        if let Some(u_buf) = u_storage {
+            self.check_buffers(&[u_buf])?;
+        }
+        if let Some(vt_buf) = vt_storage {
+            self.check_buffers(&[vt_buf])?;
+        }
         self.set_stream(stream)?;
         // SAFETY: `self.raw` is valid.
         let lwork = unsafe { T::gesvd_buffer_size(self.raw, m, n) }?;
         let (ws, lwork) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: all pointers and workspace were validated above.
-        unsafe {
-            T::gesvd(
-                self.raw,
-                jobu.to_schar(),
-                jobvt.to_schar(),
-                m,
-                n,
-                a.cu_deviceptr() as *mut T,
-                lda,
-                s.cu_deviceptr() as *mut T,
-                u_ptr,
-                ldu,
-                vt_ptr,
-                ldvt,
-                ws,
-                lwork,
-                std::ptr::null_mut(),
-                dev_info.cu_deviceptr() as *mut i32,
-            )
+        let enqueue = || {
+            // SAFETY: all pointers, contexts, and workspace were validated above; operands are
+            // leased on `stream`.
+            unsafe {
+                T::gesvd(
+                    self.raw,
+                    jobu.to_schar(),
+                    jobvt.to_schar(),
+                    m,
+                    n,
+                    a.cu_deviceptr() as *mut T,
+                    lda,
+                    s.cu_deviceptr() as *mut T,
+                    u_ptr,
+                    ldu,
+                    vt_ptr,
+                    ldvt,
+                    ws,
+                    lwork,
+                    std::ptr::null_mut(),
+                    dev_info.cu_deviceptr() as *mut i32,
+                )
+            }
+        };
+        match (u_storage, vt_storage) {
+            (Some(u_buf), Some(vt_buf)) => enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Write),
+                    (s.storage(), Access::Write),
+                    (u_buf, Access::Write),
+                    (vt_buf, Access::Write),
+                    (dev_info.storage(), Access::Write),
+                ],
+                enqueue,
+            ),
+            (Some(u_buf), None) => enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Write),
+                    (s.storage(), Access::Write),
+                    (u_buf, Access::Write),
+                    (dev_info.storage(), Access::Write),
+                ],
+                enqueue,
+            ),
+            (None, Some(vt_buf)) => enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Write),
+                    (s.storage(), Access::Write),
+                    (vt_buf, Access::Write),
+                    (dev_info.storage(), Access::Write),
+                ],
+                enqueue,
+            ),
+            (None, None) => enqueue_leased(
+                stream,
+                [
+                    (a.storage(), Access::Write),
+                    (s.storage(), Access::Write),
+                    (dev_info.storage(), Access::Write),
+                ],
+                enqueue,
+            ),
         }
     }
 
@@ -1106,6 +1253,7 @@ impl DnHandle {
         budget: usize,
     ) -> Result<()> {
         validate_syevd(n, lda, a.len(), w.len(), dev_info.len())?;
+        self.check_buffers(&[a.storage(), w.storage(), dev_info.storage()])?;
         self.set_stream(stream)?;
         let a_ptr = a.cu_deviceptr() as *mut T;
         let w_ptr = w.cu_deviceptr() as *mut T;
@@ -1114,21 +1262,32 @@ impl DnHandle {
             T::syevd_buffer_size(self.raw, jobz.to_sys(), uplo.to_sys(), n, a_ptr, lda, w_ptr)
         }?;
         let (ws, lwork) = reserve_elements::<T>(scratch, stream, lwork, budget)?;
-        // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`.
-        unsafe {
-            T::syevd(
-                self.raw,
-                jobz.to_sys(),
-                uplo.to_sys(),
-                n,
-                a_ptr,
-                lda,
-                w_ptr,
-                ws,
-                lwork,
-                dev_info.cu_deviceptr() as *mut i32,
-            )
-        }
+        enqueue_leased(
+            stream,
+            [
+                (a.storage(), Access::Write),
+                (w.storage(), Access::Write),
+                (dev_info.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: workspace `ws` has `lwork` elements of `T` on `stream`; operands are
+                // validated and leased on `stream`.
+                unsafe {
+                    T::syevd(
+                        self.raw,
+                        jobz.to_sys(),
+                        uplo.to_sys(),
+                        n,
+                        a_ptr,
+                        lda,
+                        w_ptr,
+                        ws,
+                        lwork,
+                        dev_info.cu_deviceptr() as *mut i32,
+                    )
+                }
+            },
+        )
     }
 }
 

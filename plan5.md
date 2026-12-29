@@ -94,7 +94,7 @@
   - Add `DeviceSpan::raw_storage(&self) -> Option<&RawDeviceBuffer>`, unwind-safe `enqueue_leased`, `GraphOwner` capture guard, checked `ArrayDesc`/`TilePool` math, `Scratch::reserve` generation bump, and `TransferPool`/`Batch`/`UploadSlot` `record_err`.
   - **Verify:** `cargo clippy -p nv-cuda-ext -p nv-wgpu --all-targets -- -D warnings && cargo test -p nv-cuda-ext -p nv-wgpu --lib && cargo test -p nv-wgpu gpu_frame_ring_roundtrip_and_resize -- --ignored --test-threads=1`
 
-- [ ] **Wave 2 — Math / ML / Storage Soundness & Leases (`BH5-02`, `BH5-03`, `BH5-04`, `BH5-05`, `BH5-06`, `BH5-12`, `BH5-13`, `BH5-32`, `BH5-36`)**
+- [x] **Wave 2 — Math / ML / Storage Soundness & Leases (`BH5-02`, `BH5-03`, `BH5-04`, `BH5-05`, `BH5-06`, `BH5-12`, `BH5-13`, `BH5-32`, `BH5-36`)**
   - Wire `enqueue_leased` + `same_context` into `nv-cufft`, `nv-cusolver`, `nv-cudnn`, `nv-npp` (with `&RawDeviceBuffer` in `ImageView`/`ImageViewMut`), `nv-comp`, `nv-nccl`.
   - Make `nv_cublas::lt::logger_set_callback` `unsafe fn`; fix `MatrixLayout::set_batch` partial-failure drift; fix `nv-cufft` destructive `C2R`/`Z2D` input overlap check; add exclusive write lease to `nv-cufile::FileHandle::read_async`.
   - Fix `nv-cusparse` `SpGemm`/`SpSv`/`SpSm` phase readiness, solve dimension checks, `SpMatDescr` context binds & `same_context`; fix `nv-comp`/`nv-nccl` context binds, `nv-nccl`/`nv-rtc` `Drop` teardown recording, and `nv-cudnn` negative workspace & stride checks; deduplicate `From<ScratchError>` macro and `nv-npp::signal::sum_32f` `Scratch`.

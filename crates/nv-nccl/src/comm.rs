@@ -10,6 +10,9 @@ use nv_cuda_ext::same_context;
 #[cfg(target_os = "linux")]
 use std::ffi::c_void;
 
+#[cfg(target_os = "linux")]
+use nv_cuda_ext::lease::{Access, enqueue_leased_slice};
+
 use crate::{DataType, DeviceSpan, Error, NcclStatus, RedOp, Result, same_ctx};
 #[cfg(target_os = "linux")]
 use crate::{check, record_teardown};
@@ -86,11 +89,11 @@ pub enum AsyncState {
 
 /// RAII guard for a fused NCCL group (`ncclGroupStart` / `ncclGroupEnd`).
 ///
-/// Dropping an unclosed guard automatically invokes `ncclGroupEnd` without panicking; its status
-/// cannot be returned from `Drop` and is discarded. Call [`GroupGuard::finish`] to observe any
-/// group-end error explicitly. Ending the group launches every operation enqueued in it so far,
-/// so on an error path the peers must still post matching operations, or the communicators must
-/// be aborted.
+/// Dropping an unclosed guard automatically invokes `ncclGroupEnd` without panicking; any
+/// non-success status during `Drop` is recorded in `nv_cuda_ext::teardown` under `Library::Nccl`.
+/// Call [`GroupGuard::finish`] to observe any group-end error directly. Ending the group launches
+/// every operation enqueued in it so far, so on an error path the peers must still post matching
+/// operations, or the communicators must be aborted.
 ///
 /// NCCL group nesting is per thread, so the guard is `!Send` and `!Sync`: it must end the group
 /// on the thread that started it.
@@ -122,8 +125,13 @@ impl Drop for GroupGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            // `Drop` cannot report the status; `finish` is the observable path (documented above).
-            let _ = group_end();
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: `GroupGuard::start` succeeded, so `libnccl` is loaded and an open
+                // thread-local NCCL group is active on this thread.
+                let status = unsafe { nv_nccl_sys::ncclGroupEnd() };
+                record_teardown("ncclGroupEnd", status);
+            }
         }
     }
 }
@@ -215,6 +223,23 @@ fn check_elem_span(count: usize, dtype: DataType, bytes: usize, label: &'static 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn enqueue_nccl(
+    stream: &Stream,
+    send: Option<&cuda_core::RawDeviceBuffer>,
+    recv: Option<&cuda_core::RawDeviceBuffer>,
+    enqueue: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match (send, recv) {
+        (Some(s), Some(r)) => {
+            enqueue_leased_slice(stream, &[(s, Access::Read), (r, Access::Write)], enqueue)
+        }
+        (Some(s), None) => enqueue_leased_slice(stream, &[(s, Access::Read)], enqueue),
+        (None, Some(r)) => enqueue_leased_slice(stream, &[(r, Access::Write)], enqueue),
+        (None, None) => enqueue_leased_slice(stream, &[], enqueue),
+    }
+}
+
 impl Comm {
     /// Initializes a single-process clique of communicators across `contexts` (`ncclCommInitAll`).
     ///
@@ -246,9 +271,10 @@ impl Comm {
                 nv_nccl_sys::ncclCommInitAll(raw_comms.as_mut_ptr(), ndev as i32, devs.as_ptr())
             };
             if let Err(err) = check("ncclCommInitAll", status) {
-                for raw in raw_comms {
-                    if !raw.is_null() {
-                        // SAFETY: abort any partially initialized communicator on failure.
+                for (raw, ctx) in raw_comms.into_iter().zip(contexts.iter()) {
+                    if !raw.is_null() && nv_cuda_ext::teardown::bind(ctx) {
+                        // SAFETY: abort any partially initialized communicator on failure with its
+                        // owning CUDA context current.
                         let abort_status = unsafe { nv_nccl_sys::ncclCommAbort(raw) };
                         record_teardown("ncclCommAbort", abort_status);
                     }
@@ -267,9 +293,10 @@ impl Comm {
                 let rank = match Self::query_rank(raw) {
                     Ok(r) => r,
                     Err(err) => {
-                        for &rem in &raw_comms[idx..] {
-                            if !rem.is_null() {
-                                // SAFETY: abort remaining raw handles not yet wrapped in `Comm`.
+                        for (&rem, rem_ctx) in raw_comms[idx..].iter().zip(contexts[idx..].iter()) {
+                            if !rem.is_null() && nv_cuda_ext::teardown::bind(rem_ctx) {
+                                // SAFETY: abort remaining raw handles not yet wrapped in `Comm`
+                                // with each rank's CUDA context current.
                                 let abort_status = unsafe { nv_nccl_sys::ncclCommAbort(rem) };
                                 record_teardown("ncclCommAbort", abort_status);
                             }
@@ -543,19 +570,22 @@ impl Comm {
                 .raw
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: context is bound, buffers satisfy byte spans and belong to `self.ctx`.
-            let status = unsafe {
-                nv_nccl_sys::ncclAllReduce(
-                    send.cu_deviceptr() as *const c_void,
-                    recv.cu_deviceptr() as *mut c_void,
-                    count,
-                    dtype.to_sys(),
-                    op.to_sys(),
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclAllReduce", status)
+            enqueue_nccl(stream, send.raw_storage(), Some(recv.storage()), || {
+                // SAFETY: context is bound, buffers satisfy byte spans and belong to `self.ctx`,
+                // and backed buffers are leased on `stream` until completion.
+                let status = unsafe {
+                    nv_nccl_sys::ncclAllReduce(
+                        send.cu_deviceptr() as *const c_void,
+                        recv.cu_deviceptr() as *mut c_void,
+                        count,
+                        dtype.to_sys(),
+                        op.to_sys(),
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclAllReduce", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -595,20 +625,23 @@ impl Comm {
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             self.ctx.bind_to_thread()?;
             let ptr = buf.cu_deviceptr();
-            // SAFETY: context is bound, `buf` spans `count * dtype` bytes and belongs to
-            // `self.ctx`; NCCL documents `sendbuff == recvbuff` as in-place operation.
-            let status = unsafe {
-                nv_nccl_sys::ncclAllReduce(
-                    ptr as *const c_void,
-                    ptr as *mut c_void,
-                    count,
-                    dtype.to_sys(),
-                    op.to_sys(),
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclAllReduce", status)
+            enqueue_nccl(stream, None, Some(buf.storage()), || {
+                // SAFETY: context is bound, `buf` spans `count * dtype` bytes, belongs to
+                // `self.ctx`, and is write-leased on `stream` until completion; NCCL documents
+                // `sendbuff == recvbuff` as in-place operation.
+                let status = unsafe {
+                    nv_nccl_sys::ncclAllReduce(
+                        ptr as *const c_void,
+                        ptr as *mut c_void,
+                        count,
+                        dtype.to_sys(),
+                        op.to_sys(),
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclAllReduce", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -679,19 +712,27 @@ impl Comm {
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             let root_i = i32::try_from(root).map_err(|_| Error::Invalid("root exceeds i32"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: root send span and all-rank recv span validated above.
-            let status = unsafe {
-                nv_nccl_sys::ncclBroadcast(
-                    send_ptr as *const c_void,
-                    recv.cu_deviceptr() as *mut c_void,
-                    count,
-                    dtype.to_sys(),
-                    root_i,
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclBroadcast", status)
+            enqueue_nccl(
+                stream,
+                send.and_then(|s| s.raw_storage()),
+                Some(recv.storage()),
+                || {
+                    // SAFETY: root send span and all-rank recv span validated above, and backed
+                    // buffers are leased on `stream` until completion.
+                    let status = unsafe {
+                        nv_nccl_sys::ncclBroadcast(
+                            send_ptr as *const c_void,
+                            recv.cu_deviceptr() as *mut c_void,
+                            count,
+                            dtype.to_sys(),
+                            root_i,
+                            raw,
+                            stream.cu_stream(),
+                        )
+                    };
+                    check("ncclBroadcast", status)
+                },
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -737,7 +778,7 @@ impl Comm {
             "send buffer smaller than count * dtype",
         )?;
 
-        let recv_ptr = match recv {
+        let recv_ptr = match recv.as_deref() {
             Some(r) => {
                 if !same_context(r.context(), &self.ctx) {
                     return Err(Error::Invalid(
@@ -765,20 +806,28 @@ impl Comm {
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             let root_i = i32::try_from(root).map_err(|_| Error::Invalid("root exceeds i32"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: send span and root recv span validated above.
-            let status = unsafe {
-                nv_nccl_sys::ncclReduce(
-                    send.cu_deviceptr() as *const c_void,
-                    recv_ptr as *mut c_void,
-                    count,
-                    dtype.to_sys(),
-                    op.to_sys(),
-                    root_i,
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclReduce", status)
+            enqueue_nccl(
+                stream,
+                send.raw_storage(),
+                recv.as_deref().map(DeviceBuffer::storage),
+                || {
+                    // SAFETY: send span and root recv span validated above, and backed buffers
+                    // are leased on `stream` until completion.
+                    let status = unsafe {
+                        nv_nccl_sys::ncclReduce(
+                            send.cu_deviceptr() as *const c_void,
+                            recv_ptr as *mut c_void,
+                            count,
+                            dtype.to_sys(),
+                            op.to_sys(),
+                            root_i,
+                            raw,
+                            stream.cu_stream(),
+                        )
+                    };
+                    check("ncclReduce", status)
+                },
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -828,18 +877,21 @@ impl Comm {
                 .raw
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: send and `nranks`-scaled recv byte spans verified above.
-            let status = unsafe {
-                nv_nccl_sys::ncclAllGather(
-                    send.cu_deviceptr() as *const c_void,
-                    recv.cu_deviceptr() as *mut c_void,
-                    send_count,
-                    dtype.to_sys(),
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclAllGather", status)
+            enqueue_nccl(stream, send.raw_storage(), Some(recv.storage()), || {
+                // SAFETY: send and `nranks`-scaled recv byte spans verified above, and backed
+                // buffers are leased on `stream` until completion.
+                let status = unsafe {
+                    nv_nccl_sys::ncclAllGather(
+                        send.cu_deviceptr() as *const c_void,
+                        recv.cu_deviceptr() as *mut c_void,
+                        send_count,
+                        dtype.to_sys(),
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclAllGather", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -889,19 +941,22 @@ impl Comm {
                 .raw
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: `nranks`-scaled send and recv byte spans verified above.
-            let status = unsafe {
-                nv_nccl_sys::ncclReduceScatter(
-                    send.cu_deviceptr() as *const c_void,
-                    recv.cu_deviceptr() as *mut c_void,
-                    recv_count,
-                    dtype.to_sys(),
-                    op.to_sys(),
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclReduceScatter", status)
+            enqueue_nccl(stream, send.raw_storage(), Some(recv.storage()), || {
+                // SAFETY: `nranks`-scaled send and recv byte spans verified above, and backed
+                // buffers are leased on `stream` until completion.
+                let status = unsafe {
+                    nv_nccl_sys::ncclReduceScatter(
+                        send.cu_deviceptr() as *const c_void,
+                        recv.cu_deviceptr() as *mut c_void,
+                        recv_count,
+                        dtype.to_sys(),
+                        op.to_sys(),
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclReduceScatter", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -945,18 +1000,21 @@ impl Comm {
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             let peer_i = i32::try_from(peer).map_err(|_| Error::Invalid("peer exceeds i32"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: send span and peer validated above.
-            let status = unsafe {
-                nv_nccl_sys::ncclSend(
-                    send.cu_deviceptr() as *const c_void,
-                    count,
-                    dtype.to_sys(),
-                    peer_i,
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclSend", status)
+            enqueue_nccl(stream, send.raw_storage(), None, || {
+                // SAFETY: send span and peer validated above, and backed send buffer is leased on
+                // `stream` until completion.
+                let status = unsafe {
+                    nv_nccl_sys::ncclSend(
+                        send.cu_deviceptr() as *const c_void,
+                        count,
+                        dtype.to_sys(),
+                        peer_i,
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclSend", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -999,18 +1057,21 @@ impl Comm {
                 .ok_or(Error::Invalid("communicator already destroyed"))?;
             let peer_i = i32::try_from(peer).map_err(|_| Error::Invalid("peer exceeds i32"))?;
             self.ctx.bind_to_thread()?;
-            // SAFETY: recv span and peer validated above.
-            let status = unsafe {
-                nv_nccl_sys::ncclRecv(
-                    recv.cu_deviceptr() as *mut c_void,
-                    count,
-                    dtype.to_sys(),
-                    peer_i,
-                    raw,
-                    stream.cu_stream(),
-                )
-            };
-            check("ncclRecv", status)
+            enqueue_nccl(stream, None, Some(recv.storage()), || {
+                // SAFETY: recv span and peer validated above, and recv buffer is write-leased on
+                // `stream` until completion.
+                let status = unsafe {
+                    nv_nccl_sys::ncclRecv(
+                        recv.cu_deviceptr() as *mut c_void,
+                        count,
+                        dtype.to_sys(),
+                        peer_i,
+                        raw,
+                        stream.cu_stream(),
+                    )
+                };
+                check("ncclRecv", status)
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {

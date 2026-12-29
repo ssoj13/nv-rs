@@ -21,6 +21,7 @@ path = "src/nv_npp.rs"
 nv-npp-sys = { version = "0.1.0", path = "../nv-npp-sys" }
 cuda-core.workspace = true
 cuda-bindings.workspace = true
+nv-cuda-ext.workspace = true
 thiserror.workspace = true
 
 [lints]

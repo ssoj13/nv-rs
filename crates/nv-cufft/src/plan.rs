@@ -14,7 +14,8 @@
 use crate::error::{check, teardown};
 use crate::scratch::Shared;
 use crate::{Error, Result, Scratch, sys};
-use cuda_core::{Context, DeviceBuffer, DeviceCopy, Stream};
+use cuda_core::{Context, DeviceBuffer, DeviceCopy, RawDeviceBuffer, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased};
 use nv_cuda_ext::{same_context, same_stream};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -266,8 +267,10 @@ impl ManyDesc {
     /// With explicit embeds and `batch > 1`, output batches must not overlap, otherwise the
     /// transforms of one batch write the same elements concurrently. Accepted layouts: disjoint
     /// blocks (`odist` at least one transform's output span) or interleaved batches
-    /// (`(batch - 1) * odist < ostride`). Overlapping input batches stay allowed because cuFFT only
-    /// reads them for `C2C`/`R2C`/`Z2Z`/`D2Z`.
+    /// (`(batch - 1) * odist < ostride`). Because out-of-place `C2R`/`Z2D` transforms overwrite
+    /// their input buffer, the same non-overlap rule is enforced on `inembed`/`idist`/`istride`
+    /// for `C2R` and `Z2D`. Overlapping input batches stay allowed for `C2C`/`R2C`/`Z2Z`/`D2Z`
+    /// because cuFFT only reads them there.
     pub fn min_io_elems(&self) -> Result<(usize, usize)> {
         self.validate()?;
         let (dense_in, dense_out) =
@@ -308,25 +311,50 @@ impl ManyDesc {
             None => dense_out,
             Some(embed) => span(max_idx_for(req_out, embed)?, self.ostride, self.odist)?,
         };
+        let check_no_overlap = |req: [i32; 3],
+                                embed: [i32; 3],
+                                stride: i32,
+                                dist: i32,
+                                err_msg: &'static str|
+         -> Result<()> {
+            // Offsets are `b * dist + stride * m` with distinct linear embed indices `m` (inner
+            // pitches are >= the required dims). Disjoint blocks keep batches apart; with
+            // `(batch - 1) * dist < stride` every `b * dist` is a distinct residue mod `stride`.
+            let intra = max_idx_for(req, embed)?
+                .checked_mul(stride as usize)
+                .and_then(|s| s.checked_add(1))
+                .ok_or(Error::Invalid("ManyDesc element span overflow"))?;
+            let disjoint_blocks = dist as usize >= intra;
+            let interleaved = ((self.batch - 1) as usize)
+                .checked_mul(dist as usize)
+                .is_some_and(|s| s < stride as usize);
+            if !disjoint_blocks && !interleaved {
+                return Err(Error::Invalid(err_msg));
+            }
+            Ok(())
+        };
         if let Some(embed) = self.onembed
             && self.batch > 1
         {
-            // Offsets are `b * odist + ostride * m` with distinct linear embed indices `m` (inner
-            // pitches are >= the required dims). Disjoint blocks keep batches apart; with
-            // `(batch - 1) * odist < ostride` every `b * odist` is a distinct residue mod `ostride`.
-            let out_intra = max_idx_for(req_out, embed)?
-                .checked_mul(self.ostride as usize)
-                .and_then(|s| s.checked_add(1))
-                .ok_or(Error::Invalid("ManyDesc element span overflow"))?;
-            let disjoint_blocks = self.odist as usize >= out_intra;
-            let interleaved = ((self.batch - 1) as usize)
-                .checked_mul(self.odist as usize)
-                .is_some_and(|s| s < self.ostride as usize);
-            if !disjoint_blocks && !interleaved {
-                return Err(Error::Invalid(
-                    "ManyDesc output batches overlap: odist must cover one transform's output span, or (batch - 1) * odist must be < ostride",
-                ));
-            }
+            check_no_overlap(
+                req_out,
+                embed,
+                self.ostride,
+                self.odist,
+                "ManyDesc output batches overlap: odist must cover one transform's output span, or (batch - 1) * odist must be < ostride",
+            )?;
+        }
+        if let Some(embed) = self.inembed
+            && self.batch > 1
+            && matches!(self.fft_type, FftType::C2R | FftType::Z2D)
+        {
+            check_no_overlap(
+                req_in,
+                embed,
+                self.istride,
+                self.idist,
+                "ManyDesc C2R/Z2D input batches overlap: idist must cover one transform's input span, or (batch - 1) * idist must be < istride",
+            )?;
         }
         Ok((in_span, out_span))
     }
@@ -760,10 +788,24 @@ impl Plan {
         Ok(Some(state))
     }
 
-    fn check_exec(&self, expected: FftType, in_len: usize, out_len: usize) -> Result<()> {
+    fn check_exec(
+        &self,
+        expected: FftType,
+        in_len: usize,
+        out_len: usize,
+        in_buf: &RawDeviceBuffer,
+        out_buf: &RawDeviceBuffer,
+    ) -> Result<()> {
         if self.fft_type != expected {
             return Err(Error::Invalid(
                 "cuFFT plan transform type does not match execution method",
+            ));
+        }
+        if !same_context(in_buf.context(), &self.cuda)
+            || !same_context(out_buf.context(), &self.cuda)
+        {
+            return Err(Error::Invalid(
+                "cuFFT operand buffer belongs to a different CUDA context than the plan",
             ));
         }
         if in_len < self.min_input_elems || out_len < self.min_output_elems {
@@ -784,18 +826,34 @@ impl Plan {
         output: &mut DeviceBuffer<Complex32>,
         direction: Direction,
     ) -> Result<()> {
-        self.check_exec(FftType::C2C, input.len(), output.len())?;
+        self.check_exec(
+            FftType::C2C,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: `cufftComplex` matches `Complex32` layout; cuFFT reads `input` without mutating it; stream and workspace are bound.
-        check("cufftExecC2C", unsafe {
-            sys::cufftExecC2C(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftComplex,
-                output.cu_deviceptr() as usize as *mut sys::cufftComplex,
-                direction.raw(),
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: `cufftComplex` matches `Complex32` layout; cuFFT reads `input` without
+                // mutating it; stream, context, leases, and workspace are bound.
+                check("cufftExecC2C", unsafe {
+                    sys::cufftExecC2C(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftComplex,
+                        output.cu_deviceptr() as usize as *mut sys::cufftComplex,
+                        direction.raw(),
+                    )
+                })
+            },
+        )
     }
 
     /// Executes a single-precision real-to-complex FFT (`cufftExecR2C`).
@@ -805,17 +863,33 @@ impl Plan {
         input: &DeviceBuffer<f32>,
         output: &mut DeviceBuffer<Complex32>,
     ) -> Result<()> {
-        self.check_exec(FftType::R2C, input.len(), output.len())?;
+        self.check_exec(
+            FftType::R2C,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: buffer extents and transform type are validated above; stream and workspace are bound.
-        check("cufftExecR2C", unsafe {
-            sys::cufftExecR2C(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftReal,
-                output.cu_deviceptr() as usize as *mut sys::cufftComplex,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer extents, contexts, and transform type are validated above;
+                // stream, leases, and workspace are bound.
+                check("cufftExecR2C", unsafe {
+                    sys::cufftExecR2C(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftReal,
+                        output.cu_deviceptr() as usize as *mut sys::cufftComplex,
+                    )
+                })
+            },
+        )
     }
 
     /// Executes a single-precision complex-to-real inverse FFT (`cufftExecC2R`).
@@ -833,18 +907,34 @@ impl Plan {
         input: &mut DeviceBuffer<Complex32>,
         output: &mut DeviceBuffer<f32>,
     ) -> Result<()> {
-        self.check_exec(FftType::C2R, input.len(), output.len())?;
+        self.check_exec(
+            FftType::C2R,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: buffer extents and transform type are validated above; stream and workspace are bound;
-        // `input` is exclusively borrowed and mutated per cuFFT C2R specification.
-        check("cufftExecC2R", unsafe {
-            sys::cufftExecC2R(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftComplex,
-                output.cu_deviceptr() as usize as *mut sys::cufftReal,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Write),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer extents, contexts, and transform type are validated above;
+                // stream, write leases, and workspace are bound; `input` is exclusively borrowed
+                // and mutated per cuFFT C2R specification.
+                check("cufftExecC2R", unsafe {
+                    sys::cufftExecC2R(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftComplex,
+                        output.cu_deviceptr() as usize as *mut sys::cufftReal,
+                    )
+                })
+            },
+        )
     }
 
     /// Executes a double-precision complex-to-complex FFT (`cufftExecZ2Z`).
@@ -857,18 +947,34 @@ impl Plan {
         output: &mut DeviceBuffer<Complex64>,
         direction: Direction,
     ) -> Result<()> {
-        self.check_exec(FftType::Z2Z, input.len(), output.len())?;
+        self.check_exec(
+            FftType::Z2Z,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: `cufftDoubleComplex` matches `Complex64` layout; stream and workspace are bound.
-        check("cufftExecZ2Z", unsafe {
-            sys::cufftExecZ2Z(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
-                output.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
-                direction.raw(),
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: `cufftDoubleComplex` matches `Complex64` layout; stream, context,
+                // leases, and workspace are bound.
+                check("cufftExecZ2Z", unsafe {
+                    sys::cufftExecZ2Z(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
+                        output.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
+                        direction.raw(),
+                    )
+                })
+            },
+        )
     }
 
     /// Executes a double-precision real-to-complex FFT (`cufftExecD2Z`).
@@ -878,17 +984,33 @@ impl Plan {
         input: &DeviceBuffer<f64>,
         output: &mut DeviceBuffer<Complex64>,
     ) -> Result<()> {
-        self.check_exec(FftType::D2Z, input.len(), output.len())?;
+        self.check_exec(
+            FftType::D2Z,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: buffer extents and transform type are validated above; stream and workspace are bound.
-        check("cufftExecD2Z", unsafe {
-            sys::cufftExecD2Z(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftDoubleReal,
-                output.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Read),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer extents, contexts, and transform type are validated above;
+                // stream, leases, and workspace are bound.
+                check("cufftExecD2Z", unsafe {
+                    sys::cufftExecD2Z(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftDoubleReal,
+                        output.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
+                    )
+                })
+            },
+        )
     }
 
     /// Executes a double-precision complex-to-real inverse FFT (`cufftExecZ2D`).
@@ -906,18 +1028,34 @@ impl Plan {
         input: &mut DeviceBuffer<Complex64>,
         output: &mut DeviceBuffer<f64>,
     ) -> Result<()> {
-        self.check_exec(FftType::Z2D, input.len(), output.len())?;
+        self.check_exec(
+            FftType::Z2D,
+            input.len(),
+            output.len(),
+            input.storage(),
+            output.storage(),
+        )?;
         let _workspace = self.ensure_workspace(stream)?;
         self.set_stream(stream)?;
-        // SAFETY: buffer extents and transform type are validated above; stream and workspace are bound;
-        // `input` is exclusively borrowed and mutated per cuFFT Z2D specification.
-        check("cufftExecZ2D", unsafe {
-            sys::cufftExecZ2D(
-                self.handle,
-                input.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
-                output.cu_deviceptr() as usize as *mut sys::cufftDoubleReal,
-            )
-        })
+        enqueue_leased(
+            stream,
+            [
+                (input.storage(), Access::Write),
+                (output.storage(), Access::Write),
+            ],
+            || {
+                // SAFETY: buffer extents, contexts, and transform type are validated above;
+                // stream, write leases, and workspace are bound; `input` is exclusively borrowed
+                // and mutated per cuFFT Z2D specification.
+                check("cufftExecZ2D", unsafe {
+                    sys::cufftExecZ2D(
+                        self.handle,
+                        input.cu_deviceptr() as usize as *mut sys::cufftDoubleComplex,
+                        output.cu_deviceptr() as usize as *mut sys::cufftDoubleReal,
+                    )
+                })
+            },
+        )
     }
 }
 
@@ -1060,6 +1198,70 @@ mod tests {
         assert!(matches!(r2c.min_io_elems(), Err(Error::Invalid(_))));
         let r2c_ok = ManyDesc { odist: 272, ..r2c };
         assert_eq!(r2c_ok.min_io_elems().unwrap(), (1024, 544));
+    }
+
+    #[test]
+    fn many_desc_rejects_overlapping_destructive_input_batches() {
+        // BH5-05: out-of-place C2R and Z2D overwrite their input buffer, so overlapping input
+        // batches with batch > 1 would race on concurrent writes just like overlapping outputs.
+        let c2r_overlapping = ManyDesc {
+            rank: 1,
+            n: [1024, 1, 1],
+            inembed: Some([513, 1, 1]),
+            istride: 1,
+            idist: 1,
+            onembed: Some([1024, 1, 1]),
+            ostride: 1,
+            odist: 1024,
+            fft_type: FftType::C2R,
+            batch: 4,
+        };
+        assert!(matches!(
+            c2r_overlapping.min_io_elems(),
+            Err(Error::Invalid(_))
+        ));
+
+        // Disjoint C2R input blocks: idist >= n / 2 + 1 = 513.
+        let c2r_blocks = ManyDesc {
+            idist: 513,
+            ..c2r_overlapping
+        };
+        assert_eq!(c2r_blocks.min_io_elems().unwrap(), (4 * 513, 4096));
+
+        // Interleaved C2R inputs: (batch - 1) * idist = 3 < istride = 4.
+        let c2r_interleaved = ManyDesc {
+            istride: 4,
+            idist: 1,
+            ..c2r_overlapping
+        };
+        assert_eq!(c2r_interleaved.min_io_elems().unwrap(), (4 * 513, 4096));
+
+        // One batch too many for interleaved C2R input: batch 4 collides with batch 0.
+        let c2r_interleaved_overflow = ManyDesc {
+            batch: 5,
+            ..c2r_interleaved
+        };
+        assert!(matches!(
+            c2r_interleaved_overflow.min_io_elems(),
+            Err(Error::Invalid(_))
+        ));
+
+        // Z2D 2D: one input plane spans (16 - 1) * 17 + (17 - 1) + 1 = 272 complex elements.
+        let z2d = ManyDesc {
+            rank: 2,
+            n: [16, 32, 1],
+            inembed: Some([16, 17, 1]),
+            istride: 1,
+            idist: 271,
+            onembed: Some([16, 32, 1]),
+            ostride: 1,
+            odist: 512,
+            fft_type: FftType::Z2D,
+            batch: 2,
+        };
+        assert!(matches!(z2d.min_io_elems(), Err(Error::Invalid(_))));
+        let z2d_ok = ManyDesc { idist: 272, ..z2d };
+        assert_eq!(z2d_ok.min_io_elems().unwrap(), (544, 1024));
     }
 
     #[test]

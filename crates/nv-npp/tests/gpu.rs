@@ -137,6 +137,17 @@ fn filter_threshold_and_signal_ops() {
         (sum_val - 320.0).abs() < 1e-3,
         "expected 320.0, got {sum_val}"
     );
+
+    let mut reusable = nv_npp::Scratch::new(&stream);
+    let mut sum_out2 = DeviceBuffer::from_host(&stream, &[0.0f32]).expect("sum_out2");
+    signal::sum_32f_with_scratch(&ctx, &c, &mut sum_out2, &mut reusable, needed.max(1024))
+        .expect("sum_with_scratch");
+    stream.synchronize().expect("sync");
+    let sum_val2 = sum_out2.to_host_vec(&stream).expect("sum2 readback")[0];
+    assert!(
+        (sum_val2 - 320.0).abs() < 1e-3,
+        "expected 320.0, got {sum_val2}"
+    );
 }
 
 /// Linear gradient `x * 7 + y * 3 + c * 10` (max 160 for a 16x16, 3-channel image).

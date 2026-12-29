@@ -19,8 +19,20 @@ use crate::{
     sys, teardown,
 };
 use cuda_core::{Context, DeviceBuffer};
+use nv_cuda_ext::same_context;
 use std::ffi::c_void;
 use std::sync::Arc;
+
+/// Rejects a `DeviceBuffer` whose CUDA context differs from the descriptor's `cuda` context.
+fn ensure_buffer_context(cuda: &Arc<Context>, buf_ctx: &Arc<Context>) -> Result<()> {
+    if same_context(cuda, buf_ctx) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput(
+            "device buffer belongs to a different CUDA context than the descriptor",
+        ))
+    }
+}
 
 mod sealed {
     /// Private supertrait: only this module's impls exist, so `size_of::<T>()` always equals the
@@ -385,6 +397,9 @@ impl SpMatDescr {
         values: &DeviceBuffer<V>,
         idx_base: IndexBase,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, row_offsets.context())?;
+        ensure_buffer_context(cuda, col_ind.context())?;
+        ensure_buffer_context(cuda, values.context())?;
         let row_bytes = row_offsets
             .len()
             .checked_mul(std::mem::size_of::<R>())
@@ -507,6 +522,9 @@ impl SpMatDescr {
         values: &DeviceBuffer<V>,
         idx_base: IndexBase,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, col_offsets.context())?;
+        ensure_buffer_context(cuda, row_ind.context())?;
+        ensure_buffer_context(cuda, values.context())?;
         let col_bytes = col_offsets
             .len()
             .checked_mul(std::mem::size_of::<C>())
@@ -578,6 +596,9 @@ impl SpMatDescr {
         values: &DeviceBuffer<V>,
         idx_base: IndexBase,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, row_ind.context())?;
+        ensure_buffer_context(cuda, col_ind.context())?;
+        ensure_buffer_context(cuda, values.context())?;
         let row_bytes = row_ind
             .len()
             .checked_mul(std::mem::size_of::<I>())
@@ -647,6 +668,8 @@ impl SpMatDescr {
         values: &DeviceBuffer<V>,
         idx_base: IndexBase,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, col_ind.context())?;
+        ensure_buffer_context(cuda, values.context())?;
         let col_bytes =
             col_ind
                 .len()
@@ -713,7 +736,9 @@ impl SpMatDescr {
     ///
     /// # Safety
     ///
-    /// The buffers must outlive every use of this descriptor.
+    /// `row_offsets`, `col_ind`, and `values` must belong to `self.cuda()` (validated at runtime)
+    /// and remain valid and allocated for as long as this descriptor (or any plan referencing it)
+    /// is used.
     pub unsafe fn set_csr_pointers<R: SparseIndex, C: SparseIndex, V: SparseScalar>(
         &mut self,
         nnz: i64,
@@ -726,6 +751,9 @@ impl SpMatDescr {
                 "set_csr_pointers requires a CSR descriptor",
             ));
         }
+        ensure_buffer_context(&self.cuda, row_offsets.context())?;
+        ensure_buffer_context(&self.cuda, col_ind.context())?;
+        ensure_buffer_context(&self.cuda, values.context())?;
         if self.csr_index_types != Some((R::INDEX_TYPE, C::INDEX_TYPE))
             || self.value_type != V::DATA_TYPE
         {
@@ -762,7 +790,9 @@ impl SpMatDescr {
             C::INDEX_TYPE,
             V::DATA_TYPE,
         )?;
-        // SAFETY: `self.raw` is a valid CSR descriptor and buffers are validated and live on `self.cuda`.
+        self.cuda.bind_to_thread()?;
+        // SAFETY: `self.cuda` is bound; `self.raw` is a valid CSR descriptor and buffers are
+        // validated and live on `self.cuda`.
         check("cusparseCsrSetPointers", unsafe {
             sys::cusparseCsrSetPointers(
                 self.raw,
@@ -788,8 +818,9 @@ impl SpMatDescr {
 
     /// Queries `(rows, cols, nnz)` directly from cuSPARSE (`cusparseSpMatGetSize`).
     pub fn query_size(&self) -> Result<(i64, i64, i64)> {
+        self.cuda.bind_to_thread()?;
         let (mut r, mut c, mut n) = (0i64, 0i64, 0i64);
-        // SAFETY: `self.raw` is valid and out-pointers are non-null.
+        // SAFETY: `self.cuda` is bound; `self.raw` is valid and out-pointers are non-null.
         check("cusparseSpMatGetSize", unsafe {
             sys::cusparseSpMatGetSize(self.raw.cast_const(), &mut r, &mut c, &mut n)
         })?;
@@ -798,8 +829,9 @@ impl SpMatDescr {
 
     /// Sets the triangular fill mode attribute (`CUSPARSE_SPMAT_FILL_MODE`) for `SpSV`/`SpSM`.
     pub fn set_fill_mode(&mut self, fill: FillMode) -> Result<()> {
+        self.cuda.bind_to_thread()?;
         let mut raw = fill.to_sys();
-        // SAFETY: `raw` is a `cusparseFillMode_t` value of size `size_of_val(&raw)`.
+        // SAFETY: `self.cuda` is bound; `raw` is a `cusparseFillMode_t` value of size `size_of_val(&raw)`.
         check("cusparseSpMatSetAttribute", unsafe {
             sys::cusparseSpMatSetAttribute(
                 self.raw,
@@ -812,8 +844,9 @@ impl SpMatDescr {
 
     /// Sets the diagonal unitness attribute (`CUSPARSE_SPMAT_DIAG_TYPE`) for `SpSV`/`SpSM`.
     pub fn set_diag_type(&mut self, diag: DiagType) -> Result<()> {
+        self.cuda.bind_to_thread()?;
         let mut raw = diag.to_sys();
-        // SAFETY: `raw` is a `cusparseDiagType_t` value of size `size_of_val(&raw)`.
+        // SAFETY: `self.cuda` is bound; `raw` is a `cusparseDiagType_t` value of size `size_of_val(&raw)`.
         check("cusparseSpMatSetAttribute", unsafe {
             sys::cusparseSpMatSetAttribute(
                 self.raw,
@@ -899,6 +932,7 @@ impl DnVecDescr {
         cuda: &Arc<Context>,
         values: &DeviceBuffer<V>,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, values.context())?;
         let len = i64::try_from(values.len())
             .map_err(|_| Error::InvalidInput("dense vector length exceeds i64::MAX"))?;
         ensure_loaded()?;
@@ -994,6 +1028,7 @@ impl DnMatDescr {
         values: &DeviceBuffer<V>,
         order: Order,
     ) -> Result<Self> {
+        ensure_buffer_context(cuda, values.context())?;
         let val_bytes = values
             .len()
             .checked_mul(std::mem::size_of::<V>())

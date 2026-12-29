@@ -4,8 +4,9 @@
 //! `nvrtcGetProgramLogSize`/`nvrtcGetProgramLog`, `nvrtcGetPTXSize`/`nvrtcGetPTX`,
 //! `nvrtcGetCUBINSize`/`nvrtcGetCUBIN`, `nvrtcGetLTOIRSize`/`nvrtcGetLTOIR`,
 //! `nvrtcGetOptiXIRSize`/`nvrtcGetOptiXIR`, `nvrtcGetLoweredName`, and `nvrtcDestroyProgram`.
-//! **Ownership.** `Program` destroys its handle in `Drop` and is `!Sync` (single-owner compilation
-//! unit; `Send` is safe because NVRTC programs are independent handles).
+//! **Ownership.** `Program` destroys its handle in [`Program::destroy`] (which returns any
+//! teardown status) or `Drop` and is `!Sync` (single-owner compilation unit; `Send` is safe
+//! because NVRTC programs are independent handles).
 
 use crate::{CompileOptions, Error, NvrtcStatus, Result, check, ensure_loaded, sys};
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -221,6 +222,23 @@ impl Program {
             .into_owned())
     }
 
+    /// Explicitly destroys the underlying `nvrtcProgram` handle (`nvrtcDestroyProgram`) and
+    /// returns its status.
+    ///
+    /// Prefer this over implicit `Drop` when callers want to observe teardown failures
+    /// deterministically.
+    pub fn destroy(mut self) -> Result<()> {
+        if self.raw.is_null() {
+            return Ok(());
+        }
+        let mut raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        // SAFETY: `raw` was created by `nvrtcCreateProgram` and `self.raw` is nulled so `Drop`
+        // will not destroy it a second time.
+        check("nvrtcDestroyProgram", unsafe {
+            sys::nvrtcDestroyProgram(&mut raw)
+        })
+    }
+
     fn read_optional_binary(
         &self,
         size_call: &'static str,
@@ -242,8 +260,10 @@ impl Program {
 impl Drop for Program {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: `self.raw` was created by `nvrtcCreateProgram` and has not been destroyed.
+            // SAFETY: `self.raw` was created by `nvrtcCreateProgram` and has not been destroyed
+            // (not consumed by [`Program::destroy`]).
             let _ = unsafe { sys::nvrtcDestroyProgram(&mut self.raw) };
+            self.raw = std::ptr::null_mut();
         }
     }
 }

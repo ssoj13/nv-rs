@@ -27,7 +27,6 @@ use std::sync::Arc;
 
 use cuda_core::{Context, Stream};
 use nv_comp_sys as sys;
-use nv_cuda_ext::ScratchError;
 use thiserror::Error;
 
 pub use batched::{
@@ -185,26 +184,7 @@ pub fn check_bitcomp(call: &'static str, raw: sys::bitcompResult_t) -> Result<()
     }
 }
 
-impl From<ScratchError> for Error {
-    fn from(e: ScratchError) -> Self {
-        match e {
-            ScratchError::WrongStream => {
-                Error::Invalid("scratch used on a different stream than it was created for")
-            }
-            ScratchError::Budget {
-                requested,
-                available,
-            } => Error::Budget {
-                requested,
-                available,
-            },
-            ScratchError::Misaligned { .. } => {
-                Error::Invalid("scratch workspace below the required alignment")
-            }
-            ScratchError::Driver(e) => Error::Driver(e),
-        }
-    }
-}
+nv_cuda_ext::impl_from_scratch_error!(Error);
 
 /// Verifies `stream` belongs to `ctx`, comparing contexts by value
 /// ([`nv_cuda_ext::same_context`]): a DLPack import or a second `Context::new` on the same
@@ -241,6 +221,7 @@ pub(crate) fn within(budget: Option<usize>, peak: usize) -> Result<()> {
 mod tests {
     use super::*;
     use cuda_core::DeviceBuffer;
+    use nv_cuda_ext::ScratchError;
 
     #[test]
     fn t0_status_and_budget_checks() {

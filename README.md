@@ -23,7 +23,7 @@ Instead of wrapping one API in isolation, `nv-rs` covers the full NVIDIA ecosyst
 * **AI & Compute:** cuDNN, NVRTC, NCCL
 * **Imaging & Video:** NPP, nvJPEG, NVENC, NVDEC, Optical Flow (NVOFA)
 * **Storage, Compression & Telemetry:** nvCOMP, cuFile, NVML, CUPTI, NVAPI
-* **Graphics Interop, Shared Kit & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores via `nv-wgpu` and `nv-cuda-ext`), `nv-kit` (shared headless RTX utilities with Lean 4 formally verified `sm_75` PTX bloom spectrum kernels), umbrella facade crate `nv-rs` (opt-in features for all 23 safe wrapper crates), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
+* **Graphics Interop, Shared Kit & Demo:** Zero-copy `CUDA ↔ wgpu` (Vulkan & DX12 external memory/semaphores + reusable `SharedFrameRing` via `nv-wgpu` and `nv-cuda-ext`), `nv-kit` (shared headless RTX utilities with Lean 4 formally verified `sm_75` PTX bloom spectrum and `Rgba8 -> NV12` video export kernels), umbrella facade crate `nv-rs` (opt-in features for all 23 safe wrapper crates), plus `nv-demo` — an interactive OptiX + `wgpu` + `egui` renderer where you can watch the RT cores work in real time.
 
 ```toml
 # Single-crate entry point (opt in only to the SDKs you need):

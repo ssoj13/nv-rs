@@ -30,8 +30,30 @@ The `external` module provides the CUDA side of zero-copy graphics interop:
 - `SurfaceObject` wraps `CUsurfObject` (`SurfaceObject::new(&array)`) for image writes.
 - Both expose `.handle() -> u64`, matching `TexObject` and `SurfObject` in `cuda-tex-device` for device-side texture fetches and surface stores.
 
-## Device Identity, Host Memory, and Green Contexts
+## CUDA Graphs and Conditional Nodes (`graph`)
 
-- `device_id`: `device_uuid(ctx) -> Result<[u8; 16], DriverError>` and `device_luid(ctx) -> Result<Luid, DriverError>` match a CUDA context against a Vulkan or DXGI adapter.
-- `host`: `HostRegistration` page-locks caller-owned slices, and `ManagedBuffer<T>` wraps unified (managed) memory.
-- `green`: `split_sms(device, min_sms)` partitions a GPU's streaming multiprocessors into `GreenContext` instances (`cuDeviceGetDevResource` -> `cuDevSmResourceSplitByCount` -> `cuDevResourceGenerateDesc` -> `cuGreenCtxCreate`). Each `GreenContext` exposes `.context()`, `.sm_count()`, and `.stream()` for isolated execution without time-slicing the entire device.
+- `Graph`, `GraphNode`, `GraphExec`, and `GraphUpdateStatus` wrap explicit CUDA graph creation, kernel/host/child node construction, instantiation, stream-ordered `upload` / `launch`, and in-place `update`.
+- `CaptureGuard` (`!Send + !Sync`) wraps `cuStreamBeginCaptureToGraph` / `cuStreamEndCapture` with `CaptureMode` so sibling graph handles cannot mutate a capturing graph and teardown stays unwind-safe.
+- CUDA 12.4/12.8 device-side control flow: `ConditionalHandle`, `ConditionalNode`, `ConditionalType` (`If`, `IfElse`, `While`, `Switch`), `PredicateMode`, and `SlotPredicateKernels` enable dynamic GPU branching and loops without host round-trips or graph recompilation.
+
+## Stream-Ordered Transfers and Driver Queries (`transfer`, `driver`)
+
+- `transfer`: `TransferPool` and `Batch` stage checked subrange copies through reusable pinned memory; `UploadSlot` keeps asynchronous host snapshots alive until GPU completion; `readback` (`ReadbackPlane`, `ReadbackError`) validates all planes before starting DMA and retains destination vectors if waiting fails.
+- `driver`: `driver::version()` queries `cuDriverGetVersion` (`major * 1000 + minor * 10`), and `driver::current_memory_info()` returns `(free, total)` VRAM bytes for the CUDA context currently bound on the calling thread.
+
+## Device Identity, Host Memory, and Green Contexts (`device_id`, `host`, `green`)
+
+- `device_id`: `device_uuid(ctx) -> Result<[u8; 16], DriverError>` and `device_luid(ctx) -> Result<Luid, DriverError>` match a CUDA context against a Vulkan or DXGI adapter (`DeviceRef`).
+- `host`: `HostRegistration` page-locks caller-owned slices (`unregister` for explicit error handling), `MappedPinnedBuffer` allocates host-pinned `DEVICEMAP` memory (cached or write-combined), and `ManagedBuffer<T>` wraps unified (managed) memory (`zeroed`, `unsafe` host slice views).
+- `green`: `split_sms(device, min_sms)` partitions a GPU's streaming multiprocessors into `GreenContext` instances (`cuDeviceGetDevResource` -> `cuDevSmResourceSplitByCount` -> `cuDevResourceGenerateDesc` -> `cuGreenCtxCreate`). Each `GreenContext` exposes `.context()`, `.sm_count()`, `.stream()`, and priority-validated `.stream_with_priority(priority)`.
+
+## Shared Wrapper Contracts (`lease`, `identity`, `scratch`, `span`, `media`, `teardown`)
+
+Every safe wrapper crate in `nv-rs` shares one implementation of these safety primitives:
+
+- `lease`: `enqueue_leased` and `enqueue_leased_slice` (`Access::{Read, Write}`) acquire `cuda_core::AllocationLease` handles before launching async native work on raw device pointers and retain them until stream completion (even on error or panic unwind).
+- `identity`: `same_context` and `same_stream` compare CUDA contexts and streams by native handle / value rather than `Arc::ptr_eq` (supporting `default_stream()` and multiple primary-context handles).
+- `scratch`: `Scratch` and `ScratchError` provide one reusable, byte-budgeted, stream-ordered workspace with generation tracking (used by `nv-cublas`, `nv-cufft`, `nv-cudnn`, `nv-cusolver`, `nv-cusparse`, and `nv-comp`).
+- `span`: `DeviceSpan` and `DeviceSpanMut` (`unsafe trait`, exposing `raw_storage()`) are the shared device-buffer traits re-exported by `nv-cudnn`, `nv-nccl`, and `nv-cufile`.
+- `media`: shared 4:2:0 plane geometry, pitched 2D copies, PSNR calculation, and native error-detail formatting used across `nv-enc`, `nv-dec`, `nv-ofa`, and `nv-jpeg`.
+- `teardown`: bounded process-wide sink (`Library`, `TeardownError`, `Drained`, `take`, `record`, `bind`) capturing native `Drop` failures with real error codes without panicking or clobbering the CUDA context sticky error.

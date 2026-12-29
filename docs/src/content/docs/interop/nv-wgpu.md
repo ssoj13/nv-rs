@@ -39,7 +39,7 @@ Every `InteropContext` constructor registers `wgpu::Device::set_device_lost_call
 
 `SharedFrameRing` wraps the standard multi-buffered real-time CUDA/OptiX -> `wgpu` presentation loop into one reusable, zero-per-frame-allocation primitive:
 
-- Allocates `2..=8` 256-byte row-aligned [`SharedBuffer`] slots (`row_pitch * height` bytes each, validated via `validate_frame_ring_descriptor`) paired with a single monotonic timeline [`InteropSemaphore`].
+- Allocates `2..=8` 256-byte row-aligned `SharedBuffer` slots (`row_pitch * height` bytes each, validated via `validate_frame_ring_descriptor`) paired with a single monotonic timeline `InteropSemaphore` (with bounded `Drop` drain, `semaphore` dropped after `slots`, and `StagedSubmitGuard::verify_consumed` catching `wgpu::Queue::submit` validation/ErrorScope failures before committing timeline state).
 - `acquire_for_cuda(&mut self, stream)` emits a GPU-side `wait_in_cuda` on that slot's prior `wgpu` consumption value and returns a `CudaWriteSlot`; `CudaWriteSlot::submit(stream)` signals the timeline semaphore and returns a `Copy` generation-tagged `FrameTicket`. Dropping an unsubmitted `CudaWriteSlot` leaves the ring cursor and timeline untouched.
 - `copy_to_texture(ctx, ticket, dst)` (or the general `present_to_wgpu_with`) validates `FrameTicket::generation`, stages the CUDA wait and a new `wgpu`-done timeline signal around a single `wgpu::Queue::submit`, and rejects stale tickets from prior generations.
 - `drain(ctx, timeout)` and `resize(ctx, width, height, format, timeout)` perform bounded, panic-free GPU waits, free old VRAM before allocating replacement slots (avoiding 2x peak VRAM), and bump `generation()`.

@@ -81,7 +81,7 @@ You never have to swallow the whole workspace at once. Pick the layer that match
 | **0. Core Engine** | Shared runtime loader & declarative `bindgen` pipeline | [`nv-loader`](/nv-rs/core/nv-loader/), [`nv-bindgen`](/nv-rs/core/nv-bindgen/), `nv-bindgen-fixture` |
 | **1. Raw FFI (`*-sys`)** | Generated C-ABI types, shims, and `nv-loader` dispatch tables | `nv-cublas-sys`, `nv-cudnn-sys`, `nv-optix-sys`, `nv-enc-sys`, `nv-ml-sys`, etc. |
 | **2. Safe Wrappers** | Idiomatic Rust types, RAII lifetimes, and typed errors | [Math](/nv-rs/crates/math/), [Graphics & Video](/nv-rs/crates/graphics-video/), [AI, Storage & Mgmt](/nv-rs/crates/ai-storage-mgmt/) |
-| **3. Interop, Kit, Umbrella & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, shared RTX app kit (with Lean-verified `sm_75` PTX), umbrella facade, Rust GPU kernels | [`nv-cuda-ext`](/nv-rs/interop/nv-cuda-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), `nv-kit`, `nv-rs`, [`device/*`](/nv-rs/interop/device-code/) |
+| **3. Interop, Kit, Umbrella & Device** | Zero-copy CUDA <-> `wgpu`, `cuda-core` extensions, shared RTX app kit (with Lean-verified `sm_75` PTX), umbrella facade, Rust GPU kernels | [`nv-cuda-ext`](/nv-rs/interop/nv-cuda-ext/), [`nv-wgpu`](/nv-rs/interop/nv-wgpu/), [`nv-kit` & `nv-rs`](/nv-rs/crates/nv-kit-and-umbrella/), [`device/*`](/nv-rs/interop/device-code/) |
 | **4. Tooling** | SDK provisioning, coverage tracking, crates.io publish planning, Python stubs, and prebuilt staging | `bootstrap.py`, `xtask` (`coverage`, `prebuilt`, `publish-plan`, `py-stubs`, `stage-dlls`) |
 
 ---

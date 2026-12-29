@@ -57,7 +57,7 @@ Safe Rust wrappers for NVIDIA GPUDirect Storage (`cuFile`).
 Safe Rust wrappers for NVIDIA NCCL collective and point-to-point GPU communication.
 
 - **Platform constraint**: `nv-nccl-sys` exists only on Linux (`cfg(target_os = "linux")`). The `nv-nccl` crate compiles on both Windows and Linux; on non-Linux targets, runtime entry points return `Error::Unsupported` while types, serialization, and validation remain available.
-- **Communicators & collectives (`comm`)**: `Comm` (`init_all`, `init_rank`), portable `UniqueId` tokens, `group` / `group_start` / `group_end` (`GroupGuard`) fusion, stream-ordered `all_reduce`, `broadcast`, `reduce`, `all_gather`, `reduce_scatter`, `send`, and `recv`, plus async-error-aware teardown (`async_error`, `finalize`, `abort`, and abort-on-fault in `Drop`).
+- **Communicators & collectives (`comm`)**: `Comm` (`init_all`, `init_rank`), portable `UniqueId` tokens, `group` / `group_start` / `group_end` (`GroupGuard`) fusion, stream-ordered `all_reduce`, `all_reduce_in_place`, `broadcast`, `reduce`, `all_gather`, `reduce_scatter`, `send`, and `recv` (all taking `&Arc<Stream>`, keeping streams and operand `AllocationLease`s alive in thread-local `NCCL_GROUP` until outermost `ncclGroupEnd()`), plus async-error-aware teardown (`async_error`, `finalize`, `abort`, and abort-on-fault in `Drop`).
 - **Device buffer traits**: `DeviceSpan` and `DeviceSpanMut` are re-exported from `nv-cuda-ext`.
 
 ---
@@ -77,7 +77,7 @@ Safe wrapper over `nv-cupti-sys` for the CUDA Profiling Tools Interface (CUPTI).
 
 - **Activity API (`activity`)**: `ActivityProfiler`, `ActivityKind`, `ActivityRecord`, and `AlignedBufferPool` register `cuptiActivityRegisterCallbacks` with `catch_unwind` trampolines backed by a reusable 8-byte-aligned buffer pool.
 - **Callback API (`subscriber`)**: `Subscriber`, `CallbackDomain`, and `CallbackFn` wrap `cuptiSubscribe` / `cuptiUnsubscribe` with `catch_unwind` trampolines and callback name lookup.
-- **Header scope**: In CUDA 13.3, `nv-cupti-sys` binds `cupti.h` (version, result strings, Activity API, Callback API); legacy `cupti_events.h` / `cupti_metrics.h` and `cupti_profiler_target.h` are not bound.
+- **Header scope & version gate**: In CUDA 13.3, `nv-cupti-sys` binds `cupti.h` (version, result strings, Activity API, Callback API); legacy `cupti_events.h` / `cupti_metrics.h` and `cupti_profiler_target.h` are not bound. Runtime loading gates on decoded CUDA major version (supporting both CUDA 13+ `xxyyzz` and pre-13 sequential `CUPTI_API_VERSION` values).
 
 ---
 

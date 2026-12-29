@@ -2,7 +2,7 @@
 title: nv-demo (Interactive RTX Showcase)
 description: Self-contained open-source OptiX 9 classic RTX showcase with analytical SDF fractals, OMM Halo, SER, OptiX AI Denoiser, NGX DLSS SR/RR, cuFFT 2D bloom, NVRTC hot-reload, NVENC MP4 / nvJPEG export, zero-copy nv-wgpu interop, and NVML/CUPTI/NVTX3 telemetry.
 sidebar:
-  order: 4
+  order: 5
 ---
 
 `nv-demo` (`crates/nv-demo/`) is the self-contained, 100% open-source interactive RTX showcase for `nv-rs` with **zero private git dependencies**. It exercises `nv-optix`, `nv-rtc`, `nv-cufft`, `nv-jpeg`, `nv-enc`, `nv-ml`, `nv-cupti`, optional `nv-ngx`, `nv-kit`, and `nv-wgpu` inside a compact `winit` + `wgpu` + `egui` desktop app with a built-in `glam` orbit/fly camera and atomic window geometry persistence (`src/window_state.rs`).

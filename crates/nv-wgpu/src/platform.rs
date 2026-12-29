@@ -627,8 +627,15 @@ pub(crate) fn flush_wgpu_wait_signal(
     if let Some((sem, val)) = wait {
         sem.stage_wait_in_wgpu(queue, val)?;
     }
-    if let Some((sem, val)) = signal {
-        sem.stage_signal_in_wgpu(queue, val)?;
+    if let Some((sem, val)) = signal
+        && let Err(err) = sem.stage_signal_in_wgpu(queue, val)
+    {
+        if let Some((waited, _)) = wait
+            && let Err(uerr) = waited.unstage_wait_in_wgpu(queue)
+        {
+            record_drop_failure("flush_wgpu_wait_signal::unstage_wait", &uerr);
+        }
+        return Err(err);
     }
     if wait.is_some() || signal.is_some() {
         queue.submit(core::iter::empty());
@@ -686,8 +693,10 @@ pub(crate) fn submit_vulkan_raw<R>(
     if let Some((sem, val)) = signal
         && let Err(err) = sem.stage_signal_in_wgpu(queue, val)
     {
-        if let Some((waited, _)) = wait {
-            waited.unstage_wait_in_wgpu(queue)?;
+        if let Some((waited, _)) = wait
+            && let Err(uerr) = waited.unstage_wait_in_wgpu(queue)
+        {
+            record_drop_failure("submit_vulkan_raw::unstage_wait", &uerr);
         }
         return Err(err);
     }

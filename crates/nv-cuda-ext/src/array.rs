@@ -103,9 +103,21 @@ impl ArrayDesc {
         self.format.bytes() * self.channels as usize
     }
 
+    /// Bytes of one tightly packed row, returning `None` on `usize` overflow.
+    pub const fn checked_row_bytes(&self) -> Option<usize> {
+        self.width.checked_mul(self.element_bytes())
+    }
+
     /// Bytes of one tightly packed row.
     pub const fn row_bytes(&self) -> usize {
         self.width * self.element_bytes()
+    }
+
+    /// Bytes of the whole tightly packed level 0, returning `None` on `usize` overflow.
+    pub fn checked_total_bytes(&self) -> Option<usize> {
+        self.checked_row_bytes()?
+            .checked_mul(self.height.max(1))?
+            .checked_mul(self.depth.max(1))
     }
 
     /// Bytes of the whole tightly packed level 0.
@@ -117,6 +129,7 @@ impl ArrayDesc {
         if self.width == 0 || !matches!(self.channels, 1 | 2 | 4) {
             return Err(invalid_value());
         }
+        let _ = self.checked_total_bytes().ok_or_else(invalid_value)?;
         // A cubemap has square faces and 6 (or 6 x layers) of them, as cuArray3DCreate requires.
         if self.cubemap
             && (self.width != self.height

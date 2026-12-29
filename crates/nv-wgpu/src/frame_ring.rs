@@ -1,10 +1,10 @@
 //! Reusable multi-buffered CUDA <-> `wgpu` shared frame ring with timeline sync.
 //!
 //! Why: Real-time CUDA/OptiX viewports presenting through `wgpu` (such as `nv-demo` and
-//! interactive studios) all need the same zero-copy ring buffer pattern: 2–3 256-byte
+//! interactive studios) all need the same zero-copy ring buffer pattern: 2–8 256-byte
 //! row-aligned [`SharedBuffer`] slots synchronized by a single monotonic timeline
-//! [`InteropSemaphore`], generation-tagged [`FrameTicket`]s so post-resize stale frames
-//! are safely rejected, and bounded panic-free [`SharedFrameRing::drain`] /
+//! [`InteropSemaphore`], generation-tagged [`FrameTicket`]s so post-resize or overwritten
+//! frames are safely rejected, and bounded panic-free [`SharedFrameRing::drain`] /
 //! [`SharedFrameRing::resize`] transitions.
 //!
 //! How it works:
@@ -13,28 +13,39 @@
 //!    stalls in steady state), and yields a [`CudaWriteSlot`] borrowing the slot's
 //!    [`SharedBuffer`].
 //! 2. After launching CUDA/OptiX kernels into [`CudaWriteSlot::cu_deviceptr`], the caller
-//!    calls [`CudaWriteSlot::submit`], which signals the timeline semaphore from the CUDA
-//!    stream and returns a `Copy` [`FrameTicket`]. Dropping [`CudaWriteSlot`] without
-//!    calling `submit` leaves the ring cursor and timeline untouched.
+//!    calls [`CudaWriteSlot::submit`], which monotonically reserves the next timeline value,
+//!    signals the timeline semaphore from the CUDA stream, and returns a `Copy`
+//!    [`FrameTicket`]. Dropping [`CudaWriteSlot`] without calling `submit` leaves the ring
+//!    cursor and timeline untouched.
 //! 3. On the `wgpu` side, [`SharedFrameRing::copy_to_texture`] (or the general
-//!    [`SharedFrameRing::present_to_wgpu_with`]) validates [`FrameTicket::generation`],
-//!    stages the CUDA wait and a new `wgpu`-done timeline signal on `wgpu::Queue`, submits
-//!    a single command encoder, and records the new `wgpu`-done value on that slot.
+//!    [`SharedFrameRing::present_to_wgpu_with`]) validates that `ctx` matches the ring's
+//!    owning device/CUDA context, verifies [`FrameTicket`] generation, slot sequence, and
+//!    layout, stages the CUDA wait and a monotonically reserved `wgpu`-done timeline signal
+//!    on `wgpu::Queue`, submits a single command encoder, and records the new `wgpu`-done
+//!    value on that slot.
 //! 4. On viewport resize, [`SharedFrameRing::resize`] validates the new layout first,
-//!    drains in-flight GPU work with a bounded timeout, drops old VRAM before allocating
-//!    replacement slots (avoiding 2× peak VRAM), and increments [`SharedFrameRing::generation`].
+//!    drains in-flight GPU work within a single bounded deadline, drops old VRAM before
+//!    allocating replacement slots (avoiding 2× peak VRAM), and increments
+//!    [`SharedFrameRing::generation`].
+//! 5. [`SharedFrameRing::drop`] performs a bounded host drain of the timeline semaphore and
+//!    latest `wgpu` submission before tearing down the [`SharedBuffer`] slots (skipping
+//!    blocking waits when unwinding, recording failures to `nv_cuda_ext::teardown`).
 //!
 //! Uses [`InteropContext`], [`SharedBuffer`], [`InteropSemaphore`], and [`crate::format`].
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ash::vk;
-use cuda_core::Stream;
+use cuda_core::{Context, Stream};
+use nv_cuda_ext::teardown::{self, Library};
 
 use crate::InteropContext;
+use crate::VULKAN_SUBMIT_TIMEOUT;
 use crate::buffer::{SharedBuffer, SharedBufferDescriptor, validate_buffer_descriptor};
 use crate::error::{Error, Result};
 use crate::format::aligned_row_pitch;
+use crate::platform::{TEARDOWN_STEP_FAILED, record_drop_failure, wait_for_submission};
 use crate::sync::InteropSemaphore;
 
 /// Minimum ring depth (double-buffered so CUDA and `wgpu` can overlap).
@@ -102,7 +113,7 @@ pub struct FrameRingLayout {
     pub row_pitch: u32,
     /// Total byte size of each shared slot buffer (`row_pitch * height`).
     pub byte_size: u64,
-    /// Number of ring slots.
+    /// Number of allocated ring slots (`0` only after a failed resize allocation).
     pub depth: usize,
 }
 
@@ -137,32 +148,71 @@ pub fn validate_frame_ring_descriptor(desc: &FrameRingDescriptor) -> Result<Fram
     })
 }
 
-/// Copyable handle identifying one CUDA-produced frame inside a [`SharedFrameRing`].
+/// Copyable, read-only handle identifying one CUDA-produced frame inside a [`SharedFrameRing`].
 ///
 /// Pass this to [`SharedFrameRing::copy_to_texture`] or
-/// [`SharedFrameRing::present_to_wgpu_with`]. If the ring has been resized since the
-/// ticket was created, [`SharedFrameRing::is_current`] returns `false` and presentation
-/// rejects it with [`Error::InvalidInput`] instead of reading mismatched memory.
+/// [`SharedFrameRing::present_to_wgpu_with`]. If the ring has been resized or the slot has
+/// been overwritten by a newer CUDA frame since this ticket was created,
+/// [`SharedFrameRing::is_current`] returns `false` and presentation rejects it with
+/// [`Error::InvalidInput`] instead of reading mismatched or racing memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameTicket {
-    /// Index of the ring slot written by CUDA.
-    pub slot_index: usize,
-    /// Ring generation at the time this frame was produced.
-    pub generation: u64,
-    /// Timeline semaphore value signaled by the CUDA stream when writes finish.
-    pub cuda_done_value: u64,
-    /// Frame width in pixels.
-    pub width: u32,
-    /// Frame height in pixels.
-    pub height: u32,
-    /// Row stride in bytes (256-byte aligned).
-    pub row_pitch: u32,
-    /// Pixel format.
-    pub format: wgpu::TextureFormat,
+    slot_index: usize,
+    generation: u64,
+    cuda_done_value: u64,
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+    format: wgpu::TextureFormat,
 }
 
-/// Pure scheduling state machine separated from GPU handles so wraparound, timeline
-/// monotonicity, and generation invalidation can be exhaustively unit-tested on any host.
+impl FrameTicket {
+    /// Index of the ring slot written by CUDA.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self.slot_index
+    }
+
+    /// Ring generation at the time this frame was produced.
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// Timeline semaphore value signaled by the CUDA stream when writes finish.
+    #[must_use]
+    pub const fn cuda_done_value(self) -> u64 {
+        self.cuda_done_value
+    }
+
+    /// Frame width in pixels.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        self.width
+    }
+
+    /// Frame height in pixels.
+    #[must_use]
+    pub const fn height(self) -> u32 {
+        self.height
+    }
+
+    /// Row stride in bytes (256-byte aligned).
+    #[must_use]
+    pub const fn row_pitch(self) -> u32 {
+        self.row_pitch
+    }
+
+    /// Pixel format.
+    #[must_use]
+    pub const fn format(self) -> wgpu::TextureFormat {
+        self.format
+    }
+}
+
+/// Pure scheduling state machine separated from GPU handles so wraparound, failed-signal
+/// timeline monotonicity, slot-overwrite invalidation, and generation transitions can be
+/// exhaustively unit-tested on any host.
 #[derive(Clone, Debug)]
 struct RingScheduler {
     depth: usize,
@@ -170,6 +220,7 @@ struct RingScheduler {
     cursor: usize,
     next_timeline: u64,
     highest_submitted: u64,
+    slot_cuda_done: Vec<u64>,
     slot_wgpu_done: Vec<u64>,
 }
 
@@ -181,52 +232,66 @@ impl RingScheduler {
             cursor: 0,
             next_timeline: 1,
             highest_submitted: 0,
+            slot_cuda_done: vec![0; depth],
             slot_wgpu_done: vec![0; depth],
         }
     }
 
-    fn peek_next_cuda(&self) -> Result<(usize, u64, u64)> {
+    fn peek_next_cuda(&self) -> Result<(usize, u64)> {
         if self.depth == 0 || self.slot_wgpu_done.len() != self.depth {
             return Err(Error::InvalidInput("frame ring has no allocated slots"));
         }
         let slot_index = self.cursor % self.depth;
         let wait_wgpu_done = self.slot_wgpu_done[slot_index];
-        let signal_value = self.next_timeline;
-        // Ensure a subsequent allocation cannot overflow u64.
-        let _ = signal_value
+        // Verify a timeline value is available before handing out the slot.
+        let _ = self
+            .next_timeline
             .checked_add(1)
             .ok_or(Error::InvalidInput("frame ring timeline value overflow"))?;
-        Ok((slot_index, wait_wgpu_done, signal_value))
+        Ok((slot_index, wait_wgpu_done))
     }
 
-    fn commit_cuda(&mut self, signal_value: u64) {
+    /// Monotonically consumes the next timeline value *before* calling `InteropSemaphore`
+    /// signal/stage APIs so a failed signal (which still advances `InteropSemaphore::last_signal`)
+    /// never leaves `next_timeline` behind and permanently wedged.
+    fn reserve_timeline(&mut self) -> Result<u64> {
+        let value = self.next_timeline;
+        self.next_timeline = value
+            .checked_add(1)
+            .ok_or(Error::InvalidInput("frame ring timeline value overflow"))?;
+        Ok(value)
+    }
+
+    fn commit_cuda(&mut self, slot_index: usize, signal_value: u64) {
+        self.slot_cuda_done[slot_index] = signal_value;
         self.cursor = self.cursor.wrapping_add(1);
-        self.next_timeline = signal_value + 1;
         if signal_value > self.highest_submitted {
             self.highest_submitted = signal_value;
         }
     }
 
-    fn is_current(&self, ticket: FrameTicket) -> bool {
-        ticket.generation == self.generation && ticket.slot_index < self.depth
+    fn is_current(&self, ticket: FrameTicket, layout: FrameRingLayout) -> bool {
+        ticket.generation == self.generation
+            && ticket.slot_index < self.depth
+            && ticket.cuda_done_value > 0
+            && self.slot_cuda_done[ticket.slot_index] == ticket.cuda_done_value
+            && ticket.width == layout.width
+            && ticket.height == layout.height
+            && ticket.row_pitch == layout.row_pitch
+            && ticket.format == layout.format
     }
 
-    fn reserve_wgpu_signal(&self, ticket: FrameTicket) -> Result<u64> {
-        if !self.is_current(ticket) {
+    fn validate_ticket(&self, ticket: FrameTicket, layout: FrameRingLayout) -> Result<()> {
+        if !self.is_current(ticket, layout) {
             return Err(Error::InvalidInput(
-                "stale frame ticket does not match active frame ring generation",
+                "stale or mismatched frame ticket for active frame ring slot",
             ));
         }
-        let signal_value = self.next_timeline;
-        let _ = signal_value
-            .checked_add(1)
-            .ok_or(Error::InvalidInput("frame ring timeline value overflow"))?;
-        Ok(signal_value)
+        Ok(())
     }
 
     fn commit_wgpu(&mut self, slot_index: usize, signal_value: u64) {
         self.slot_wgpu_done[slot_index] = signal_value;
-        self.next_timeline = signal_value + 1;
         if signal_value > self.highest_submitted {
             self.highest_submitted = signal_value;
         }
@@ -236,6 +301,8 @@ impl RingScheduler {
         self.depth = new_depth;
         self.generation = self.generation.saturating_add(1);
         self.cursor = 0;
+        self.slot_cuda_done.clear();
+        self.slot_cuda_done.resize(new_depth, 0);
         self.slot_wgpu_done.clear();
         self.slot_wgpu_done.resize(new_depth, 0);
     }
@@ -249,7 +316,6 @@ impl RingScheduler {
 pub struct CudaWriteSlot<'a> {
     ring: &'a mut SharedFrameRing,
     slot_index: usize,
-    signal_value: u64,
 }
 
 impl CudaWriteSlot<'_> {
@@ -292,15 +358,21 @@ impl CudaWriteSlot<'_> {
     /// Signals the ring's timeline semaphore on `stream` and commits this frame, returning
     /// a [`FrameTicket`] to hand to `wgpu`.
     pub fn submit(self, stream: &Stream) -> Result<FrameTicket> {
-        self.ring
-            .semaphore
-            .signal_from_cuda(stream, self.signal_value)?;
-        self.ring.sched.commit_cuda(self.signal_value);
+        if !nv_cuda_ext::same_context(stream.context(), &self.ring.cuda_ctx) {
+            return Err(Error::InvalidInput(
+                "CUDA stream context does not match SharedFrameRing owning context",
+            ));
+        }
+        // Consume the timeline value before signaling so a failed signal (which still advances
+        // `InteropSemaphore::last_signal`) never wedges subsequent submissions.
+        let signal_value = self.ring.sched.reserve_timeline()?;
+        self.ring.semaphore.signal_from_cuda(stream, signal_value)?;
+        self.ring.sched.commit_cuda(self.slot_index, signal_value);
         let layout = self.ring.layout;
         Ok(FrameTicket {
             slot_index: self.slot_index,
             generation: self.ring.sched.generation,
-            cuda_done_value: self.signal_value,
+            cuda_done_value: signal_value,
             width: layout.width,
             height: layout.height,
             row_pitch: layout.row_pitch,
@@ -310,14 +382,52 @@ impl CudaWriteSlot<'_> {
 }
 
 /// Multi-buffered zero-copy CUDA <-> `wgpu` shared frame ring with timeline synchronization.
+///
+/// Field drop order: `Drop::drop` drains in-flight GPU work first; additionally `semaphore` is
+/// declared before `slots` and `device` last so native sync finishes before slot allocations
+/// are destroyed.
 pub struct SharedFrameRing {
     label: Option<String>,
     usage: wgpu::BufferUsages,
+    desired_depth: usize,
     layout: FrameRingLayout,
-    slots: Vec<SharedBuffer>,
-    semaphore: InteropSemaphore,
     sched: RingScheduler,
     last_submission: Option<wgpu::SubmissionIndex>,
+    semaphore: InteropSemaphore,
+    slots: Vec<SharedBuffer>,
+    cuda_ctx: Arc<Context>,
+    device: wgpu::Device,
+}
+
+impl Drop for SharedFrameRing {
+    fn drop(&mut self) {
+        let has_work = self.sched.highest_submitted > 0 || self.last_submission.is_some();
+        if !has_work {
+            return;
+        }
+        if std::thread::panicking() {
+            teardown::record(
+                Library::NvWgpu,
+                "SharedFrameRing::drop",
+                TEARDOWN_STEP_FAILED,
+            );
+            return;
+        }
+        if self.sched.highest_submitted > 0 {
+            let timeout_ns = u64::try_from(VULKAN_SUBMIT_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+            if let Err(err) = self
+                .semaphore
+                .wait_on_host(self.sched.highest_submitted, timeout_ns)
+            {
+                record_drop_failure("SharedFrameRing::drop(wait_on_host)", &err);
+            }
+        }
+        wait_for_submission(
+            &self.device,
+            self.last_submission.take(),
+            "SharedFrameRing::drop(wait_submission)",
+        );
+    }
 }
 
 impl SharedFrameRing {
@@ -335,11 +445,14 @@ impl SharedFrameRing {
         Ok(Self {
             label: desc.label.clone(),
             usage: desc.usage,
+            desired_depth: layout.depth,
             layout,
-            slots,
-            semaphore,
             sched: RingScheduler::new(layout.depth),
             last_submission: None,
+            semaphore,
+            slots,
+            cuda_ctx: ctx.cuda_context().clone(),
+            device: ctx.device().clone(),
         })
     }
 
@@ -362,10 +475,30 @@ impl SharedFrameRing {
         Ok(slots)
     }
 
+    fn check_ctx(&self, ctx: &InteropContext) -> Result<()> {
+        if ctx.device() != &self.device
+            || !nv_cuda_ext::same_context(ctx.cuda_context(), &self.cuda_ctx)
+        {
+            return Err(Error::InvalidInput(
+                "InteropContext does not match SharedFrameRing owning device/context",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the validated frame layout (width, height, format, aligned row pitch, byte size).
+    ///
+    /// Note: `layout().depth` is `0` if a previous [`Self::resize`] failed during allocation
+    /// (check [`Self::is_allocated`]).
     #[must_use]
     pub const fn layout(&self) -> FrameRingLayout {
         self.layout
+    }
+
+    /// Returns `true` when the ring's backing slot buffers are currently allocated.
+    #[must_use]
+    pub fn is_allocated(&self) -> bool {
+        !self.slots.is_empty()
     }
 
     /// Returns the current monotonic generation counter (incremented on every reallocation).
@@ -380,10 +513,11 @@ impl SharedFrameRing {
         self.slots.len()
     }
 
-    /// Returns `true` if `ticket` belongs to the active generation and a live slot.
+    /// Returns `true` if `ticket` belongs to the active generation, matches the slot's latest
+    /// CUDA submission (not overwritten on wraparound), and matches the active frame layout.
     #[must_use]
     pub fn is_current(&self, ticket: FrameTicket) -> bool {
-        self.sched.is_current(ticket) && ticket.slot_index < self.slots.len()
+        self.sched.is_current(ticket, self.layout) && ticket.slot_index < self.slots.len()
     }
 
     /// Returns a reference to the underlying timeline [`InteropSemaphore`].
@@ -403,7 +537,12 @@ impl SharedFrameRing {
     /// If `wgpu` previously consumed this slot, emits a GPU-side `wait_in_cuda` on `stream`
     /// so CUDA will not overwrite bytes that `wgpu` is still reading (zero host stalls).
     pub fn acquire_for_cuda(&mut self, stream: &Stream) -> Result<CudaWriteSlot<'_>> {
-        let (slot_index, wait_wgpu_done, signal_value) = self.sched.peek_next_cuda()?;
+        if !nv_cuda_ext::same_context(stream.context(), &self.cuda_ctx) {
+            return Err(Error::InvalidInput(
+                "CUDA stream context does not match SharedFrameRing owning context",
+            ));
+        }
+        let (slot_index, wait_wgpu_done) = self.sched.peek_next_cuda()?;
         if slot_index >= self.slots.len() {
             return Err(Error::InvalidInput("frame ring has no allocated slots"));
         }
@@ -413,7 +552,6 @@ impl SharedFrameRing {
         Ok(CudaWriteSlot {
             ring: self,
             slot_index,
-            signal_value,
         })
     }
 
@@ -421,7 +559,8 @@ impl SharedFrameRing {
     /// wait and a new `wgpu`-done timeline signal on `ctx.queue()`, recording user commands
     /// into a single `wgpu::CommandEncoder`, and submitting it.
     ///
-    /// Rejects stale tickets from previous generations with [`Error::InvalidInput`].
+    /// Rejects stale, overwritten, or mismatched tickets and foreign `InteropContext`s with
+    /// [`Error::InvalidInput`].
     pub fn present_to_wgpu_with<F, R>(
         &mut self,
         ctx: &InteropContext,
@@ -431,13 +570,14 @@ impl SharedFrameRing {
     where
         F: FnOnce(&SharedBuffer, &mut wgpu::CommandEncoder) -> R,
     {
+        self.check_ctx(ctx)?;
         if ctx.is_device_lost() {
             return Err(Error::Vulkan {
                 call: "SharedFrameRing::present_to_wgpu_with",
                 code: vk::Result::ERROR_DEVICE_LOST,
             });
         }
-        let wgpu_signal = self.sched.reserve_wgpu_signal(ticket)?;
+        self.sched.validate_ticket(ticket, self.layout)?;
         let slot = self
             .slots
             .get(ticket.slot_index)
@@ -452,12 +592,15 @@ impl SharedFrameRing {
         let result = encode(slot, &mut encoder);
         let cmd = encoder.finish();
 
-        // Stage wait + signal immediately around `queue.submit` so no fallible step sits
-        // between staging and submission. If staging the signal fails, unstage the wait.
+        // Reserve the timeline value before staging so a failed signal or panicking submit never
+        // desynchronizes `sched.next_timeline` from `InteropSemaphore::last_signal`.
+        let wgpu_signal = self.sched.reserve_timeline()?;
         self.semaphore
             .stage_wait_in_wgpu(queue, ticket.cuda_done_value)?;
         if let Err(err) = self.semaphore.stage_signal_in_wgpu(queue, wgpu_signal) {
-            let _ = self.semaphore.unstage_wait_in_wgpu(queue);
+            if let Err(uerr) = self.semaphore.unstage_wait_in_wgpu(queue) {
+                record_drop_failure("SharedFrameRing::unstage_wait", &uerr);
+            }
             return Err(err);
         }
 
@@ -470,7 +613,8 @@ impl SharedFrameRing {
     /// Copies the 256-byte-aligned frame buffer referenced by `ticket` into `dst` on `ctx.queue()`,
     /// synchronized via the ring's timeline semaphore.
     ///
-    /// Validates that `dst` matches `ticket`'s dimensions and pixel format before submitting.
+    /// Validates that `dst` is a 2D single-sample `COPY_DST` texture matching `ticket`'s
+    /// dimensions and pixel format before submitting.
     pub fn copy_to_texture(
         &mut self,
         ctx: &InteropContext,
@@ -478,6 +622,21 @@ impl SharedFrameRing {
         dst: &wgpu::Texture,
     ) -> Result<wgpu::SubmissionIndex> {
         let dst_size = dst.size();
+        if dst.dimension() != wgpu::TextureDimension::D2 {
+            return Err(Error::InvalidInput(
+                "destination texture must have TextureDimension::D2",
+            ));
+        }
+        if dst.sample_count() != 1 {
+            return Err(Error::InvalidInput(
+                "destination texture must have sample_count == 1",
+            ));
+        }
+        if !dst.usage().contains(wgpu::TextureUsages::COPY_DST) {
+            return Err(Error::InvalidInput(
+                "destination texture must include TextureUsages::COPY_DST",
+            ));
+        }
         if dst_size.width != ticket.width || dst_size.height != ticket.height {
             return Err(Error::InvalidInput(
                 "destination texture dimensions do not match frame ticket",
@@ -514,21 +673,26 @@ impl SharedFrameRing {
         Ok(sub_idx)
     }
 
-    /// Bounded, panic-free drain waiting for all submitted CUDA and `wgpu` work on this ring.
+    /// Bounded, panic-free drain waiting for all submitted CUDA and `wgpu` work on this ring
+    /// within a single combined `timeout` budget.
     pub fn drain(&mut self, ctx: &InteropContext, timeout: Duration) -> Result<()> {
+        self.check_ctx(ctx)?;
         if ctx.is_device_lost() {
             return Err(Error::Vulkan {
                 call: "SharedFrameRing::drain",
                 code: vk::Result::ERROR_DEVICE_LOST,
             });
         }
+        let deadline = Instant::now() + timeout;
         if self.sched.highest_submitted > 0 {
             let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
             self.semaphore
                 .wait_on_host(self.sched.highest_submitted, timeout_ns)?;
         }
-        if let Some(sub_idx) = self.last_submission.take() {
-            ctx.wait_submission(Some(sub_idx), timeout, "SharedFrameRing::drain")?;
+        if let Some(sub_idx) = self.last_submission.clone() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ctx.wait_submission(Some(sub_idx), remaining, "SharedFrameRing::drain")?;
+            self.last_submission = None;
         }
         Ok(())
     }
@@ -548,6 +712,7 @@ impl SharedFrameRing {
         format: wgpu::TextureFormat,
         drain_timeout: Duration,
     ) -> Result<bool> {
+        self.check_ctx(ctx)?;
         if self.layout.width == width
             && self.layout.height == height
             && self.layout.format == format
@@ -556,13 +721,12 @@ impl SharedFrameRing {
             return Ok(false);
         }
 
-        let target_depth = self.layout.depth;
         let new_desc = FrameRingDescriptor {
             label: self.label.clone(),
             width,
             height,
             format,
-            depth: target_depth,
+            depth: self.desired_depth,
             usage: self.usage,
         };
         let new_layout = validate_frame_ring_descriptor(&new_desc)?;
@@ -570,14 +734,17 @@ impl SharedFrameRing {
         self.drain(ctx, drain_timeout)?;
 
         // Drop old allocations before creating replacements so peak VRAM stays 1x.
-        // Bump generation immediately so any stale ticket is rejected even if reallocation fails.
+        // Bump generation and zero `layout.depth` immediately so stale tickets are rejected
+        // and `layout().depth` accurately reflects `0` if replacement allocation fails.
         self.slots.clear();
+        self.layout.depth = 0;
         self.sched.bump_generation_after_drain(0);
 
         let new_slots = Self::allocate_slots(ctx, self.label.as_deref(), new_layout, self.usage)?;
         self.layout = new_layout;
         self.slots = new_slots;
         self.sched.depth = new_layout.depth;
+        self.sched.slot_cuda_done.resize(new_layout.depth, 0);
         self.sched.slot_wgpu_done.resize(new_layout.depth, 0);
         Ok(true)
     }
@@ -586,6 +753,17 @@ impl SharedFrameRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_layout(depth: usize) -> FrameRingLayout {
+        FrameRingLayout {
+            width: 64,
+            height: 64,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            row_pitch: 256,
+            byte_size: 256 * 64,
+            depth,
+        }
+    }
 
     #[test]
     fn descriptor_validation_rejects_bad_depth_dimensions_format_and_usage() {
@@ -650,7 +828,8 @@ mod tests {
     }
 
     #[test]
-    fn ring_scheduler_tracks_wraparound_monotonic_timeline_and_generations() {
+    fn ring_scheduler_tracks_wraparound_failed_signals_overwrites_and_generations() {
+        let layout = test_layout(3);
         let mut sched = RingScheduler::new(3);
         assert_eq!(sched.generation, 1);
 
@@ -659,45 +838,73 @@ mod tests {
         let mut first_ticket = None;
 
         for frame in 0..6u32 {
-            let (slot, wait_val, cuda_sig) = sched.peek_next_cuda().expect("peek");
+            let (slot, wait_val) = sched.peek_next_cuda().expect("peek");
             assert_eq!(slot, (frame as usize) % 3);
             assert_eq!(
                 wait_val, last_wgpu_signals[slot],
                 "CUDA must wait on prior wgpu completion for slot {slot}"
             );
-            sched.commit_cuda(cuda_sig);
+            let cuda_sig = sched.reserve_timeline().expect("reserve cuda");
+            sched.commit_cuda(slot, cuda_sig);
 
             let ticket = FrameTicket {
                 slot_index: slot,
                 generation: sched.generation,
                 cuda_done_value: cuda_sig,
-                width: 64,
-                height: 64,
-                row_pitch: 256,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                width: layout.width,
+                height: layout.height,
+                row_pitch: layout.row_pitch,
+                format: layout.format,
             };
             if frame == 0 {
                 first_ticket = Some(ticket);
             }
-            assert!(sched.is_current(ticket));
-            let wgpu_sig = sched.reserve_wgpu_signal(ticket).expect("reserve wgpu");
+            assert!(sched.is_current(ticket, layout));
+            sched.validate_ticket(ticket, layout).expect("valid ticket");
+            let wgpu_sig = sched.reserve_timeline().expect("reserve wgpu");
             assert!(wgpu_sig > cuda_sig);
             sched.commit_wgpu(slot, wgpu_sig);
             last_wgpu_signals[slot] = wgpu_sig;
         }
 
-        // Unsubmitted peek must not advance cursor or timeline.
-        let (slot_a, _, sig_a) = sched.peek_next_cuda().expect("peek a");
-        let (slot_b, _, sig_b) = sched.peek_next_cuda().expect("peek b");
-        assert_eq!((slot_a, sig_a), (slot_b, sig_b));
+        // Ticket 0 was overwritten on frame 3 (same slot 0, newer cuda_done_value) -> must be stale!
+        let overwritten = first_ticket.expect("ticket 0");
+        assert!(!sched.is_current(overwritten, layout));
+        assert!(matches!(
+            sched.validate_ticket(overwritten, layout),
+            Err(Error::InvalidInput(_))
+        ));
 
-        // Bumping generation invalidates prior tickets.
-        let old_ticket = first_ticket.expect("ticket 0");
+        // Failed signal consumes a timeline value monotonically without wedging the next attempt.
+        let failed_val = sched.reserve_timeline().expect("failed signal value");
+        let next_val = sched.reserve_timeline().expect("next signal value");
+        assert_eq!(next_val, failed_val + 1);
+
+        // Unsubmitted peek must not advance cursor or timeline.
+        let (slot_a, _) = sched.peek_next_cuda().expect("peek a");
+        let (slot_b, _) = sched.peek_next_cuda().expect("peek b");
+        assert_eq!(slot_a, slot_b);
+
+        // Bumping generation invalidates every active slot's ticket.
+        let active_slot = slot_a;
+        let active_sig = sched.reserve_timeline().expect("active sig");
+        sched.commit_cuda(active_slot, active_sig);
+        let active_ticket = FrameTicket {
+            slot_index: active_slot,
+            generation: sched.generation,
+            cuda_done_value: active_sig,
+            width: layout.width,
+            height: layout.height,
+            row_pitch: layout.row_pitch,
+            format: layout.format,
+        };
+        assert!(sched.is_current(active_ticket, layout));
+
         sched.bump_generation_after_drain(3);
         assert_eq!(sched.generation, 2);
-        assert!(!sched.is_current(old_ticket));
+        assert!(!sched.is_current(active_ticket, layout));
         assert!(matches!(
-            sched.reserve_wgpu_signal(old_ticket),
+            sched.validate_ticket(active_ticket, layout),
             Err(Error::InvalidInput(_))
         ));
     }
@@ -707,7 +914,6 @@ mod tests {
     fn gpu_frame_ring_roundtrip_and_resize() {
         use std::future::Future;
         use std::pin::pin;
-        use std::sync::Arc;
         use std::task::{Context as TaskContext, Poll, Wake, Waker};
         use std::thread::Thread;
 
@@ -756,6 +962,7 @@ mod tests {
         let mut ring = SharedFrameRing::new(&ctx, &desc).expect("create ring");
         assert_eq!(ring.generation(), 1);
         assert_eq!(ring.depth(), 3);
+        assert!(ring.is_allocated());
         assert_eq!(ring.layout().row_pitch, 512);
 
         let dst_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
@@ -791,6 +998,7 @@ mod tests {
             assert_eq!(rc, cuda_bindings::cudaError_enum_CUDA_SUCCESS);
             let ticket = write.submit(&stream).expect("submit cuda slot");
             assert!(ring.is_current(ticket));
+            assert_eq!(ticket.width(), 100);
             stale_ticket = Some(ticket);
             ring.copy_to_texture(&ctx, ticket, &dst_tex)
                 .expect("copy to texture");

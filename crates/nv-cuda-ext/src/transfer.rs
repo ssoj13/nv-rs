@@ -179,7 +179,9 @@ impl TransferPool {
 impl Drop for TransferPool {
     fn drop(&mut self) {
         if self.used != 0 {
-            let _ = self.drain();
+            if let Err(err) = self.drain() {
+                self.stream.context().record_err::<()>(Err(err));
+            }
             for slot in self.slots.drain(..self.used) {
                 // Neither the stream nor the context confirmed completion.
                 std::mem::forget(slot);
@@ -317,8 +319,10 @@ impl<'a> Batch<'_, 'a> {
 
 impl Drop for Batch<'_, '_> {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.complete();
+        if !self.finished
+            && let Err(err) = self.complete()
+        {
+            self.pool.stream.context().record_err::<()>(Err(err));
         }
     }
 }

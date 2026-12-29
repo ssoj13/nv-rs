@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use cuda_core::{Context, DeviceBuffer, DeviceBufferView};
+use cuda_core::{Context, DeviceBuffer, DeviceBufferView, RawDeviceBuffer};
 
 /// Read-only CUDA device memory span accepted by native wrapper operations (`DeviceBuffer<T>`,
 /// `DeviceBufferView<'_, T>`, `&T`, `&mut T`, `Arc<T>`, and vetted wrapper types such as
@@ -49,6 +49,12 @@ pub unsafe trait DeviceSpan {
     fn cu_deviceptr(&self) -> cuda_bindings::CUdeviceptr;
     /// Extent of the device memory region in bytes.
     fn num_bytes(&self) -> usize;
+    /// Underlying `cuda-core` allocation handle when backed by a `DeviceBuffer` or
+    /// `DeviceBufferView`, enabling completion leases ([`crate::lease::enqueue_leased`])
+    /// and exclusive write leases.
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        None
+    }
 }
 
 /// Exclusively owned, writable CUDA device memory span (`DeviceBuffer<T>`, `&mut` of a mutable
@@ -101,6 +107,10 @@ unsafe impl<T> DeviceSpan for DeviceBuffer<T> {
     fn num_bytes(&self) -> usize {
         DeviceBuffer::num_bytes(self)
     }
+
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        Some(DeviceBuffer::storage(self))
+    }
 }
 
 // SAFETY: `DeviceBuffer<T>` exclusively owns its device allocation.
@@ -120,6 +130,10 @@ unsafe impl<T> DeviceSpan for DeviceBufferView<'_, T> {
     fn num_bytes(&self) -> usize {
         DeviceBufferView::num_bytes(self)
     }
+
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        Some(DeviceBufferView::storage(self))
+    }
 }
 
 // SAFETY: Delegates directly to `T: DeviceSpan`.
@@ -135,6 +149,10 @@ unsafe impl<T: DeviceSpan + ?Sized> DeviceSpan for &T {
     fn num_bytes(&self) -> usize {
         (**self).num_bytes()
     }
+
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        (**self).raw_storage()
+    }
 }
 
 // SAFETY: Delegates directly to `T: DeviceSpan`.
@@ -149,6 +167,10 @@ unsafe impl<T: DeviceSpan + ?Sized> DeviceSpan for &mut T {
 
     fn num_bytes(&self) -> usize {
         (**self).num_bytes()
+    }
+
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        (**self).raw_storage()
     }
 }
 
@@ -167,6 +189,10 @@ unsafe impl<T: DeviceSpan + ?Sized> DeviceSpan for Arc<T> {
 
     fn num_bytes(&self) -> usize {
         (**self).num_bytes()
+    }
+
+    fn raw_storage(&self) -> Option<&RawDeviceBuffer> {
+        (**self).raw_storage()
     }
 }
 

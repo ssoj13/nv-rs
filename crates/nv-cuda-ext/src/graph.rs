@@ -54,6 +54,9 @@ struct GraphOwner {
     /// True once any conditional node has been added to this graph tree (CUDA forbids using a
     /// graph containing conditional nodes as a child graph in `cuGraphAddChildGraphNode`).
     has_conditionals: AtomicBool,
+    /// True while `CaptureGuard` has an active `cuStreamBeginCaptureToGraph` session on this
+    /// graph tree, rejecting concurrent edits or instantiation from sibling handles.
+    capturing: AtomicBool,
 }
 
 // SAFETY: `CUgraph` is a driver handle destroyed exclusively by this owner and serialized by `lock`.
@@ -64,6 +67,14 @@ unsafe impl Sync for GraphOwner {}
 impl GraphOwner {
     fn lock_graph(&self) -> std::sync::MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_graph_idle(&self) -> Result<std::sync::MutexGuard<'_, ()>, DriverError> {
+        let guard = self.lock_graph();
+        if self.capturing.load(Ordering::Acquire) {
+            return Err(invalid_value());
+        }
+        Ok(guard)
     }
 
     fn retain_event(&self, event: &Arc<Event>) {
@@ -353,6 +364,7 @@ impl Graph {
             retained_buffers: Mutex::new(Vec::new()),
             retained_modules: Mutex::new(Vec::new()),
             has_conditionals: AtomicBool::new(false),
+            capturing: AtomicBool::new(false),
         });
         Ok(Self {
             raw,
@@ -395,7 +407,7 @@ impl Graph {
 
     /// Adds an empty synchronization node (`cuGraphAddEmptyNode`).
     pub fn add_empty_node(&self, deps: &[GraphNode]) -> Result<GraphNode, DriverError> {
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: `self.raw` is a live graph; `deps_ptr` is valid for `deps.len()` entries.
@@ -428,6 +440,11 @@ impl Graph {
         } else {
             (child.owner.lock_graph(), self.owner.lock_graph())
         };
+        if self.owner.capturing.load(Ordering::Acquire)
+            || child.owner.capturing.load(Ordering::Acquire)
+        {
+            return Err(invalid_value());
+        }
         if child.owner.has_conditionals.load(Ordering::Acquire) {
             return Err(invalid_value());
         }
@@ -468,7 +485,7 @@ impl Graph {
         if self.is_conditional_body || !same_context(&self.owner.ctx, event.context()) {
             return Err(invalid_value());
         }
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: `self.raw` is live and `event` is retained on `self.owner` before returning.
@@ -498,7 +515,7 @@ impl Graph {
         if self.is_conditional_body {
             return Err(invalid_value());
         }
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: `self.raw` is live and `event` is retained on `self.owner` before returning.
@@ -528,7 +545,7 @@ impl Graph {
         if from.is_empty() {
             return Ok(());
         }
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         // SAFETY: `from` and `to` have equal non-zero length and `GraphNode` is repr(transparent).
         unsafe {
@@ -553,7 +570,7 @@ impl Graph {
         &self,
         default_value: Option<u32>,
     ) -> Result<ConditionalHandle, DriverError> {
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         let cu_ctx = self.current_cu_ctx()?;
         let (val, flags) = match default_value {
             Some(v) => (v, sys::CU_GRAPH_COND_ASSIGN_DEFAULT),
@@ -584,7 +601,7 @@ impl Graph {
         if !self.owner.owns_handle(handle.raw) {
             return Err(invalid_value());
         }
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         let cu_ctx = self.current_cu_ctx()?;
         let (cond_type, size) = kind.raw_and_size()?;
 
@@ -653,7 +670,7 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_KERNEL_NODE_PARAMS,
     ) -> Result<GraphNode, DriverError> {
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
@@ -675,7 +692,7 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_MEMCPY3D,
     ) -> Result<GraphNode, DriverError> {
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         let cu_ctx = self.current_cu_ctx()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
@@ -704,7 +721,7 @@ impl Graph {
         deps: &[GraphNode],
         params: &sys::CUDA_MEMSET_NODE_PARAMS,
     ) -> Result<GraphNode, DriverError> {
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         let cu_ctx = self.current_cu_ctx()?;
         let mut node: sys::CUgraphNode = std::ptr::null_mut();
         // SAFETY: upheld by caller contract.
@@ -738,7 +755,7 @@ impl Graph {
         if !same_context(&self.owner.ctx, stream.context()) || stream.cu_stream().is_null() {
             return Err(invalid_value());
         }
-        let guard = self.owner.lock_graph();
+        let guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         // SAFETY: `stream` is non-legacy and belongs to the same bound context as `self.raw`.
         unsafe {
@@ -752,6 +769,7 @@ impl Graph {
             )
         }
         .result()?;
+        self.owner.capturing.store(true, Ordering::Release);
         drop(guard);
         Ok(CaptureGuard {
             stream,
@@ -769,7 +787,7 @@ impl Graph {
         if self.is_conditional_body {
             return Err(invalid_value());
         }
-        let _guard = self.owner.lock_graph();
+        let _guard = self.owner.lock_graph_idle()?;
         self.owner.ctx.bind_to_thread()?;
         let mut exec: sys::CUgraphExec = std::ptr::null_mut();
         // SAFETY: `self.raw` is a live root graph on the bound context.
@@ -802,6 +820,9 @@ impl CaptureGuard<'_, '_> {
 
     fn finish(&mut self) -> Result<(), DriverError> {
         let _guard = self.graph.owner.lock_graph();
+        // Once attempted, end must not be repeated and sibling handles may operate again.
+        self.active = false;
+        self.graph.owner.capturing.store(false, Ordering::Release);
         // bind_to_thread checks the sticky error before binding. Preserve it
         // separately so it cannot prevent the matching cuStreamEndCapture.
         let pending = self.graph.owner.ctx.check_err();
@@ -809,8 +830,6 @@ impl CaptureGuard<'_, '_> {
             return pending.and(Err(error));
         }
         let mut out_graph: sys::CUgraph = std::ptr::null_mut();
-        // Once attempted, end must not be repeated, even on capture invalidation.
-        self.active = false;
         // SAFETY: `self.stream` is actively capturing into `self.graph` on this thread.
         let ended = unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut out_graph) };
         pending.and(ended.result())
@@ -914,7 +933,7 @@ impl GraphExec {
         if graph.is_conditional_body || !same_context(&self.ctx, &graph.owner.ctx) {
             return Err(invalid_value());
         }
-        let _guard = graph.owner.lock_graph();
+        let _guard = graph.owner.lock_graph_idle()?;
         self.ctx.bind_to_thread()?;
         // SAFETY: zeroed output struct filled by `cuGraphExecUpdate_v2`.
         let mut info: sys::CUgraphExecUpdateResultInfo = unsafe { std::mem::zeroed() };

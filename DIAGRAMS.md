@@ -70,6 +70,28 @@ flowchart LR
 
 External memory shares storage. Timeline synchronization controls when either API may access it; sharing alone does not order work.
 
+## `nv-wgpu::SharedFrameRing` CUDA ↔ `wgpu` timeline presentation
+
+```mermaid
+sequenceDiagram
+  participant CUDA as CUDA / OptiX Stream
+  participant Ring as SharedFrameRing (2..8 SharedBuffer slots)
+  participant Sem as InteropSemaphore (monotonic timeline)
+  participant WGPU as wgpu::Queue (display / copy)
+  CUDA->>Ring: acquire_for_cuda(stream)
+  Ring->>Sem: wait_in_cuda(stream, slot.wgpu_done)
+  CUDA->>Ring: write frame into slot.cu_deviceptr()
+  CUDA->>Ring: CudaWriteSlot::submit(stream)
+  Ring->>Sem: signal_from_cuda(stream, cuda_done)
+  Ring-->>WGPU: FrameTicket { slot, gen, cuda_done }
+  WGPU->>Ring: copy_to_texture(ctx, ticket, dst)
+  Ring->>Sem: stage_wait_in_wgpu(cuda_done) + stage_signal_in_wgpu(wgpu_done)
+  Ring->>WGPU: queue.submit(copy_buffer_to_texture)
+  Note over Ring,Sem: On resize: validate -> bounded drain -> clear slots -> bump gen -> realloc
+```
+
+See [`plan5.md`](plan5.md) (`BH5-01`, `BH5-07`, `BH5-08`) for active `SharedFrameRing` drop-drain, failed-signal timeline reservation, and ticket/wraparound hardening items.
+
 ## `nv-demo` classic RTX showcase pipeline (zero private git dependencies)
 
 ```mermaid
@@ -120,7 +142,7 @@ sequenceDiagram
     S1--xS1: kernel reads/writes freed device memory
 ```
 
-Fixed: `nv-curand`, `nv-cublas` (`Handle` & `LtHandle`, `BLAS:LEASE`), and every `python/nv-py` binding take a `cuda-core` access lease (`nv_cuda_ext::lease::enqueue_leased`); wrapper-internal scratch stays on one checked stream; `nv-cusparse` SpSV/SpSM/SpGEMM own their buffers.
+Fixed in `nv-curand`, `nv-cublas` (`Handle` & `LtHandle`, `BLAS:LEASE`), and every `python/nv-py` binding via `nv_cuda_ext::lease::enqueue_leased`; remaining 6 async Rust wrappers (`nv-cufft`, `nv-cusolver`, `nv-cudnn`, `nv-npp`, `nv-comp`, `nv-nccl`) plus `nv_cuda_ext::lease` unwind retention are tracked in [`plan5.md`](plan5.md) (`BH5-02`, `BH5-11`). Wrapper-internal scratch stays on one checked stream; `nv-cusparse` SpSV/SpSM/SpGEMM own their buffers.
 
 Binding generation (`nv-bindgen::generate`), current flow. Before the repair any generator failure silently used prebuilt output and the fallback was sticky:
 

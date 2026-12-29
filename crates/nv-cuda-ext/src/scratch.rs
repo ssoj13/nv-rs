@@ -173,13 +173,20 @@ impl Scratch {
         }
         if needed > self.capacity() {
             // Release the old buffer first so peak usage stays at `needed`; its stream-ordered
-            // free runs on `self.stream`, after all prior work that used it.
-            self.buf = None;
+            // free runs on `self.stream`, after all prior work that used it. Bump `generation`
+            // immediately on dropping the old buffer so callers observing capacity change after a
+            // failed reallocation see a new generation (matching `clear()`).
+            let had_prev = self.buf.take().is_some();
+            if had_prev {
+                self.generation = self.generation.wrapping_add(1);
+            }
             // SAFETY: workspace memory is written by the native library before any read, and only
             // by work on `self.stream` (documented contract of `reserve`).
             let fresh = unsafe { DeviceBuffer::<u8>::uninitialized_async(&self.stream, needed) }?;
             self.buf = Some(Arc::new(fresh));
-            self.generation = self.generation.wrapping_add(1);
+            if !had_prev {
+                self.generation = self.generation.wrapping_add(1);
+            }
         }
         let (ptr, cap) = self.as_raw_parts();
         let req = u64::try_from(align.max(1)).map_err(|_| ScratchError::Misaligned { align })?;
@@ -225,6 +232,35 @@ impl std::fmt::Debug for Scratch {
 /// Bytes a workspace of `capacity` bytes allocates to hold `needed` bytes.
 const fn growth_bytes(capacity: usize, needed: usize) -> usize {
     if needed > capacity { needed } else { 0 }
+}
+
+/// Implements `From<nv_cuda_ext::ScratchError>` for a crate-local error enum whose variants match
+/// the standard `Invalid(&'static str)`, `Budget { requested: usize, available: usize }`, and
+/// `Driver(DriverError)` shape.
+#[macro_export]
+macro_rules! impl_from_scratch_error {
+    ($err:ty) => {
+        impl From<$crate::ScratchError> for $err {
+            fn from(err: $crate::ScratchError) -> Self {
+                match err {
+                    $crate::ScratchError::WrongStream => {
+                        Self::Invalid("scratch buffer was created on a different stream or context")
+                    }
+                    $crate::ScratchError::Budget {
+                        requested,
+                        available,
+                    } => Self::Budget {
+                        requested,
+                        available,
+                    },
+                    $crate::ScratchError::Misaligned { .. } => Self::Invalid(
+                        "scratch buffer allocation does not meet alignment requirement",
+                    ),
+                    $crate::ScratchError::Driver(e) => Self::Driver(e),
+                }
+            }
+        }
+    };
 }
 
 #[cfg(test)]

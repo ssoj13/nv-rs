@@ -108,7 +108,8 @@ impl Drop for UploadSlot {
         } else {
             self.stream.synchronize()
         };
-        if completion.is_err() {
+        if let Err(err) = completion {
+            self.stream.context().record_err::<()>(Err(err));
             std::mem::forget(self.staging.take());
         }
     }

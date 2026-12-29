@@ -500,7 +500,13 @@ impl InteropSemaphore {
             #[cfg(windows)]
             NativeSemaphore::Dx12 { fence } => {
                 // SAFETY: `fence` is a valid COM `ID3D12Fence`.
-                if unsafe { fence.GetCompletedValue() } >= value {
+                let completed = unsafe { fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    return Err(Error::InvalidHandle {
+                        source_api: "ID3D12Fence::GetCompletedValue (device removed)",
+                    });
+                }
+                if completed >= value {
                     return Ok(());
                 }
                 // SAFETY: Creates an unnamed auto-reset Win32 event closed immediately after waiting.

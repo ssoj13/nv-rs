@@ -202,6 +202,9 @@ impl TilePool {
     /// rounded up to the device's allocation granularity.
     pub fn new(ctx: &Arc<Context>, tiles: usize) -> Result<Self, DriverError> {
         const TILE: usize = 64 * 1024;
+        if tiles == 0 {
+            return Err(invalid_value());
+        }
         ctx.bind_to_thread()?;
         // SAFETY: all-zero is the documented starting point.
         let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
@@ -221,11 +224,8 @@ impl TilePool {
         .result()?;
         let size = tiles
             .checked_mul(TILE)
-            .ok_or_else(invalid_value)?
-            .next_multiple_of(gran.max(TILE));
-        if tiles == 0 {
-            return Err(invalid_value());
-        }
+            .and_then(|raw| raw.checked_next_multiple_of(gran.max(TILE)))
+            .ok_or_else(invalid_value)?;
         let mut handle = 0;
         // SAFETY: valid property and out-pointer; `size` is a multiple of the granularity.
         unsafe { sys::cuMemCreate(&mut handle, size, &prop, 0) }.result()?;

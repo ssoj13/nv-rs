@@ -552,7 +552,7 @@ struct PendingFrame {
 struct EncoderInner {
     // Field order is drop order: pending frames (unmap, unregister, release each frame and its
     // output buffer), then spare output buffers, then the session they all hold an `Arc` of.
-    /// Submitted frames in submission order; only `NeedMoreInput` frames stay here between calls.
+    /// Submitted frames in submission order; buffered frames stay here until released and locked.
     pending: VecDeque<PendingFrame>,
     /// Output bitstreams whose packets were retrieved, reused by later submissions.
     spare: Vec<OutputBitstream>,
@@ -565,13 +565,20 @@ struct EncoderInner {
 // context. The raw registration pointer is owned by its `MappedInput`.
 unsafe impl Send for EncoderInner {}
 
-/// Retrieves the packet of every pending frame in submission order, after a `Ready` submission
-/// or EOS. A frame is unmapped and released only after its bitstream lock returned
-/// (`nvEncodeAPI.h`, `NvEncUnmapInputResource`). On error the frames not yet retrieved stay
-/// pending.
+/// Drains all lockable (released) pending frames in submission order.
+///
+/// When lookahead is off or after `flush_eos`, every pending frame is lockable and drained.
+/// When lookahead is active (e.g. `tuning="uhq"`), a `Ready` submission releases only frames
+/// that exited the lookahead window, leaving newer still-buffered frames pending until later
+/// `Ready` calls or `flush_eos`. A frame is unmapped and released only after its bitstream lock
+/// returned (`nvEncodeAPI.h`, `NvEncUnmapInputResource`). On error the frames not yet retrieved
+/// stay pending.
 fn drain_pending(st: &mut EncoderInner) -> nv_enc::Result<Vec<Vec<u8>>> {
     let mut packets = Vec::with_capacity(st.pending.len());
-    while let Some(front) = st.pending.front_mut() {
+    while st.pending.front().is_some_and(|f| f.output.is_lockable()) {
+        let Some(front) = st.pending.front_mut() else {
+            break;
+        };
         // The lock guard is a temporary: the bitstream is unlocked at the end of this statement.
         let packet = front.output.lock()?.data().to_vec();
         let Some(PendingFrame { input, output }) = st.pending.pop_front() else {

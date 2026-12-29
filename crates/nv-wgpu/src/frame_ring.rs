@@ -632,7 +632,9 @@ impl SharedFrameRing {
             let mut staged = StagedSubmitGuard::new(queue, "SharedFrameRing::present_to_wgpu_with");
             staged.stage_wait(&self.semaphore, ticket.cuda_done_value)?;
             staged.stage_signal(&self.semaphore, wgpu_signal)?;
-            queue.submit(std::iter::once(cmd))
+            let sub_idx = queue.submit(std::iter::once(cmd));
+            staged.verify_consumed()?;
+            sub_idx
         };
         self.sched.commit_wgpu(ticket.slot_index, wgpu_signal);
         self.last_submission = Some(sub_idx.clone());

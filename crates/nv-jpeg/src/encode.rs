@@ -9,6 +9,7 @@ use crate::{
     validate_yuv_source,
 };
 use cuda_core::Stream;
+use nv_cuda_ext::lease::{Access, enqueue_leased_slice};
 use std::ffi::c_int;
 use std::sync::Arc;
 
@@ -175,6 +176,11 @@ impl EncoderState {
         height: u32,
         stream: &Stream,
     ) -> Result<()> {
+        if !Arc::ptr_eq(&params.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "encoder params belong to a different nvJPEG handle",
+            ));
+        }
         let w = i32::try_from(width)
             .ok()
             .filter(|&v| v > 0)
@@ -185,20 +191,24 @@ impl EncoderState {
             .ok_or(Error::InvalidInput("height must be 1..=i32::MAX"))?;
         format.validate_layout(src.layout(), width, height)?;
         self.handle.check_stream(stream)?;
-        self.handle.cuda().bind_to_thread()?;
-        self.bitstream_ready = false;
-        // SAFETY: `src` has validated device plane pointers matching `format`, and `params`/`stream` are live.
-        check("nvjpegEncodeImage", unsafe {
-            sys::nvjpegEncodeImage(
-                self.handle.raw(),
-                self.raw,
-                params.raw(),
-                src.as_raw(),
-                format.to_sys(),
-                w,
-                h,
-                stream.cu_stream(),
-            )
+        src.check_context(self.handle.cuda())?;
+        let (bufs, len) = src.lease_entries(Access::Read);
+        enqueue_leased_slice(stream, &bufs[..len], || {
+            self.bitstream_ready = false;
+            // SAFETY: `src` has validated device plane pointers matching `format`,
+            // `params` belongs to `self.handle`, and `stream` is bound.
+            check("nvjpegEncodeImage", unsafe {
+                sys::nvjpegEncodeImage(
+                    self.handle.raw(),
+                    self.raw,
+                    params.raw(),
+                    src.as_raw(),
+                    format.to_sys(),
+                    w,
+                    h,
+                    stream.cu_stream(),
+                )
+            })
         })?;
         self.bitstream_ready = true;
         Ok(())
@@ -214,6 +224,11 @@ impl EncoderState {
         height: u32,
         stream: &Stream,
     ) -> Result<()> {
+        if !Arc::ptr_eq(&params.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "encoder params belong to a different nvJPEG handle",
+            ));
+        }
         let css = subsampling.to_sys()?;
         let w = i32::try_from(width)
             .ok()
@@ -225,21 +240,24 @@ impl EncoderState {
             .ok_or(Error::InvalidInput("height must be 1..=i32::MAX"))?;
         validate_yuv_source(src.layout(), subsampling, width, height)?;
         self.handle.check_stream(stream)?;
-        self.handle.cuda().bind_to_thread()?;
-        self.bitstream_ready = false;
-        // SAFETY: `src` planes cover the Y and chroma extents nvJPEG reads for `subsampling`
-        // (checked above), and `params`/`stream` are live.
-        check("nvjpegEncodeYUV", unsafe {
-            sys::nvjpegEncodeYUV(
-                self.handle.raw(),
-                self.raw,
-                params.raw(),
-                src.as_raw(),
-                css,
-                w,
-                h,
-                stream.cu_stream(),
-            )
+        src.check_context(self.handle.cuda())?;
+        let (bufs, len) = src.lease_entries(Access::Read);
+        enqueue_leased_slice(stream, &bufs[..len], || {
+            self.bitstream_ready = false;
+            // SAFETY: `src` planes cover the Y and chroma extents nvJPEG reads for `subsampling`
+            // (checked above), `params` belongs to `self.handle`, and `stream` is bound.
+            check("nvjpegEncodeYUV", unsafe {
+                sys::nvjpegEncodeYUV(
+                    self.handle.raw(),
+                    self.raw,
+                    params.raw(),
+                    src.as_raw(),
+                    css,
+                    w,
+                    h,
+                    stream.cu_stream(),
+                )
+            })
         })?;
         self.bitstream_ready = true;
         Ok(())

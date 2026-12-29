@@ -617,12 +617,13 @@ pub(crate) fn queue_backend_kind(queue: &wgpu::Queue) -> wgpu::Backend {
     wgpu::Backend::Noop
 }
 
-/// RAII guard that removes any still-staged wait/signal semaphore from `queue` on scope exit.
+/// RAII guard that tracks staged wait/signal semaphores on `queue`.
 ///
 /// Why: `unstage_{wait,signal}_in_wgpu` is a cheap `Ok(false)` no-op once `wgpu::Queue::submit`
-/// drains the staged entries into the HAL submit. Letting this guard drop on both normal return
-/// and unwind cleans up dangling staged semaphores if `stage_signal_in_wgpu` fails, if
-/// `queue.submit` panics before reaching the HAL, or if the HAL returns without consuming them.
+/// drains the staged entries into the HAL submit. Calling [`verify_consumed`](Self::verify_consumed)
+/// after `queue.submit` detects submissions that failed validation under an `ErrorScope` or
+/// device-lost before reaching the HAL (where the semaphore would still be staged), while `Drop`
+/// cleans up any remaining staged entries on early `?` return or unwind.
 pub(crate) struct StagedSubmitGuard<'a> {
     queue: &'a wgpu::Queue,
     wait: Option<&'a InteropSemaphore>,
@@ -649,6 +650,49 @@ impl<'a> StagedSubmitGuard<'a> {
     pub(crate) fn stage_signal(&mut self, sem: &'a InteropSemaphore, value: u64) -> Result<()> {
         sem.stage_signal_in_wgpu(self.queue, value)?;
         self.signal = Some(sem);
+        Ok(())
+    }
+
+    /// Verifies that `wgpu::Queue::submit` consumed every staged wait/signal semaphore.
+    ///
+    /// Removes any still-staged entry independently so `Drop` becomes a no-op. If either
+    /// semaphore remained staged (`Ok(true)`), `wgpu::Queue::submit` returned without executing
+    /// the HAL submission (e.g. validation error under an `ErrorScope` or device-lost).
+    pub(crate) fn verify_consumed(mut self) -> Result<()> {
+        let wait_res = self
+            .wait
+            .take()
+            .map(|wait| wait.unstage_wait_in_wgpu(self.queue));
+        let signal_res = self
+            .signal
+            .take()
+            .map(|signal| signal.unstage_signal_in_wgpu(self.queue));
+
+        let mut first_err: Option<Error> = None;
+        let mut still_staged = false;
+
+        for res in [wait_res, signal_res].into_iter().flatten() {
+            match res {
+                Ok(true) => still_staged = true,
+                Ok(false) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    } else {
+                        record_drop_failure(self.label, &err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if still_staged {
+            return Err(Error::InvalidInput(
+                "wgpu::Queue::submit did not execute staged semaphore synchronization",
+            ));
+        }
         Ok(())
     }
 }
@@ -684,6 +728,7 @@ pub(crate) fn flush_wgpu_wait_signal(
     }
     if wait.is_some() || signal.is_some() {
         queue.submit(core::iter::empty());
+        staged.verify_consumed()?;
     }
     Ok(())
 }
@@ -740,6 +785,7 @@ pub(crate) fn submit_vulkan_raw<R>(
         staged.stage_signal(sem, val)?;
     }
     let index = queue.submit([commands]);
+    staged.verify_consumed()?;
     Ok((value, index))
 }
 

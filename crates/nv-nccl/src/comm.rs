@@ -242,10 +242,12 @@ impl Drop for GroupGuard {
                 // thread-local NCCL group is active on this thread.
                 let status = unsafe { nv_nccl_sys::ncclGroupEnd() };
                 record_teardown("ncclGroupEnd", status);
-                let ops = NCCL_GROUP.with(|g| g.borrow_mut().leave());
                 // Retain deferred leases even when `ncclGroupEnd` failed: partial collectives may
-                // have been queued.
-                retain_grouped_ops_to_ctx(ops);
+                // have been queued. Use `try_with` so dropping a guard stored in another
+                // `thread_local!` during thread teardown never panics with `AccessError`.
+                if let Ok(ops) = NCCL_GROUP.try_with(|g| g.borrow_mut().leave()) {
+                    retain_grouped_ops_to_ctx(ops);
+                }
             }
         }
     }
@@ -309,18 +311,16 @@ pub fn group_end() -> Result<()> {
 /// Executes `f` inside a `ncclGroupStart` / `ncclGroupEnd` scope, ensuring `ncclGroupEnd` always
 /// runs even if `f` returns an error.
 ///
-/// NCCL has no way to discard a group: when `f` fails after enqueuing some operations, ending
-/// the group still launches them, and `f`'s error is returned (a group-end error is then not
-/// reported). Peers must post the matching operations, or the communicators must be aborted
-/// ([`Comm::abort`]) to avoid a hang.
+/// NCCL has no way to discard a group: when `f` fails after enqueuing some operations, dropping
+/// the [`GroupGuard`] still ends the group (recording any `ncclGroupEnd` failure in
+/// `nv_cuda_ext::teardown` and any lease-retirement driver error onto its owning [`Context`]) while
+/// returning `f`'s error. Peers must post the matching operations, or the communicators must be
+/// aborted ([`Comm::abort`]) to avoid a hang.
 pub fn group<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     let guard = GroupGuard::start()?;
-    let result = f();
-    match (result, guard.finish()) {
-        (Ok(val), Ok(())) => Ok(val),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(end_err)) => Err(end_err),
-    }
+    let val = f()?;
+    guard.finish()?;
+    Ok(val)
 }
 
 /// Owned NCCL communicator (`ncclComm_t`) bound to one [`Arc<Context>`].

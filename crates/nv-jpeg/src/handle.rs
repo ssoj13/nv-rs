@@ -16,6 +16,7 @@ use crate::{
     JpegEncoding, OutputFormat, Result, check, ensure_loaded, sys,
 };
 use cuda_core::{Context, Stream};
+use nv_cuda_ext::lease::{Access, enqueue_leased_slice};
 use nv_cuda_ext::teardown::{self, Library};
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -516,12 +517,18 @@ impl JpegState {
                 "attach_pinned requires a JpegState created with JpegState::with_decoder",
             ));
         }
+        if !Arc::ptr_eq(&buf.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "PinnedBuffer belongs to a different nvJPEG handle",
+            ));
+        }
         if self._pinned.as_ref().is_some_and(|p| Arc::ptr_eq(p, buf)) {
             return Ok(());
         }
+        self.handle.cuda().bind_to_thread()?;
         buf.claim()?;
         // SAFETY: both `self.raw` (created via `nvjpegDecoderStateCreate`) and `buf.raw()` belong
-        // to a live `nvjpegHandle_t`, and `buf` is now attached to this state only.
+        // to `self.handle` on the bound context, and `buf` is now attached to this state only.
         let status = unsafe { sys::nvjpegStateAttachPinnedBuffer(self.raw, buf.raw()) };
         if let Err(e) = check("nvjpegStateAttachPinnedBuffer", status) {
             buf.release();
@@ -544,12 +551,18 @@ impl JpegState {
                 "attach_device requires a JpegState created with JpegState::with_decoder",
             ));
         }
+        if !Arc::ptr_eq(&buf.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "NvjpegDeviceBuffer belongs to a different nvJPEG handle",
+            ));
+        }
         if self._device.as_ref().is_some_and(|d| Arc::ptr_eq(d, buf)) {
             return Ok(());
         }
+        self.handle.cuda().bind_to_thread()?;
         buf.claim()?;
         // SAFETY: both `self.raw` (created via `nvjpegDecoderStateCreate`) and `buf.raw()` belong
-        // to a live `nvjpegHandle_t`, and `buf` is now attached to this state only.
+        // to `self.handle` on the bound context, and `buf` is now attached to this state only.
         let status = unsafe { sys::nvjpegStateAttachDeviceBuffer(self.raw, buf.raw()) };
         if let Err(e) = check("nvjpegStateAttachDeviceBuffer", status) {
             buf.release();
@@ -580,20 +593,23 @@ impl JpegState {
         let geom = DecodeGeometry::from_info(&self.handle.image_info(data)?)?;
         format.validate_layout(dst.layout(), &geom)?;
         self.handle.check_stream(stream)?;
-        self.handle.cuda().bind_to_thread()?;
-        // SAFETY: `data` is valid for `data.len()` bytes, `dst` has device planes that cover the
-        // image `data` decodes to in `format` (checked against its parsed geometry), and
-        // `stream` is valid on the bound context.
-        check("nvjpegDecode", unsafe {
-            sys::nvjpegDecode(
-                self.handle.raw(),
-                self.raw,
-                data.as_ptr(),
-                data.len(),
-                format.to_sys(),
-                dst.as_mut_raw(),
-                stream.cu_stream(),
-            )
+        dst.check_context(self.handle.cuda())?;
+        let (bufs, len) = dst.lease_entries(Access::Write);
+        enqueue_leased_slice(stream, &bufs[..len], || {
+            // SAFETY: `data` is valid for `data.len()` bytes, `dst` has device planes that cover
+            // the image `data` decodes to in `format` (checked against its parsed geometry), and
+            // `stream` is valid on the bound context.
+            check("nvjpegDecode", unsafe {
+                sys::nvjpegDecode(
+                    self.handle.raw(),
+                    self.raw,
+                    data.as_ptr(),
+                    data.len(),
+                    format.to_sys(),
+                    dst.as_mut_raw(),
+                    stream.cu_stream(),
+                )
+            })
         })
     }
 
@@ -608,6 +624,16 @@ impl JpegState {
         let decoder = self.decoder.as_ref().ok_or(Error::InvalidInput(
             "decode_jpeg requires a JpegState created with JpegState::with_decoder",
         ))?;
+        if !Arc::ptr_eq(&jpeg_stream.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "JpegStream belongs to a different nvJPEG handle",
+            ));
+        }
+        if !Arc::ptr_eq(&params.handle, &self.handle) {
+            return Err(Error::InvalidInput(
+                "DecodeParams belong to a different nvJPEG handle",
+            ));
+        }
         let format = params
             .output_format
             .ok_or(Error::InvalidInput("DecodeParams output format not set"))?;
@@ -618,20 +644,24 @@ impl JpegState {
         }
         format.validate_layout(dst.layout(), &jpeg_stream.geometry()?)?;
         self.handle.check_stream(stream)?;
-        self.handle.cuda().bind_to_thread()?;
-        // SAFETY: `self.raw` is a decoder-bound state, `jpeg_stream` holds its own copy of a fully
-        // parsed bitstream, `params` has the checked output format, `dst` has device planes that
-        // cover the stream's image in that format, and `stream` is bound.
-        check("nvjpegDecodeJpeg", unsafe {
-            sys::nvjpegDecodeJpeg(
-                self.handle.raw(),
-                decoder.raw(),
-                self.raw,
-                jpeg_stream.raw(),
-                dst.as_mut_raw(),
-                params.raw(),
-                stream.cu_stream(),
-            )
+        dst.check_context(self.handle.cuda())?;
+        let (bufs, len) = dst.lease_entries(Access::Write);
+        enqueue_leased_slice(stream, &bufs[..len], || {
+            // SAFETY: `self.raw` is a decoder-bound state, `jpeg_stream` and `params` belong to
+            // `self.handle`, `jpeg_stream` holds its own copy of a fully parsed bitstream,
+            // `params` has the checked output format, `dst` has device planes that cover the
+            // stream's image in that format, and `stream` is bound.
+            check("nvjpegDecodeJpeg", unsafe {
+                sys::nvjpegDecodeJpeg(
+                    self.handle.raw(),
+                    decoder.raw(),
+                    self.raw,
+                    jpeg_stream.raw(),
+                    dst.as_mut_raw(),
+                    params.raw(),
+                    stream.cu_stream(),
+                )
+            })
         })
     }
 }

@@ -27,7 +27,8 @@ pub use handle::{
 
 pub use nv_jpeg_sys as sys;
 
-use cuda_core::{DeviceBuffer, DriverError};
+use cuda_core::{Context, DeviceBuffer, DriverError, RawDeviceBuffer};
+use nv_cuda_ext::lease::Access;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -612,6 +613,8 @@ impl InputFormat {
 pub struct ImagePlanes<'a> {
     raw: sys::nvjpegImage_t,
     layout: PlaneLayout,
+    storages: [&'a RawDeviceBuffer; 3],
+    plane_count: usize,
     _borrow: PhantomData<&'a DeviceBuffer<u8>>,
 }
 
@@ -634,9 +637,12 @@ impl<'a> ImagePlanes<'a> {
         };
         raw.channel[0] = buf.cu_deviceptr() as *mut u8;
         raw.pitch[0] = pitch;
+        let storage = buf.storage();
         Ok(Self {
             raw,
             layout: PlaneLayout::Interleaved { width, height, bpp },
+            storages: [storage, storage, storage],
+            plane_count: 1,
             _borrow: PhantomData,
         })
     }
@@ -647,24 +653,28 @@ impl<'a> ImagePlanes<'a> {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let mut raw = sys::nvjpegImage_t {
-            channel: [std::ptr::null_mut(); 4],
-            pitch: [0; 4],
+        let [(b0, p0, w0, h0), (b1, p1, w1, h1), (b2, p2, w2, h2)] = planes;
+        validate_plane(b0.len(), p0, w0 as usize, h0)?;
+        validate_plane(b1.len(), p1, w1 as usize, h1)?;
+        validate_plane(b2.len(), p2, w2 as usize, h2)?;
+        let raw = sys::nvjpegImage_t {
+            channel: [
+                b0.cu_deviceptr() as *mut u8,
+                b1.cu_deviceptr() as *mut u8,
+                b2.cu_deviceptr() as *mut u8,
+                std::ptr::null_mut(),
+            ],
+            pitch: [p0, p1, p2, 0],
         };
-        let mut plane_dims = [(0u32, 0u32); 3];
-        for (i, (buf, pitch, w, h)) in planes.into_iter().enumerate() {
-            validate_plane(buf.len(), pitch, w as usize, h)?;
-            raw.channel[i] = buf.cu_deviceptr() as *mut u8;
-            raw.pitch[i] = pitch;
-            plane_dims[i] = (w, h);
-        }
         Ok(Self {
             raw,
             layout: PlaneLayout::Planar3 {
                 width,
                 height,
-                plane_dims,
+                plane_dims: [(w0, h0), (w1, h1), (w2, h2)],
             },
+            storages: [b0.storage(), b1.storage(), b2.storage()],
+            plane_count: 3,
             _borrow: PhantomData,
         })
     }
@@ -676,12 +686,33 @@ impl<'a> ImagePlanes<'a> {
     pub(crate) fn as_raw(&self) -> &sys::nvjpegImage_t {
         &self.raw
     }
+
+    pub(crate) fn check_context(&self, ctx: &Context) -> Result<()> {
+        for storage in self.storages.iter().take(self.plane_count) {
+            if !nv_cuda_ext::same_context(storage.context(), ctx) {
+                return Err(Error::InvalidInput(
+                    "image plane buffer belongs to another CUDA context",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lease_entries(
+        &self,
+        access: Access,
+    ) -> ([(&'a RawDeviceBuffer, Access); 3], usize) {
+        let [s0, s1, s2] = self.storages;
+        ([(s0, access), (s1, access), (s2, access)], self.plane_count)
+    }
 }
 
 /// Mutable device image planes (`nvjpegImage_t`) for decoding.
 pub struct ImagePlanesMut<'a> {
     raw: sys::nvjpegImage_t,
     layout: PlaneLayout,
+    storages: [&'a RawDeviceBuffer; 3],
+    plane_count: usize,
     _borrow: PhantomData<&'a mut DeviceBuffer<u8>>,
 }
 
@@ -704,9 +735,12 @@ impl<'a> ImagePlanesMut<'a> {
         };
         raw.channel[0] = buf.cu_deviceptr() as *mut u8;
         raw.pitch[0] = pitch;
+        let storage = buf.storage();
         Ok(Self {
             raw,
             layout: PlaneLayout::Interleaved { width, height, bpp },
+            storages: [storage, storage, storage],
+            plane_count: 1,
             _borrow: PhantomData,
         })
     }
@@ -725,9 +759,12 @@ impl<'a> ImagePlanesMut<'a> {
         };
         raw.channel[0] = buf.cu_deviceptr() as *mut u8;
         raw.pitch[0] = pitch;
+        let storage = buf.storage();
         Ok(Self {
             raw,
             layout: PlaneLayout::SingleY { width, height },
+            storages: [storage, storage, storage],
+            plane_count: 1,
             _borrow: PhantomData,
         })
     }
@@ -738,24 +775,28 @@ impl<'a> ImagePlanesMut<'a> {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let mut raw = sys::nvjpegImage_t {
-            channel: [std::ptr::null_mut(); 4],
-            pitch: [0; 4],
+        let [(b0, p0, w0, h0), (b1, p1, w1, h1), (b2, p2, w2, h2)] = planes;
+        validate_plane(b0.len(), p0, w0 as usize, h0)?;
+        validate_plane(b1.len(), p1, w1 as usize, h1)?;
+        validate_plane(b2.len(), p2, w2 as usize, h2)?;
+        let raw = sys::nvjpegImage_t {
+            channel: [
+                b0.cu_deviceptr() as *mut u8,
+                b1.cu_deviceptr() as *mut u8,
+                b2.cu_deviceptr() as *mut u8,
+                std::ptr::null_mut(),
+            ],
+            pitch: [p0, p1, p2, 0],
         };
-        let mut plane_dims = [(0u32, 0u32); 3];
-        for (i, (buf, pitch, w, h)) in planes.into_iter().enumerate() {
-            validate_plane(buf.len(), pitch, w as usize, h)?;
-            raw.channel[i] = buf.cu_deviceptr() as *mut u8;
-            raw.pitch[i] = pitch;
-            plane_dims[i] = (w, h);
-        }
         Ok(Self {
             raw,
             layout: PlaneLayout::Planar3 {
                 width,
                 height,
-                plane_dims,
+                plane_dims: [(w0, h0), (w1, h1), (w2, h2)],
             },
+            storages: [b0.storage(), b1.storage(), b2.storage()],
+            plane_count: 3,
             _borrow: PhantomData,
         })
     }
@@ -766,6 +807,25 @@ impl<'a> ImagePlanesMut<'a> {
 
     pub(crate) fn as_mut_raw(&mut self) -> &mut sys::nvjpegImage_t {
         &mut self.raw
+    }
+
+    pub(crate) fn check_context(&self, ctx: &Context) -> Result<()> {
+        for storage in self.storages.iter().take(self.plane_count) {
+            if !nv_cuda_ext::same_context(storage.context(), ctx) {
+                return Err(Error::InvalidInput(
+                    "image plane buffer belongs to another CUDA context",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lease_entries(
+        &self,
+        access: Access,
+    ) -> ([(&'a RawDeviceBuffer, Access); 3], usize) {
+        let [s0, s1, s2] = self.storages;
+        ([(s0, access), (s1, access), (s2, access)], self.plane_count)
     }
 }
 

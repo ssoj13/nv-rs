@@ -809,6 +809,26 @@ impl EncodeSession {
         if this.initialized {
             return Err(Error::Invalid("encode session is already initialized"));
         }
+        // Query preset defaults before acquiring `lock_session()` (`preset_config` locks the
+        // session itself) so tuning modes that enable lookahead by default (e.g. `UltraHighQuality`)
+        // configure `ReorderQueue` accurately even when `cfg.encode_config` is `None`.
+        let lookahead_depth = match &cfg.encode_config {
+            Some(ec) => {
+                if ec.raw.rcParams.enableLookahead() != 0 {
+                    u64::from(ec.raw.rcParams.lookaheadDepth)
+                } else {
+                    0
+                }
+            }
+            None => {
+                let preset = this.preset_config(cfg.codec, cfg.preset, cfg.tuning)?;
+                if preset.raw.rcParams.enableLookahead() != 0 {
+                    u64::from(preset.raw.rcParams.lookaheadDepth)
+                } else {
+                    0
+                }
+            }
+        };
         this.cuda.bind_to_thread()?;
         let init_fn = entry!(this.list, nvEncInitializeEncoder);
         // SAFETY: all-zero bit pattern is valid for `NV_ENC_INITIALIZE_PARAMS`.
@@ -837,11 +857,6 @@ impl EncodeSession {
             let status = unsafe { init_fn(this.raw, &mut params) };
             check("nvEncInitializeEncoder", status, Some(this.raw), this.list)?;
         }
-        let lookahead_depth = cfg
-            .encode_config
-            .as_ref()
-            .filter(|ec| ec.raw.rcParams.enableLookahead() != 0)
-            .map_or(0u64, |ec| u64::from(ec.raw.rcParams.lookaheadDepth));
         this.reorder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -902,6 +917,11 @@ impl EncodeSession {
         if output.session.raw != self.raw {
             return Err(Error::Invalid(
                 "output bitstream belongs to a different encode session",
+            ));
+        }
+        if !output.is_lockable() {
+            return Err(Error::Invalid(
+                "output bitstream still holds an unreleased buffered frame; lock it after release or pass a different output bitstream",
             ));
         }
         let (input_ptr, format, width, height, pitch, require_pitch, input_session) = match input {
@@ -1453,20 +1473,26 @@ impl OutputBitstream {
         })
     }
 
+    /// Returns `true` when this bitstream can be locked (not holding an unreleased frame
+    /// buffered for B-frame or lookahead reordering).
+    #[must_use]
+    pub fn is_lockable(&self) -> bool {
+        self.buffered_seq.is_none_or(|seq| {
+            self.session
+                .reorder
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_released(seq)
+        })
+    }
+
     /// Locks the bitstream buffer, blocking until hardware encoding finishes, and returns an RAII guard.
     ///
     /// Fails with [`Error::Invalid`] while the buffer holds a frame still buffered for B-frame or
     /// lookahead reordering that no later `Ready` submission or EOS has released
     /// (`nvEncodeAPI.h`: the client "cannot call ::NvEncLockBitstream()" on such a buffer).
     pub fn lock(&mut self) -> Result<BitstreamLock<'_>> {
-        if let Some(seq) = self.buffered_seq
-            && !self
-                .session
-                .reorder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_released(seq)
-        {
+        if !self.is_lockable() {
             return Err(Error::Invalid(
                 "output bitstream holds a frame buffered for B-frame or lookahead reordering; submit more frames or flush_eos first",
             ));

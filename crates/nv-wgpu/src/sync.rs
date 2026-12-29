@@ -443,6 +443,7 @@ impl InteropSemaphore {
         let mut staged = StagedSubmitGuard::new(queue, "InteropSemaphore::signal_from_wgpu");
         staged.stage_signal(self, value)?;
         queue.submit(core::iter::empty());
+        staged.verify_consumed()?;
         Ok(())
     }
 

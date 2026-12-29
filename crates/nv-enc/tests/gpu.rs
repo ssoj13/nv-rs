@@ -303,15 +303,36 @@ fn encode_with_two_b_frames_and_lookahead() {
                     EncodeOutcome::NeedMoreInput => {
                         buffered += 1;
                         assert!(
+                            !outputs[slot].is_lockable(),
+                            "buffered B-frame slot {slot} must report is_lockable() == false"
+                        );
+                        assert!(
                             outputs[slot].lock().is_err(),
                             "buffered B-frame slot {slot} must refuse to lock before P arrives"
                         );
+                        if buffered == 1 {
+                            let reuse_err = session.encode_picture(
+                                EncodeInput::Buffer(&inputs[slot]),
+                                &mut outputs[slot],
+                                frame_idx,
+                                u64::from(frame_idx),
+                                EncodeFlags::default(),
+                            );
+                            assert!(
+                                matches!(reuse_err, Err(nv_enc::Error::Invalid(_))),
+                                "re-passing still-buffered B-frame bitstream must fail with Error::Invalid, got {reuse_err:?}"
+                            );
+                        }
                     }
                     EncodeOutcome::Ready => {
                         if pending.len() == 3 {
                             saw_burst_of_three = true;
                         }
                         while let Some(s) = pending.pop_front() {
+                            assert!(
+                                outputs[s].is_lockable(),
+                                "released IBBP slot {s} must report is_lockable() == true"
+                            );
                             let pkt = outputs[s]
                                 .lock()
                                 .expect("lock released IBBP bitstream in burst");
@@ -324,6 +345,10 @@ fn encode_with_two_b_frames_and_lookahead() {
             }
             session.flush_eos().expect("flush_eos IBBP");
             while let Some(s) = pending.pop_front() {
+                assert!(
+                    outputs[s].is_lockable(),
+                    "EOS-released IBBP slot {s} must report is_lockable() == true"
+                );
                 let pkt = outputs[s].lock().expect("lock IBBP bitstream after EOS");
                 assert!(!pkt.data().is_empty(), "IBBP packet after EOS is empty");
                 packets += 1;
@@ -403,6 +428,10 @@ fn encode_with_two_b_frames_and_lookahead() {
                     "frame {frame_idx} inside initial lookahead window must return NeedMoreInput"
                 );
                 assert!(
+                    !outputs[slot].is_lockable(),
+                    "lookahead-buffered slot {slot} must report is_lockable() == false"
+                );
+                assert!(
                     outputs[slot].lock().is_err(),
                     "lookahead-buffered slot {slot} must refuse to lock"
                 );
@@ -414,6 +443,10 @@ fn encode_with_two_b_frames_and_lookahead() {
                 );
                 while pending.len() > lookahead {
                     let s = pending.pop_front().expect("pending slot");
+                    assert!(
+                        outputs[s].is_lockable(),
+                        "lookahead-released slot {s} must report is_lockable() == true"
+                    );
                     let pkt = outputs[s]
                         .lock()
                         .expect("lock lookahead-released bitstream");
@@ -425,12 +458,31 @@ fn encode_with_two_b_frames_and_lookahead() {
                 }
                 if frame_idx == u32::from(LOOKAHEAD) {
                     assert!(
+                        !outputs[1].is_lockable(),
+                        "slot 1 still inside lookahead window must report is_lockable() == false"
+                    );
+                    assert!(
                         outputs[1].lock().is_err(),
                         "slot 1 still inside lookahead window must refuse to lock on frame 4 Ready"
                     );
                     assert!(
+                        !outputs[4].is_lockable(),
+                        "slot 4 (current Ready frame) still inside lookahead window must report is_lockable() == false"
+                    );
+                    assert!(
                         outputs[4].lock().is_err(),
                         "slot 4 (current Ready frame) still inside lookahead window must refuse to lock"
+                    );
+                    let reuse_err = session.encode_picture(
+                        EncodeInput::Buffer(&inputs[4]),
+                        &mut outputs[4],
+                        frame_idx,
+                        u64::from(frame_idx),
+                        EncodeFlags::default(),
+                    );
+                    assert!(
+                        matches!(reuse_err, Err(nv_enc::Error::Invalid(_))),
+                        "re-passing lookahead-buffered bitstream must fail with Error::Invalid, got {reuse_err:?}"
                     );
                 }
             }
@@ -442,6 +494,10 @@ fn encode_with_two_b_frames_and_lookahead() {
         );
         session.flush_eos().expect("flush_eos lookahead");
         while let Some(s) = pending.pop_front() {
+            assert!(
+                outputs[s].is_lockable(),
+                "EOS-released lookahead slot {s} must report is_lockable() == true"
+            );
             let pkt = outputs[s]
                 .lock()
                 .expect("lock lookahead bitstream after EOS");

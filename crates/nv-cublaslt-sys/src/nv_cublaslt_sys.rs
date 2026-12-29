@@ -19,17 +19,6 @@ nv_loader::exports_sys! {
     version: runtime_version,
 }
 
-// Bindgen stores a Result per symbol. Reject an incomplete candidate before the loader
-// caches it, without creating a handle or requiring a current CUDA context.
-macro_rules! require_exports {
-    ($lib:ident, $($symbol:ident),+ $(,)?) => {
-        $(
-            $lib.$symbol.as_ref()
-                .map_err(|e| format!("{} is unavailable: {e}", stringify!($symbol)))?;
-        )+
-    };
-}
-
 /// Check the header major version before requiring the core cuBLASLt matmul entry points.
 fn runtime_version(lib: &api::CublasLtApi) -> Result<(), Rejection> {
     let get = *lib
@@ -40,13 +29,14 @@ fn runtime_version(lib: &api::CublasLtApi) -> Result<(), Rejection> {
     // SAFETY: `cublasLtGetProperty(libraryPropertyType, int*)` (`cublasLt.h`) needs no handle or
     // initialisation and writes one int through the valid, exclusive pointer.
     let status = unsafe { get(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
-    if status != cublasStatus_t_CUBLAS_STATUS_SUCCESS {
-        return Err(format!("cublasLtGetProperty(MAJOR_VERSION) returned {status}").into());
-    }
-    let found = u32::try_from(major)
-        .map_err(|_| format!("cublasLtGetProperty reported major version {major}"))?;
-    nv_loader::check_version(CUBLAS_VER_MAJOR, found)?;
-    require_exports!(
+    nv_loader::check_major_version_query(
+        "cublasLtGetProperty(MAJOR_VERSION)",
+        CUBLAS_VER_MAJOR,
+        status,
+        cublasStatus_t_CUBLAS_STATUS_SUCCESS,
+        major,
+    )?;
+    nv_loader::require_exports!(
         lib,
         cublasLtCreate,
         cublasLtDestroy,
@@ -92,7 +82,7 @@ mod tests {
             matmul: Result<(), &'static str>,
         }
         fn validate(lib: &Api) -> Result<(), Rejection> {
-            require_exports!(lib, create, matmul);
+            nv_loader::require_exports!(lib, create, matmul);
             Ok(())
         }
 

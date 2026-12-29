@@ -28,12 +28,13 @@ fn runtime_version(lib: &api::CusparseApi) -> Result<(), Rejection> {
     // SAFETY: `cusparseGetProperty(libraryPropertyType, int*)` (cusparse.h) needs no handle or initialisation and
     // writes one int through the valid, exclusive pointer.
     let status = unsafe { get(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
-    if status != cusparseStatus_t_CUSPARSE_STATUS_SUCCESS {
-        return Err(format!("cusparseGetProperty(MAJOR_VERSION) returned {status}").into());
-    }
-    let found = u32::try_from(major)
-        .map_err(|_| format!("cusparseGetProperty reported major version {major}"))?;
-    nv_loader::check_version(CUSPARSE_VER_MAJOR, found)
+    nv_loader::check_major_version_query(
+        "cusparseGetProperty(MAJOR_VERSION)",
+        CUSPARSE_VER_MAJOR,
+        status,
+        cusparseStatus_t_CUSPARSE_STATUS_SUCCESS,
+        major,
+    )
 }
 
 #[cfg(test)]

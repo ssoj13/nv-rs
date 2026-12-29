@@ -6,6 +6,7 @@
 //! `cusolverStatus_t_CUSOLVER_STATUS_NOT_SUPPORTED` when a symbol is missing — never a panic.
 //! **Used by** a future safe `cusolvermg` crate; call [`load`] for a diagnosable load error.
 
+// No `version:` hook: `cusolverMg.h` exports no version or property query function.
 nv_loader::exports_sys! {
     lib: "cusolvermg",
     api: CusolverMgApi,

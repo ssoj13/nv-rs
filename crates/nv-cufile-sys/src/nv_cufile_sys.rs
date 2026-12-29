@@ -8,11 +8,42 @@
 //! Used by nv-rs storage consumers; loading or querying a version does not establish GDS support.
 #![cfg(target_os = "linux")]
 
+use nv_loader::Rejection;
+
 nv_loader::exports_sys! {
     lib: "cufile",
     api: CufileApi,
     loader: cufile_api,
     dll: nv_loader::catalog::CUFILE.spec,
+    version: runtime_version,
+}
+
+/// Minimum cuFile major version accepted (`cufile.h` exports no compile-time version constant).
+const MIN_CUFILE_MAJOR: u32 = 1;
+
+/// Verifies `cuFileGetVersion` resolves, succeeds, and reports at least [`MIN_CUFILE_MAJOR`]
+/// (`major * 1000 + minor * 10 + patch`).
+fn runtime_version(lib: &api::CufileApi) -> Result<(), Rejection> {
+    let get = *lib
+        .cuFileGetVersion
+        .as_ref()
+        .map_err(|e| format!("cuFileGetVersion is unavailable: {e}"))?;
+    let mut version = 0;
+    // SAFETY: `cuFileGetVersion(int*)` (`cufile.h`) needs no open cuFile driver or handle and
+    // writes one `int` through the valid, exclusive pointer.
+    let status = unsafe { get(&mut version) };
+    let major = if version < 0 {
+        version
+    } else {
+        version / 1_000
+    };
+    nv_loader::check_major_version_query(
+        "cuFileGetVersion",
+        MIN_CUFILE_MAJOR,
+        status.err,
+        CUfileOpError_CU_FILE_SUCCESS,
+        major,
+    )
 }
 
 #[cfg(test)]

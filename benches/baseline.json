@@ -1,10 +1,10 @@
 {
   "benchmarks": {
-    "cuda_core_ext/media_psnr_u8_1080p": {
+    "nv_cuda_ext/media_psnr_u8_1080p": {
       "mean_ns": 2382687.932,
       "median_ns": 2382193.889
     },
-    "cuda_core_ext/teardown_check_success_fast_path": {
+    "nv_cuda_ext/teardown_check_success_fast_path": {
       "mean_ns": 1.811,
       "median_ns": 1.811
     },

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -41,7 +42,7 @@ DEFAULT_SDK_DIR = ROOT_DIR / ".sdk"
 DEFAULT_BENCH_BASELINE = ROOT_DIR / "benches" / "baseline.json"
 BENCH_PACKAGES = ("nv-loader", "nv-cuda-ext", "nv-kit")
 # Single CUDA Toolkit version used for the manual-install hint below. The CI install steps in
-# `.github/workflows/release.yml` carry their own `CUDA_VERSION` env; keep the two in step.
+# `.github/actions/setup-cuda/action.yml` carry their own `CUDA_VERSION` env; keep the two in step.
 CUDA_VERSION = "13.3.1"
 # Written last into every SDK directory this script installs. It marks the directory as complete
 # and as script-owned (`clean --sdk` removes only owned directories unless `--include-manual`).
@@ -1102,30 +1103,53 @@ def cmd_install(args: argparse.Namespace, passthrough: list[str]) -> int:
 
 
 def _python_env(base_env: dict[str, str]) -> dict[str, str]:
-    """Ensure CONDA_PREFIX / VIRTUAL_ENV is populated so maturin locates the active interpreter."""
+    """Populate VIRTUAL_ENV or CONDA_PREFIX when the active interpreter belongs to one."""
     env = dict(base_env)
-    if not env.get("VIRTUAL_ENV") and not env.get("CONDA_PREFIX"):
-        py_exe = Path(sys.executable).resolve()
+    has_venv = bool(env.get("VIRTUAL_ENV") or os.environ.get("VIRTUAL_ENV"))
+    has_conda = bool(env.get("CONDA_PREFIX") or os.environ.get("CONDA_PREFIX"))
+    if not has_venv and not has_conda:
+        py_exe = Path(sys.executable)
         env_root = py_exe.parent.parent if py_exe.parent.name.lower() in ("bin", "scripts") else py_exe.parent
-        env["CONDA_PREFIX"] = str(env_root)
+        if (env_root / "pyvenv.cfg").is_file():
+            env["VIRTUAL_ENV"] = str(env_root)
+        elif (env_root / "conda-meta").is_dir():
+            env["CONDA_PREFIX"] = str(env_root)
     return env
+
+
+def _find_maturin_cmd() -> list[str] | None:
+    """Locate `maturin` next to the active interpreter, on PATH, or as a Python module."""
+    bin_name = "maturin.exe" if IS_WINDOWS else "maturin"
+    py_dir = Path(sys.executable).parent
+    for candidate in (py_dir / bin_name, py_dir / "Scripts" / bin_name):
+        if candidate.is_file():
+            return [str(candidate)]
+    found = which("maturin")
+    if found:
+        return [str(found)]
+    if importlib.util.find_spec("maturin") is not None:
+        return [sys.executable, "-m", "maturin"]
+    return None
 
 
 def cmd_py(sub: str, release: bool) -> int:
     """Build and test the `nv-py` Python bindings via `maturin` and `pytest`."""
+    if not check_cargo():
+        return 1
     py_dir = ROOT_DIR / "python" / "nv-py"
     manifest = py_dir / "Cargo.toml"
     if not manifest.is_file():
         err(f"Python crate not found: {manifest}")
         return 1
-    if not which("maturin"):
-        err("`maturin` not found on PATH -- install with `pip install maturin`")
+    maturin_cmd = _find_maturin_cmd()
+    if maturin_cmd is None:
+        err("`maturin` not found in the active Python environment or on PATH -- install with `pip install maturin`")
         return 1
 
     env = _python_env(_cargo_env())
     if sub in ("dev", "test"):
         header("Python API: maturin develop")
-        cmd = ["maturin", "develop", "--manifest-path", str(manifest)]
+        cmd = [*maturin_cmd, "develop", "--manifest-path", str(manifest)]
         if release:
             cmd.append("--release")
         code, _, ms = run(cmd, cwd=py_dir, env=env)
@@ -1136,7 +1160,7 @@ def cmd_py(sub: str, release: bool) -> int:
 
     if sub == "build":
         header("Python API: maturin build")
-        cmd = ["maturin", "build", "--manifest-path", str(manifest)]
+        cmd = [*maturin_cmd, "build", "--manifest-path", str(manifest)]
         if release:
             cmd.append("--release")
         code, _, ms = run(cmd, cwd=py_dir, env=env)
@@ -1402,6 +1426,8 @@ def _fmt_ns(ns: float) -> str:
 
 
 def cmd_bench(args: argparse.Namespace, passthrough: list[str]) -> int:
+    if not check_cargo():
+        return 1
     packages = args.package if args.package else list(BENCH_PACKAGES)
     header(f"BENCH ({', '.join(packages)})")
     cmd = cargo_cmd(args.toolchain, "bench")
@@ -1423,9 +1449,61 @@ def cmd_bench(args: argparse.Namespace, passthrough: list[str]) -> int:
     criterion_dir = _criterion_dir()
     estimates = _collect_criterion_estimates(criterion_dir, min_mtime=run_started)
     if not estimates:
+        if args.compare is not None or args.save_baseline is not None:
+            err(f"No Criterion estimates found under {criterion_dir} (cannot compare or save empty baseline)")
+            return 1
         warn(f"No Criterion estimates found under {criterion_dir}")
         return 0
     ok(f"Benchmarks completed: {len(estimates)} cases ({fmt_time(ms)})")
+
+    if args.compare is not None:
+        base_path = Path(args.compare)
+        if not base_path.is_absolute():
+            base_path = ROOT_DIR / base_path
+        if not base_path.is_file():
+            err(f"Baseline file not found: {base_path} (run with --save-baseline first)")
+            return 1
+        try:
+            baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            err(f"Failed to read benchmark baseline {base_path}: {exc}")
+            return 1
+        if not isinstance(baseline_doc, dict) or not isinstance(baseline_doc.get("benchmarks"), dict):
+            err(f"Malformed benchmark baseline {base_path}: expected object with 'benchmarks' mapping")
+            return 1
+        baseline_map: dict[str, dict[str, float]] = baseline_doc["benchmarks"]
+        threshold = float(args.threshold)
+        min_delta_ns = 5.0
+        regressions: list[str] = []
+
+        step(f"Comparing against {base_path} (max slowdown +{threshold:.1f}%, floor {min_delta_ns:.1f} ns):")
+        print(f"  {'Benchmark':<44} {'Baseline':>12} {'Current':>12} {'Delta':>10}  Status")
+        print(f"  {'-' * 44} {'-' * 12} {'-' * 12} {'-' * 10}  {'-' * 10}")
+        for bench_id, cur in sorted(estimates.items()):
+            cur_ns = cur["median_ns"]
+            base_entry = baseline_map.get(bench_id)
+            if base_entry is None:
+                print(f"  {bench_id:<44} {'(new)':>12} {_fmt_ns(cur_ns):>12} {'n/a':>10}  NEW")
+                continue
+            try:
+                base_ns = float(base_entry["median_ns"])
+            except (KeyError, TypeError, ValueError) as exc:
+                err(f"Malformed baseline entry '{bench_id}' in {base_path}: {exc}")
+                return 1
+            delta_ns = cur_ns - base_ns
+            pct = (delta_ns / base_ns * 100.0) if base_ns > 0.0 else 0.0
+            regressed = pct > threshold and delta_ns > min_delta_ns
+            status = "REGRESSION" if regressed else ("FASTER" if pct < -threshold and -delta_ns > min_delta_ns else "OK")
+            print(f"  {bench_id:<44} {_fmt_ns(base_ns):>12} {_fmt_ns(cur_ns):>12} {pct:+9.1f}%  {status}")
+            if regressed:
+                regressions.append(f"{bench_id} ({pct:+.1f}%, {_fmt_ns(base_ns)} -> {_fmt_ns(cur_ns)})")
+
+        if regressions:
+            err(f"Benchmark regression gate failed ({len(regressions)} regression(s)):")
+            for r in regressions:
+                err(f"  - {r}")
+            return 1
+        ok("Benchmark regression gate passed (0 regressions)")
 
     if args.save_baseline is not None:
         out_path = Path(args.save_baseline)
@@ -1442,44 +1520,6 @@ def cmd_bench(args: argparse.Namespace, passthrough: list[str]) -> int:
         tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp_path.replace(out_path)
         ok(f"Saved benchmark baseline ({len(estimates)} cases) -> {out_path}")
-
-    if args.compare is not None:
-        base_path = Path(args.compare)
-        if not base_path.is_absolute():
-            base_path = ROOT_DIR / base_path
-        if not base_path.is_file():
-            err(f"Baseline file not found: {base_path} (run with --save-baseline first)")
-            return 1
-        baseline_doc = json.loads(base_path.read_text(encoding="utf-8"))
-        baseline_map: dict[str, dict[str, float]] = baseline_doc.get("benchmarks", {})
-        threshold = float(args.threshold)
-        min_delta_ns = 5.0
-        regressions: list[str] = []
-
-        step(f"Comparing against {base_path} (max slowdown +{threshold:.1f}%, floor {min_delta_ns:.1f} ns):")
-        print(f"  {'Benchmark':<44} {'Baseline':>12} {'Current':>12} {'Delta':>10}  Status")
-        print(f"  {'-' * 44} {'-' * 12} {'-' * 12} {'-' * 10}  {'-' * 10}")
-        for bench_id, cur in sorted(estimates.items()):
-            cur_ns = cur["median_ns"]
-            base_entry = baseline_map.get(bench_id)
-            if base_entry is None:
-                print(f"  {bench_id:<44} {'(new)':>12} {_fmt_ns(cur_ns):>12} {'n/a':>10}  NEW")
-                continue
-            base_ns = float(base_entry["median_ns"])
-            delta_ns = cur_ns - base_ns
-            pct = (delta_ns / base_ns * 100.0) if base_ns > 0.0 else 0.0
-            regressed = pct > threshold and delta_ns > min_delta_ns
-            status = "REGRESSION" if regressed else ("FASTER" if pct < -threshold and -delta_ns > min_delta_ns else "OK")
-            print(f"  {bench_id:<44} {_fmt_ns(base_ns):>12} {_fmt_ns(cur_ns):>12} {pct:+9.1f}%  {status}")
-            if regressed:
-                regressions.append(f"{bench_id} ({pct:+.1f}%, {_fmt_ns(base_ns)} -> {_fmt_ns(cur_ns)})")
-
-        if regressions:
-            err(f"Benchmark regression gate failed ({len(regressions)} regression(s)):")
-            for r in regressions:
-                err(f"  - {r}")
-            return 1
-        ok("Benchmark regression gate passed (0 regressions)")
 
     return 0
 

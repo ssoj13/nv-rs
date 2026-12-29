@@ -7,11 +7,43 @@
 //! Used by nv-rs collective communication consumers; device code is a separate NCCL API.
 #![cfg(target_os = "linux")]
 
+use nv_loader::Rejection;
+
 nv_loader::exports_sys! {
     lib: "nccl",
     api: NcclApi,
     loader: nccl_api,
     dll: nv_loader::catalog::NCCL.spec.with_hint(env!("NV_RS_SDK_BIN")),
+    version: runtime_version,
+}
+
+/// Rejects a runtime whose major version is older than the `NCCL_MAJOR` of the headers these
+/// bindings were generated from (NCCL keeps its C ABI stable within a major version).
+fn runtime_version(lib: &api::NcclApi) -> Result<(), Rejection> {
+    let get = *lib
+        .ncclGetVersion
+        .as_ref()
+        .map_err(|e| format!("ncclGetVersion is unavailable: {e}"))?;
+    let mut version = 0;
+    // SAFETY: `ncclGetVersion(int*)` (`nccl.h`) needs no communicator or initialisation and
+    // writes one `int` through the valid, exclusive pointer.
+    let status = unsafe { get(&mut version) };
+    if status == ncclResult_t_ncclSuccess && version <= 0 {
+        return Err(format!("ncclGetVersion reported invalid version {version}").into());
+    }
+    // NCCL >= 2.9 encodes `MAJOR * 10000 + MINOR * 100 + PATCH`; older 2.x used `* 1000`.
+    let major = if version >= 10_000 {
+        version / 10_000
+    } else {
+        version / 1_000
+    };
+    nv_loader::check_major_version_query(
+        "ncclGetVersion",
+        NCCL_MAJOR,
+        status,
+        ncclResult_t_ncclSuccess,
+        major,
+    )
 }
 
 #[cfg(test)]

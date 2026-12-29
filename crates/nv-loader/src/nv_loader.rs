@@ -200,18 +200,24 @@ impl fmt::Display for LoadMode {
     }
 }
 
-/// Why [`open_library`] failed: every attempt it made, in order, with the loader's error.
+/// Why [`open_library`] failed: every attempt it made, in order, with the loader's error, or
+/// a path-resolution error before the OS loader could be called.
 #[derive(Debug)]
 pub struct OpenError {
     /// The library file that was opened.
     pub path: PathBuf,
     /// Each attempt and the OS loader's error.
     pub attempts: Vec<(LoadMode, libloading::Error)>,
+    /// Failure to resolve `path` to an absolute path before calling the OS loader, if that failed.
+    pub resolve: Option<std::io::Error>,
 }
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:", self.path.display())?;
+        if let Some(err) = &self.resolve {
+            return write!(f, " failed to resolve absolute path: {err}");
+        }
         for (i, (mode, err)) in self.attempts.iter().enumerate() {
             let sep = if i == 0 { " " } else { "; " };
             // libloading's own message omits the OS cause (`LoadLibraryExW failed`), so add it.
@@ -224,7 +230,16 @@ impl fmt::Display for OpenError {
     }
 }
 
-impl std::error::Error for OpenError {}
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Some(err) = &self.resolve {
+            return Some(err);
+        }
+        self.attempts
+            .first()
+            .map(|(_, err)| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// Why an entry point without a native failure sentinel could not be called.
 ///
@@ -523,6 +538,9 @@ fn cuda_version_dirs(probe: &dyn Probe, cuda_base: &Path) -> Vec<PathBuf> {
                 .split('.')
                 .filter_map(|s| s.parse::<u32>().ok())
                 .collect();
+            if parts.is_empty() {
+                return None;
+            }
             Some((parts, name))
         })
         .collect();
@@ -857,7 +875,11 @@ pub fn open_library(path: &Path) -> Result<libloading::Library, OpenError> {
         /// dependencies does not resolve.
         const ERROR_MOD_NOT_FOUND: i32 = 126;
 
-        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let abs = std::path::absolute(path).map_err(|err| OpenError {
+            path: path.to_path_buf(),
+            attempts: Vec::new(),
+            resolve: Some(err),
+        })?;
         let mut attempts = Vec::new();
         // SAFETY: loading a dynamic library executes only its loader initialisers; the
         // `LOAD_LIBRARY_SEARCH_*` flags restrict dependency resolution to safe directories.
@@ -900,6 +922,7 @@ pub fn open_library(path: &Path) -> Result<libloading::Library, OpenError> {
         Err(OpenError {
             path: abs,
             attempts,
+            resolve: None,
         })
     }
     #[cfg(not(windows))]
@@ -908,6 +931,7 @@ pub fn open_library(path: &Path) -> Result<libloading::Library, OpenError> {
         unsafe { libloading::Library::new(path) }.map_err(|err| OpenError {
             path: path.to_path_buf(),
             attempts: vec![(LoadMode::Default, err)],
+            resolve: None,
         })
     }
 }
@@ -1239,6 +1263,22 @@ macro_rules! exports_sys {
     };
 }
 
+/// Verifies that every listed symbol field on a bindgen dynamic-loading struct resolved.
+///
+/// Bindgen stores a `Result` per symbol. Calling this inside an [`exports_sys!`] `version:` hook
+/// rejects an incomplete candidate before the loader caches it, without creating a handle or
+/// requiring a current CUDA context.
+#[macro_export]
+macro_rules! require_exports {
+    ($lib:ident, $($symbol:ident),+ $(,)?) => {
+        $(
+            $lib.$symbol
+                .as_ref()
+                .map_err(|e| ::std::format!("{} is unavailable: {e}", ::core::stringify!($symbol)))?;
+        )+
+    };
+}
+
 /// Rejects a library whose reported version is older than the version the bindings were
 /// generated for: `Err(`[`Rejection::TooOld`]`)` when `found < required`. Constructors passed to
 /// [`open_first`] return it, and [`open_first`] reports [`LoadError::RuntimeTooOld`] when every
@@ -1249,6 +1289,26 @@ pub fn check_version(required: u32, found: u32) -> Result<(), Rejection> {
     } else {
         Ok(())
     }
+}
+
+/// Validates a runtime major-version query against the bound header major version `bound_major`.
+///
+/// Checks that `query_rc == ok_rc`, converts `runtime_major` to a non-negative `u32`, and
+/// delegates to [`check_version`]. Returns [`Rejection::Failed`] when the query fails or
+/// reports a negative version, and [`Rejection::TooOld`] when `runtime_major < bound_major`.
+pub fn check_major_version_query<S: Copy + Eq + fmt::Display>(
+    query: &'static str,
+    bound_major: u32,
+    query_rc: S,
+    ok_rc: S,
+    runtime_major: i32,
+) -> Result<(), Rejection> {
+    if query_rc != ok_rc {
+        return Err(format!("{query} returned {query_rc}").into());
+    }
+    let found = u32::try_from(runtime_major)
+        .map_err(|_| format!("{query} reported major version {runtime_major}"))?;
+    check_version(bound_major, found)
 }
 
 impl fmt::Display for Group {
@@ -1962,6 +2022,71 @@ mod linux_tests {
         let qi_err = CallError::symbol("fake", "fakeQi", None);
         assert!(std::error::Error::source(&qi_err).is_none());
     }
+
+    #[test]
+    fn cuda_version_dirs_ignores_non_version_v_directories() {
+        let base = PathBuf::from("/cuda");
+        let mut fake = Fake::default();
+        fake.dirs.insert(
+            base.clone(),
+            vec![
+                "v12.6",
+                "vendor",
+                "V13.0",
+                "VisualStudio",
+                "v",
+                "v11.8",
+                "other",
+            ],
+        );
+        assert_eq!(
+            cuda_version_dirs(&fake, &base),
+            vec![base.join("V13.0"), base.join("v12.6"), base.join("v11.8")]
+        );
+    }
+
+    #[test]
+    fn check_major_version_query_checks_status_sign_and_floor() {
+        assert!(check_major_version_query("q", 12, 0u32, 0u32, 12).is_ok());
+        assert!(check_major_version_query("q", 12, 0u32, 0u32, 13).is_ok());
+        assert_eq!(
+            check_major_version_query("q", 12, 0u32, 0u32, 11),
+            Err(Rejection::TooOld {
+                required: 12,
+                found: 11,
+            })
+        );
+        assert_eq!(
+            check_major_version_query("q", 12, 7u32, 0u32, 13),
+            Err(Rejection::Failed("q returned 7".to_string()))
+        );
+        assert_eq!(
+            check_major_version_query("q", 12, 0u32, 0u32, -1),
+            Err(Rejection::Failed("q reported major version -1".to_string()))
+        );
+    }
+
+    #[test]
+    fn require_exports_reports_missing_symbol() {
+        struct Api {
+            ok_sym: Result<(), &'static str>,
+            bad_sym: Result<(), &'static str>,
+        }
+        fn validate(lib: &Api) -> Result<(), Rejection> {
+            require_exports!(lib, ok_sym, bad_sym);
+            Ok(())
+        }
+        let mut api = Api {
+            ok_sym: Ok(()),
+            bad_sym: Err("missing"),
+        };
+        assert_eq!(
+            validate(&api).expect_err("missing export").to_string(),
+            "bad_sym is unavailable: missing"
+        );
+        api.bad_sym = Ok(());
+        validate(&api).expect("all exports present");
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -2385,6 +2510,18 @@ mod tests {
             !got.iter()
                 .any(|p| p.to_string_lossy().contains("Linux_x86_64")),
             "{got:?}"
+        );
+    }
+
+    #[test]
+    fn open_library_rejects_unresolvable_empty_path() {
+        let err = open_library(Path::new("")).expect_err("empty path cannot be resolved");
+        assert!(err.resolve.is_some(), "{err}");
+        assert!(err.attempts.is_empty(), "{err}");
+        assert!(std::error::Error::source(&err).is_some(), "{err}");
+        assert!(
+            err.to_string().contains("failed to resolve absolute path"),
+            "{err}"
         );
     }
 }

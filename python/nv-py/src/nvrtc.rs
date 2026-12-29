@@ -190,14 +190,16 @@ fn compile(
 
         let log = prog.compile(&opts)?;
         let ltoir = prog.ltoir()?;
-        // LTO-IR output replaces PTX; decided by what NVRTC produced, not by the flags (an
-        // `-dlto` can also arrive through `extra_args`). Any other PTX retrieval error propagates.
-        let ptx = match ltoir {
-            Some(_) => None,
-            None => Some(prog.ptx_string()?),
+        let optixir = prog.optixir()?;
+        // LTO-IR and OptiX-IR outputs replace PTX; decided by what NVRTC produced, not by the
+        // flags (an `-dlto` or `--optix-ir` can also arrive through `extra_args`). Any other PTX
+        // retrieval error propagates.
+        let ptx = if ltoir.is_some() || optixir.is_some() {
+            None
+        } else {
+            Some(prog.ptx_string()?)
         };
         let cubin = prog.cubin()?;
-        let optixir = prog.optixir()?;
         let mut lowered = HashMap::with_capacity(exprs.len());
         for expr in exprs {
             lowered.insert(expr.clone(), prog.lowered_name(&expr)?);

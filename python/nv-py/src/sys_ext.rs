@@ -424,14 +424,25 @@ impl PyCuptiSubscriber {
                 q.events.push_back((dom_str, cbid));
             }
             if let Some(ref py_cb) = callback {
-                let outer = IN_CUPTI_CALLBACK.with(|f| f.replace(true));
+                struct ResetCuptiCallbackFlag(bool);
+                impl Drop for ResetCuptiCallbackFlag {
+                    fn drop(&mut self) {
+                        IN_CUPTI_CALLBACK.with(|f| f.set(self.0));
+                    }
+                }
+                let _guard = ResetCuptiCallbackFlag(IN_CUPTI_CALLBACK.with(|f| f.replace(true)));
                 // `try_attach` skips the call while the interpreter shuts down instead of
-                // blocking the driver thread that dispatched the callback.
-                let res = Python::try_attach(|py| py_cb.call1(py, (dom_str, cbid)).map(|_| ()));
-                IN_CUPTI_CALLBACK.with(|f| f.set(outer));
-                if let Some(Err(err)) = res {
+                // blocking the driver thread that dispatched the callback. Format and drop any
+                // `PyErr` while the GIL is attached.
+                let res: Option<Result<(), String>> = Python::try_attach(|py| {
+                    py_cb
+                        .call1(py, (dom_str, cbid))
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                });
+                if let Some(Err(msg)) = res {
                     let mut slot = err_cb.lock().unwrap_or_else(PoisonError::into_inner);
-                    slot.get_or_insert_with(|| err.to_string());
+                    slot.get_or_insert(msg);
                 }
             }
         });

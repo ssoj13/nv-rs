@@ -64,6 +64,15 @@ fn main() {
                     println!("cargo::rustc-cfg=has_ngx_sdk");
                     println!("cargo::metadata=has_ngx_sdk=1");
                 }
+                // Only an absent SDK degrades; a found SDK that fails to bind is a real error.
+                Err(e @ nv_bindgen::Error::SdkNotFound { .. }) => {
+                    println!("cargo::rerun-if-env-changed=NGX_SDK_ROOT");
+                    println!("cargo::rerun-if-env-changed=NV_SDK_DIRS");
+                    println!("cargo::rerun-if-env-changed=VULKAN_SDK");
+                    println!(
+                        "cargo::warning=NGX SDK not found for Windows ({e}); building ngx-sys without bindings"
+                    );
+                }
                 Err(e) => {
                     println!("cargo::error={e}");
                     std::process::exit(1);
@@ -87,6 +96,7 @@ fn main() {
                 Err(e @ nv_bindgen::Error::SdkNotFound { .. }) => {
                     println!("cargo::rerun-if-env-changed=NGX_SDK_ROOT");
                     println!("cargo::rerun-if-env-changed=NV_SDK_DIRS");
+                    println!("cargo::rerun-if-env-changed=VULKAN_SDK");
                     println!(
                         "cargo::warning=NGX SDK not found for Linux x86_64 ({e}); building ngx-sys without bindings"
                     );

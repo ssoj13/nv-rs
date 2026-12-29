@@ -234,13 +234,27 @@ fn collect_from(root: &Path, target_dir: &Path) -> Result<String, Error> {
             {
                 continue;
             }
-            for file in list(&build.join("out")) {
+            let out_dir = build.join("out");
+            for file in list(&out_dir) {
                 let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let Some(lib) = name.strip_suffix("_inventory.json") else {
                     continue;
                 };
+                // Accept only generated inventories (matching `prebuilt.rs`) so
+                // `NV_RS_USE_PREBUILT=1` builds cannot overwrite `coverage/evidence/`.
+                let manifest_path = out_dir.join(nv_bindgen::Manifest::file_name(lib));
+                let Ok(manifest_text) = std::fs::read_to_string(&manifest_path) else {
+                    continue;
+                };
+                let Ok(manifest) = serde_json::from_str::<nv_bindgen::Manifest>(&manifest_text)
+                else {
+                    continue;
+                };
+                if manifest.lib != lib || manifest.origin != nv_bindgen::Origin::Generated {
+                    continue;
+                }
                 let modified = std::fs::metadata(&file)
                     .and_then(|m| m.modified())
                     .map_err(|source| Error::Io {
@@ -282,7 +296,7 @@ fn check(root: &Path) -> Result<String, Error> {
     let (text, mut problems) = render(root)?;
     let path = root.join("COVERAGE.md");
     match std::fs::read_to_string(&path) {
-        Ok(on_disk) if on_disk == text => {}
+        Ok(on_disk) if on_disk.replace("\r\n", "\n") == text.replace("\r\n", "\n") => {}
         Ok(_) => problems.push("COVERAGE.md is stale: run `cargo xtask coverage generate`".into()),
         Err(_) => {
             problems.push("COVERAGE.md is missing: run `cargo xtask coverage generate`".into())
@@ -637,13 +651,14 @@ fn quoted_end(b: &[u8], start: usize) -> usize {
     b.len()
 }
 
-/// End (exclusive) of a raw string literal (`r"…"`, `r#"…"#`, `br"…"`) whose `r` is at `b[i]`,
-/// or `None` when no raw string starts there (an identifier such as `for` or `r2`).
+/// End (exclusive) of a raw string literal (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`, `cr#"…"#`) whose
+/// `r` is at `b[i]`, or `None` when no raw string starts there (an identifier such as `for` or
+/// `r2`).
 fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let starts_token = match i.checked_sub(1).map(|p| b[p]) {
         None => true,
-        Some(b'b') => i < 2 || !ident(b[i - 2]),
+        Some(b'b' | b'c') => i < 2 || !ident(b[i - 2]),
         Some(c) => !ident(c),
     };
     if !starts_token {
@@ -808,6 +823,11 @@ mod tests {
         std::fs::create_dir_all(&out).expect("out dir");
         let inv = r#"{"lib":"demo","headers":[],"symbols":["demoA"]}"#;
         std::fs::write(out.join("demo_inventory.json"), inv).expect("inventory");
+        std::fs::write(
+            out.join("demo_manifest.json"),
+            r#"{"lib":"demo","origin":"generated","files":["demo_inventory.json"]}"#,
+        )
+        .expect("manifest");
 
         let msg = collect_from(&dir, &target).expect("collect");
         assert_eq!(msg, "collected inventories: demo");
@@ -821,11 +841,73 @@ mod tests {
     }
 
     #[test]
+    fn collect_skips_prebuilt_and_missing_manifest_inventories() {
+        let dir = unique_dir("collect_prebuilt");
+        let target = dir.join("target");
+        let prebuilt_out = target
+            .join("debug")
+            .join("build")
+            .join("demo-sys-11111111")
+            .join("out");
+        let no_manifest_out = target
+            .join("debug")
+            .join("build")
+            .join("other-sys-22222222")
+            .join("out");
+        std::fs::create_dir_all(&prebuilt_out).expect("prebuilt out dir");
+        std::fs::create_dir_all(&no_manifest_out).expect("no-manifest out dir");
+        std::fs::write(
+            prebuilt_out.join("demo_inventory.json"),
+            r#"{"lib":"demo","headers":[],"symbols":["demoA"]}"#,
+        )
+        .expect("prebuilt inventory");
+        std::fs::write(
+            prebuilt_out.join("demo_manifest.json"),
+            r#"{"lib":"demo","origin":"prebuilt","files":["demo_inventory.json"]}"#,
+        )
+        .expect("prebuilt manifest");
+        std::fs::write(
+            no_manifest_out.join("other_inventory.json"),
+            r#"{"lib":"other","headers":[],"symbols":["otherA"]}"#,
+        )
+        .expect("other inventory");
+
+        let msg = collect_from(&dir, &target).expect("collect");
+        assert_eq!(
+            msg,
+            "collected inventories: none (build the sys crates first)"
+        );
+        assert!(!dir.join("coverage").join("evidence").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn check_accepts_crlf_coverage_md() {
+        let dir = unique_dir("crlf");
+        std::fs::create_dir_all(dir.join("coverage").join("evidence")).expect("dirs");
+        let (text, problems) = render(&dir).expect("renders");
+        assert!(problems.is_empty());
+        let crlf = text.replace('\n', "\r\n");
+        std::fs::write(dir.join("COVERAGE.md"), crlf).expect("write crlf");
+        assert!(check(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn comments_are_stripped_but_literals_are_kept() {
         let src = "a // x\nb /* y\n /* z */ w */ c\n\"//s\" '\"' r#\"/*\"# d // e\n'a: loop {}";
         assert_eq!(
             strip_comments(src),
             "a \nb \n c\n\"//s\" '\"' r#\"/*\"# d \n'a: loop {}"
+        );
+    }
+
+    #[test]
+    fn strip_comments_preserves_raw_c_strings() {
+        let src = "let a = cr\"// keep\"; // drop\nlet b = cr#\"/* keep */\"#;\nlet c = br\"/* keep */\";\nlet scr = 1; /* drop */";
+        assert_eq!(
+            strip_comments(src),
+            "let a = cr\"// keep\"; \nlet b = cr#\"/* keep */\"#;\nlet c = br\"/* keep */\";\nlet scr = 1; "
         );
     }
 

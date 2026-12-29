@@ -8,6 +8,7 @@
 //! `cuda_bindings::CUstream_st`.
 //! **Used by** a future safe `npp` crate.
 
+// No `version:` hook: NPP is split across 11 DLLs (`split_exports_sys!`), and only `nppc` exports `nppGetLibVersion`.
 nv_loader::split_exports_sys! {
     lib: "npp",
     parts: [

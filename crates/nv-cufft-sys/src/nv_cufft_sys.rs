@@ -28,12 +28,13 @@ fn runtime_version(lib: &api::CufftApi) -> Result<(), Rejection> {
     // SAFETY: `cufftGetProperty(libraryPropertyType, int*)` (cufft.h) needs no handle or initialisation and
     // writes one int through the valid, exclusive pointer.
     let status = unsafe { get(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
-    if status != cufftResult_t_CUFFT_SUCCESS {
-        return Err(format!("cufftGetProperty(MAJOR_VERSION) returned {status}").into());
-    }
-    let found = u32::try_from(major)
-        .map_err(|_| format!("cufftGetProperty reported major version {major}"))?;
-    nv_loader::check_version(CUFFT_VER_MAJOR, found)
+    nv_loader::check_major_version_query(
+        "cufftGetProperty(MAJOR_VERSION)",
+        CUFFT_VER_MAJOR,
+        status,
+        cufftResult_t_CUFFT_SUCCESS,
+        major,
+    )
 }
 
 #[cfg(test)]

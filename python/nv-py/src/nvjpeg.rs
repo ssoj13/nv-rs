@@ -275,6 +275,14 @@ impl PyNvjpegDecoder {
         let (fmt, bpp) = parse_output_format(output_format)?;
         let host = copy_py_bytes(py, data, "decode")?;
         let s = stream.unwrap_or(&self.stream).inner.clone();
+        if !nv_cuda_ext::same_context(s.context(), self.stream.inner.context()) {
+            return Err(record_and_err(
+                "nvjpeg",
+                "decode",
+                "stream belongs to a different CUDA context than this NvjpegDecoder",
+                ErrorKind::InvalidArgument,
+            ));
+        }
         let state_arc = self.state.clone();
         let t0 = Instant::now();
 
@@ -377,6 +385,8 @@ impl PyNvjpegDecoder {
 struct EncoderInner {
     params: EncoderParams,
     state: EncoderState,
+    /// Last stream that touched `params`/`state`; synced before switching streams and in `close()`.
+    last_stream: Option<Arc<Stream>>,
     /// Constructor defaults, applied to every call that does not override them.
     default_quality: u8,
     default_css: ChromaSubsampling,
@@ -425,6 +435,7 @@ impl PyNvjpegEncoder {
             inner: Arc::new(Mutex::new(Some(EncoderInner {
                 params,
                 state,
+                last_stream: Some(stream.inner.clone()),
                 default_quality: quality,
                 default_css: css,
                 quality,
@@ -461,6 +472,11 @@ impl PyNvjpegEncoder {
         let s = stream.unwrap_or(&self.stream).inner.clone();
         let invalid =
             |msg: &str| record_and_err("nvjpeg", "encode", msg, ErrorKind::InvalidArgument);
+        if !nv_cuda_ext::same_context(s.context(), self.stream.inner.context()) {
+            return Err(invalid(
+                "stream belongs to a different CUDA context than this NvjpegEncoder",
+            ));
+        }
         let pitch = (w as usize)
             .checked_mul(bpp)
             .ok_or_else(|| invalid("row bytes overflow"))?;
@@ -509,6 +525,13 @@ impl PyNvjpegEncoder {
                 .lock()
                 .map_err(|_| invalid("encoder state mutex poisoned"))?;
             let inner = open(&mut slot, "nvjpeg", "encode")?;
+            if let Some(prev) = &inner.last_stream
+                && prev.cu_stream() != s.cu_stream()
+            {
+                prev.synchronize()
+                    .map_err(|e| record_and_err("nvjpeg", "encode", e, ErrorKind::Cuda))?;
+            }
+            inner.last_stream = Some(s.clone());
             let q = quality.unwrap_or(inner.default_quality);
             if q != inner.quality {
                 inner.params.set_quality(q, &s).map_err(map)?;
@@ -550,8 +573,11 @@ impl PyNvjpegEncoder {
     /// native objects. Idempotent; every later call on this object raises
     /// `NvInvalidArgumentError`.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let stream = self.stream.inner.clone();
-        close_slot(py, &self.inner, move |_| drain_stream("nvjpeg", &stream))
+        let default_stream = self.stream.inner.clone();
+        close_slot(py, &self.inner, move |st| {
+            let stream = st.last_stream.as_ref().unwrap_or(&default_stream);
+            drain_stream("nvjpeg", stream)
+        })
     }
 
     /// `True` once `close()` has released the native encoder.

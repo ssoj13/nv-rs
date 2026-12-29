@@ -1,4 +1,4 @@
-//! Criterion micro-benchmarks for `cuda-core-ext` host-side hot paths (`BK:PROFILE`).
+//! Criterion micro-benchmarks for `nv-cuda-ext` host-side hot paths (`BK:PROFILE`).
 //!
 //! **What.** Measures `teardown::check` on the zero-error fast path (invoked in every wrapper
 //! `Drop`) and `media::psnr_u8` on a 1080p monochrome plane.
@@ -14,8 +14,8 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nv_cuda_ext::media::psnr_u8;
 use nv_cuda_ext::teardown::{self, Library};
 
-fn bench_cuda_core_ext(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cuda_core_ext");
+fn bench_nv_cuda_ext(c: &mut Criterion) {
+    let mut group = c.benchmark_group("nv_cuda_ext");
 
     group.bench_function("teardown_check_success_fast_path", |b| {
         b.iter(|| {
@@ -45,5 +45,5 @@ fn bench_cuda_core_ext(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_cuda_core_ext);
+criterion_group!(benches, bench_nv_cuda_ext);
 criterion_main!(benches);

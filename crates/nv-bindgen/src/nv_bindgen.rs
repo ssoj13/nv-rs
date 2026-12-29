@@ -582,11 +582,40 @@ fn libclang_available() -> Result<(), String> {
 }
 
 /// Runs `f`, turning a panic into its message without printing the default panic report.
+///
+/// Installs one process-wide wrapper hook via [`std::sync::Once`] that silences panic output only
+/// while the panicking thread has its thread-local suppression guard active, avoiding global
+/// `take_hook`/`set_hook` races under parallel tests.
 fn catch_quietly(f: impl FnOnce() + std::panic::UnwindSafe) -> Result<(), String> {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    let result = std::panic::catch_unwind(f);
-    std::panic::set_hook(previous);
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static SUPPRESS_PANIC_OUTPUT: Cell<bool> = const { Cell::new(false) };
+    }
+    static INSTALL_HOOK: Once = Once::new();
+
+    struct SuppressGuard(bool);
+    impl Drop for SuppressGuard {
+        fn drop(&mut self) {
+            SUPPRESS_PANIC_OUTPUT.with(|flag| flag.set(self.0));
+        }
+    }
+
+    INSTALL_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !SUPPRESS_PANIC_OUTPUT.with(Cell::get) {
+                previous(info);
+            }
+        }));
+    });
+
+    let result = {
+        let prev = SUPPRESS_PANIC_OUTPUT.with(|flag| flag.replace(true));
+        let _guard = SuppressGuard(prev);
+        std::panic::catch_unwind(f)
+    };
     result.map_err(|payload| {
         payload
             .downcast_ref::<String>()
@@ -879,6 +908,9 @@ pub fn core_types(spec: &LibSpec) -> Result<String, Error> {
     }
     emit_target_clang_arg_reruns(&std::env::var("TARGET").unwrap_or_default());
     let include_dirs = sdk_paths(spec)?.includes;
+    for d in &include_dirs {
+        sdk_path_str(spec.name, d)?;
+    }
     let mut wrapper = String::new();
     for name in spec.headers {
         let path = find_header(&include_dirs, name).ok_or_else(|| Error::HeaderNotFound {
@@ -896,7 +928,7 @@ pub fn core_types(spec: &LibSpec) -> Result<String, Error> {
         .derive_default(true)
         .with_codegen_config(bindgen::CodegenConfig::TYPES | bindgen::CodegenConfig::VARS);
     for d in &include_dirs {
-        b = b.clang_arg(format!("-I{}", d.display()));
+        b = b.clang_arg(format!("-I{}", sdk_path_str(spec.name, d)?));
     }
     for d in system_include_dirs(spec.name)? {
         b = b.clang_arg(format!("-idirafter{}", sdk_path_str(spec.name, &d)?));

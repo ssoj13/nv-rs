@@ -115,7 +115,7 @@ fn preload_siblings(main_path: &Path) -> Result<Vec<libloading::Library>, String
                 "preload",
                 format!("optional zlibwapi.dll did not load: {e}"),
                 0,
-                false,
+                true,
             ),
         }
     }
@@ -251,12 +251,13 @@ fn runtime_version(lib: &api::CudnnApi) -> Result<(), Rejection> {
     // SAFETY: `cudnnGetProperty(libraryPropertyType, int*)` (cudnn_graph.h) needs no handle and
     // writes one int through the valid, exclusive pointer.
     let status = unsafe { get(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
-    if status != cudnnStatus_t_CUDNN_STATUS_SUCCESS {
-        return Err(format!("cudnnGetProperty(MAJOR_VERSION) returned {status}").into());
-    }
-    let found = u32::try_from(major)
-        .map_err(|_| format!("cudnnGetProperty reported major version {major}"))?;
-    nv_loader::check_version(CUDNN_MAJOR, found)
+    nv_loader::check_major_version_query(
+        "cudnnGetProperty(MAJOR_VERSION)",
+        CUDNN_MAJOR,
+        status,
+        cudnnStatus_t_CUDNN_STATUS_SUCCESS,
+        major,
+    )
 }
 
 #[cfg(test)]

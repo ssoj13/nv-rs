@@ -3,8 +3,9 @@
 //! Explicit input headers keep coverage hashes and rebuild triggers tied to all public
 //! declarations. CUDA device implementations remain in NCCL's device library.
 //!
-//! Policy (L-32, see `nv-bindgen`): NCCL is *required* on Linux targets (a missing SDK is a build
-//! error naming `NCCL_ROOT`; there is no prebuilt set), and other targets build nothing. A cross
+//! Policy: on Linux targets, `prebuilt/x86_64-unknown-linux-gnu/` is used when
+//! `NV_RS_USE_PREBUILT=1` is set or when the local NCCL SDK is absent (`Error::SdkNotFound`), and
+//! its recorded inventory decides `cfg(nccl_has_device)`. Other targets build nothing. A cross
 //! build (for example a Linux target from Windows) names the SDK roots explicitly with
 //! `NCCL_ROOT` and `CUDA_PATH`, and supplies its sysroot through `BINDGEN_EXTRA_CLANG_ARGS_<target>`.
 use nv_bindgen::{Kind, LibSpec, ReturnPolicy, Sdk, Shape};
@@ -70,6 +71,9 @@ fn run() -> Result<(), nv_bindgen::Error> {
     }
     println!("cargo::rustc-check-cfg=cfg(nccl_has_device)");
     println!("cargo::rerun-if-env-changed=NV_RS_USE_PREBUILT");
+    println!("cargo::rerun-if-env-changed=NCCL_ROOT");
+    println!("cargo::rerun-if-env-changed=NCCL_PATH");
+    println!("cargo::rerun-if-env-changed=NV_SDK_DIRS");
     // When prebuilt bindings are explicitly requested or the local NCCL SDK is absent,
     // delegate straight to `nv_bindgen::generate` so committed prebuilt bindings load cleanly
     // and their recorded inventory decides `cfg(nccl_has_device)`.

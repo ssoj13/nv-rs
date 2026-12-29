@@ -670,6 +670,9 @@ impl PyDeviceBuffer {
             pyo3::ffi::PyCapsule_GetPointer(cap.as_ptr(), DLTENSOR_CAPSULE_NAME.as_ptr().cast())
         };
         if raw_ptr.is_null() {
+            // Clear the pending CPython exception set by `PyCapsule_GetPointer` before returning
+            // our own `PyErr`.
+            let _ = PyErr::take(py);
             return Err(record_and_err(
                 "core",
                 "from_dlpack",
@@ -930,6 +933,9 @@ impl PyDeviceBuffer {
     /// @py-return: dict[str, Any]
     #[getter]
     fn __cuda_array_interface__(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        py.detach(|| self.wait_for_foreign_writes()).map_err(|e| {
+            record_and_err("core", "__cuda_array_interface__", e, ErrorKind::Cuda)
+        })?;
         let (_, typestr, itemsize) = parse_dtype(&self.dtype).map_err(|e| {
             record_and_err(
                 "core",

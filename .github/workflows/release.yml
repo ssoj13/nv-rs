@@ -50,7 +50,6 @@ jobs:
             libxrandr-dev \
             libxi-dev \
             libvulkan-dev
-          echo "VULKAN_SDK=/usr" >> "$GITHUB_ENV"
 
       - name: Setup Vulkan Headers
         uses: ./.github/actions/setup-vulkan-headers
@@ -173,6 +172,26 @@ jobs:
       - name: Build abi3-py311 wheel (Linux)
         if: matrix.os == 'ubuntu-26.04'
         run: maturin build --release --compatibility linux --manifest-path python/nv-py/Cargo.toml --out wheels
+
+      - name: Smoke-test wheel (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv "${{ runner.temp }}/wheel-smoke-venv"
+          $wheels = @(Get-Item wheels/*.whl | Select-Object -ExpandProperty FullName)
+          & "${{ runner.temp }}/wheel-smoke-venv/Scripts/python.exe" -m pip install --force-reinstall --no-deps @wheels
+          & "${{ runner.temp }}/wheel-smoke-venv/Scripts/python.exe" -c "import nv_rs; print(nv_rs.__file__)"
+
+      - name: Smoke-test wheel (Linux)
+        if: matrix.os == 'ubuntu-26.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "${{ runner.temp }}/wheel-smoke-venv"
+          "${{ runner.temp }}/wheel-smoke-venv/bin/python" -m pip install --force-reinstall --no-deps wheels/*.whl
+          "${{ runner.temp }}/wheel-smoke-venv/bin/python" -c "import nv_rs; print(nv_rs.__file__)"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v7

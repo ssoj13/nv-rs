@@ -28,12 +28,13 @@ fn runtime_version(lib: &api::NvjpegApi) -> Result<(), Rejection> {
     // SAFETY: `nvjpegGetProperty(libraryPropertyType, int*)` (nvjpeg.h) needs no handle or initialisation and
     // writes one int through the valid, exclusive pointer.
     let status = unsafe { get(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
-    if status != nvjpegStatus_t_NVJPEG_STATUS_SUCCESS {
-        return Err(format!("nvjpegGetProperty(MAJOR_VERSION) returned {status}").into());
-    }
-    let found = u32::try_from(major)
-        .map_err(|_| format!("nvjpegGetProperty reported major version {major}"))?;
-    nv_loader::check_version(NVJPEG_VER_MAJOR, found)
+    nv_loader::check_major_version_query(
+        "nvjpegGetProperty(MAJOR_VERSION)",
+        NVJPEG_VER_MAJOR,
+        status,
+        nvjpegStatus_t_NVJPEG_STATUS_SUCCESS,
+        major,
+    )
 }
 
 #[cfg(test)]

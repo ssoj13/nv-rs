@@ -3,8 +3,9 @@
 //! **What.** Re-exports `cuda-core`, `cuda-bindings`, and any subset of the safe `nv-*` wrapper
 //! crates behind fine-grained Cargo feature flags (`optix`, `cublas`, `cufft`, `curand`,
 //! `cusolver`, `cusparse`, `cudnn`, `comp`, `cufile`, `nccl`, `rtc`, `cupti`, `ml`, `api`, `enc`,
-//! `dec`, `ofa`, `npp`, `jpeg`, `ngx`, `wgpu`, `kit`) plus convenience bundle features (`math`,
-//! `media`, `graphics`, `telemetry`).
+//! `dec`, `ofa`, `npp`, `jpeg`, `ngx`, `wgpu`, `kit`, plus `kit-ngx` and `kit-wgpu` to forward
+//! `nv-kit`'s optional `ngx` and `wgpu` features) and convenience bundle features (`math`, `media`,
+//! `graphics`, `telemetry`).
 //!
 //! **Why.** Gives downstream applications a single crates.io dependency (`nv-rs`) with unified
 //! versioning while paying zero compile-time or binary-size cost for unused NVIDIA SDKs.
